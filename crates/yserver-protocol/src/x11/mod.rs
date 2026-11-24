@@ -2324,12 +2324,25 @@ pub fn encode_xi2_motion_with_scroll(
     debug_assert_eq!(out.len() - start, 144);
 }
 
+/// Xorg's `double_to_fp3232` (`dix/inpututils.c:1050`): floor integral,
+/// fraction scaled by 2^32.
+fn fp3232(v: f64) -> (i32, u32) {
+    let integral_f = v.floor();
+    #[allow(clippy::cast_possible_truncation)]
+    let integral = integral_f as i32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frac = ((v - integral_f) * 4_294_967_296.0_f64) as u32;
+    (integral, frac)
+}
+
 /// Encode an XInput2 raw device event (XI_RawKeyPress / XI_RawKeyRelease /
 /// XI_RawButtonPress / XI_RawButtonRelease / XI_RawMotion / XI_RawTouch*).
-/// Motion and touch events include X and Y valuators with the supplied
-/// relative values stored as FP3232 (signed 32-bit integer + unsigned 32-bit
-/// fraction). Xorg emits key and button events with a padded, all-zero
-/// valuator mask and no values.
+/// Motion and touch events include X and Y valuators stored as FP3232
+/// (signed 32-bit integer + unsigned 32-bit fraction): `val_x`/`val_y`
+/// fill `axisvalues` (Xorg's post-transform mask — `set_raw_valuators`
+/// copies `raw->valuators.data`) and `raw_x`/`raw_y` fill
+/// `axisvalues_raw` (the untouched device values). Xorg emits key and
+/// button events with a padded, all-zero valuator mask and no values.
 /// xeyes selects XI_RawMotion as a "cursor moved" notification and then
 /// calls XIQueryPointer for the actual position; we only need to supply
 /// enough payload to wake the client.
@@ -2344,6 +2357,8 @@ pub fn encode_xi2_raw_event(
     time: u32,
     detail: u32,
     sourceid: u16,
+    val_x: f64,
+    val_y: f64,
     raw_x: i32,
     raw_y: i32,
 ) {
@@ -2373,13 +2388,15 @@ pub fn encode_xi2_raw_event(
     write_u32(byte_order, out, 0); // Xorg-width second mask word
 
     if carries_valuators {
-        // FP3232 values: integer part (i32) + fractional part (u32 = 0).
-        write_u32(byte_order, out, raw_x as u32);
-        write_u32(byte_order, out, 0); // X fractional
-        write_u32(byte_order, out, raw_y as u32);
-        write_u32(byte_order, out, 0); // Y fractional
+        // axisvalues: post-transform `raw->valuators.data`, FP3232 with the
+        // fraction kept (Xorg `eventToRawEvent`, `dix/eventconvert.c:808`).
+        for v in [val_x, val_y] {
+            let (integral, frac) = fp3232(v);
+            write_u32(byte_order, out, integral as u32);
+            write_u32(byte_order, out, frac);
+        }
 
-        // axisvalues_raw — same as axisvalues for our purposes.
+        // axisvalues_raw — the untouched device values.
         write_u32(byte_order, out, raw_x as u32);
         write_u32(byte_order, out, 0);
         write_u32(byte_order, out, raw_y as u32);
@@ -2412,15 +2429,6 @@ pub fn write_xi_barrier_event(
 ) -> io::Result<()> {
     fn fp1616(v: i32) -> i32 {
         v << 16
-    }
-
-    fn fp3232(v: f64) -> (i32, u32) {
-        let integral_f = v.floor();
-        #[allow(clippy::cast_possible_truncation)]
-        let integral = integral_f as i32;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let frac = ((v - integral_f) * 4_294_967_296.0_f64) as u32;
-        (integral, frac)
     }
 
     let mut buf = Vec::with_capacity(68);

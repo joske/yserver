@@ -5666,6 +5666,7 @@ mod implicit_grabs;
 mod owner_events;
 mod passive_grab_activation;
 mod server_events;
+mod transform;
 
 /// A physical release also releases the button XTEST holds, as Xorg's
 /// master `ProcessPointerEvent` does (xkb/xkbAccessX.c:729-746): the XTEST

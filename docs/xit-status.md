@@ -8,13 +8,20 @@ with `--features xit` on lavapipe.
 
 | Selection | Cases | Pass on both | Diverge | Unsupported on yserver | Oracle failure | Did not run |
 |---|---:|---:|---:|---:|---:|---:|
-| [CI filter](../tools/xit/ci-filter) | 32 | 32 | 0 | 0 | 0 | 0 |
+| [CI filter](../tools/xit/ci-filter) | 56 | 56 | 0 | 0 | 0 | 0 |
 | Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 27 | 0 | 33 | 0 | 0 |
 
 Xorg passed every case in both selections. The exploratory run adds 32
 `BarrierNotify` cases that request `AccelerationProfile` and one
 `PointerKeyboardGrabTest.PointerAsyncKeyboardSyncKeyboardReplay` case that
 creates a touch device. Both capabilities are outside the current adapter's scope.
+
+The `Coordinate Transformation Matrix` property removed the 25 `BadAtom`
+failures of the transformation-matrix tests. The 24
+`PointerRelativeRotationMatrixTest.RotationTest` cases now pass on both, but
+they only set the matrix: their motion loop stops at the first coordinate,
+`{1, 0}`. `PointerRelativeTransformationMatrixTest.IgnoreTranslationComponent`
+still gets `BadAtom`: it sets `Device Accel Profile`, which yserver lacks.
 
 ## Known divergences
 
