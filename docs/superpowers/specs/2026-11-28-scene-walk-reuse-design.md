@@ -7,9 +7,10 @@ uses 8.75% of a core against Xorg's 6.07%. Samueru's frame-pointer profile
 (`/data/Projects/claude-scratch/issue-388/samueru-3/x/yserver-children.txt`) puts
 `build_scene_with` at 16.9% of yserver's user samples; `visit_window_subtree` alone
 is 8.9% and `children_index` 4.75%. His run of the children-index cache (closed
-PR #391) counted **22,830 scene builds in 60 s (~380/s)** against ~50 page flips/s:
-most walks end in nothing to compose, and each recomputes the same visibility for a
-tree that did not change.
+PR #391) counted **22,830 scene builds in 60 s (~380/s)** against ~50 page flips/s,
+with the window map unchanged across all of them: each build recomputes the same
+visibility for a tree that did not change. The counts do not say which wake started
+each build or how it ended; Part 1's telemetry measures that.
 
 Two things in the code cause this:
 
@@ -81,6 +82,11 @@ Two things in the code cause this:
   The user's rule is to pick the option that removes the cause. The chosen design
   keeps only geometry, so sampling inputs stop being cache inputs, and the per-tick
   pass is the existing emit code running on kept pieces, not a replay.
+  - Review round 3 removed `structure_generation` from the invalidation inputs. The
+    first draft of this design bumped it in `wake_for_damage`, which would have
+    revalidated on cursor motion and deferred Present and invalidated the root-readback
+    cache with them. The marks taken at the mutations already cover every geometry
+    input.
 - Rejected: split only, no validation. Removes the redundant walks, but each
   remaining tick still recomputes unchanged visibility.
 - Rejected: validation only. Paints raise the dirty flag on every output, so every
@@ -88,7 +94,7 @@ Two things in the code cause this:
 
 ## Design
 
-### Part 1 — paint wake, cursor wake and walk-cause telemetry
+### Part 1 — paint wake and walk-cause telemetry
 
 - New `SceneCompositor::wake_for_paint()`. It keeps the damage-audit event recording
   that `wake_for_damage` does, but it does **not** raise `scene_structure_dirty`.
@@ -123,16 +129,6 @@ Two things in the code cause this:
   `mark_dirty` (`backend/trait_impl.rs`) stays on `wake_for_damage`. It is also
   called after server reset, and Present can reach it after a direct or clipped
   success with no store paint.
-- **Software-cursor motion moves to the existing `wake_for_cursor_damage`**
-  (`scene/damage.rs:38`) at `portable/pointer.rs:684`. Cursor motion changes no
-  visibility input: the cursor block of `build_scene_with` runs live on every tick.
-  `wake_for_cursor_damage` already exists for this purpose (the tearing paths in
-  `kms/platform_hooks.rs` and `kms/scanout.rs` use it). It still raises
-  `scene_structure_dirty`, so every output still ticks and an all-hidden cursor can
-  be assigned again when it moves back onto an output. It also sets
-  `cursor_only_wake`, which only the tearing cursor-compose gate reads
-  (`tearing_cursor_compose_deadline`); that gate requires the tearing cap to apply,
-  which this branch excludes.
 - **`CursorCommitInFlight` becomes a pre-walk skip in `TickOutcome::walked()`**, like
   `PendingAcks`/`RetryDeadline`/`NothingPending`. It returns before the walk today, but
   `walked()` counts it as a walk. `dormancy_inputs` then drops that output's retained
@@ -185,20 +181,18 @@ reads the buffer live. yserver does the same split.
   (computation order for `carried` and `projected`, the existing `WalkSink::reverse`,
   the live cursor appended after) hold on both paths without a separate replay.
 - **Invalidation.** An output's validated state is recomputed by a full walk when
-  any of these differs from what it was validated against:
-  - `SceneCompositor::structure_generation`. After this change it is bumped by every
-    structural setter: `note_structure_change`, `mark_scene_structure_damage_rect`,
-    and **`wake_for_damage`**, which does not bump it today. After Part 1 the callers
-    left on `wake_for_damage` are structural (or not clearly paints), so the bump
-    matches its meaning. The root-readback cache (`root_readback.rs:67`), which keys
-    on the same counter, then also refreshes after those structural changes; it no
-    longer sees cursor motion, which moved to `wake_for_cursor_damage`.
-    `wake_for_cursor_damage` and `wake_for_paint` do not bump it.
+  any of these differs from what it was validated against. Each is a mark taken at
+  the mutation itself, so validity does not depend on which wake scheduled the tick.
+  `SceneCompositor::structure_generation` and `scene_structure_dirty` are **not**
+  inputs: `wake_for_damage` still serves cursor motion, Present's `mark_dirty` and
+  other wakes that change no geometry, and making it invalidate would walk on every
+  one of them. `structure_generation` and its only readers (the root-readback cache,
+  `root_readback.rs:67`) are unchanged.
   - `TrackedWindows::generation()` (bumped by the map's own `DerefMut` guard,
     `backend.rs:138`, on any mutable access) and the backend's `shape_generation`.
-    These mark the mutation at the point where it happens, so a window or shape
-    change that forgot its wake still invalidates. PR #391's measurement saw the
-    window-map generation stable across 22,830 idle builds.
+    They cover window membership, map state, parent, stacking rank, position, size,
+    border width, depth (the COW probe) and both shapes. PR #391's measurement saw
+    the window-map generation stable across 22,830 idle builds.
   - `DrawableStore::topology_generation()`, **narrowed** to what visibility reads from
     the store:
     - Allocate, detach, rebind, decref and destroy bump it only when the xid binding
@@ -208,26 +202,34 @@ reads the buffer live. yserver does the same split.
       (`portable/clip.rs:519`) reads the same window-side state, so the narrowing
       serves both.
     - `set_scene_participating` and `set_redirected_target` keep their bumps.
-    - `set_content_offset` (`store.rs:1141`) gains a bump: `content_offset` positions
-      a node and its children (`decide_node`), so it is geometry.
+    - `set_content_offset` (`store.rs:1141`) gains a bump for every drawable kind,
+      redirect backing pixmaps included: `content_offset` positions a node and its
+      children (`decide_node`) and is read from the sampled drawable, so it is
+      geometry.
+    - The Root binding also covers the root's host storage extent, which places the
+      root (`root_node`): a logical root resize rebinds the Root drawable.
   - The top-level order (compared against a kept copy), this output's
     `OutputLayout`, and `cow_host_xid`. These are passed to the build itself, so they
     are compared directly.
   - Storage adoption (`Storage::adopt_exportable`) and any other change of the
-    sampled view or extent are **not** invalidation inputs: the per-tick half reads
-    them live.
-- **Today's contract becomes strict.** `walk_needed`'s documentation already requires
-  every mutation of a walk input to wake structurally. Today a site that forgot heals
-  at the next walk of any cause (a paint). After Part 2 it stays stale until the next
-  invalidation. The window, shape and store generations above are marks taken at the
-  mutation points themselves, so the window tree, shapes, bindings, routing,
-  participation and offset do not depend on the wake contract. The audit check below
-  catches what is left.
-- **Live-read guard.** If the per-tick half cannot find a kept node's source drawable,
-  or its view is null, the tick discards the output's validated state and walks in
-  full on the same tick. Under the existing invariant (a route is cleared or replaced
-  before its backing is released) this does not happen; the guard keeps a broken
-  invariant from sampling a dead handle and is logged once per occurrence.
+    sampled view or of the sampled extent used for UVs are **not** invalidation
+    inputs: the per-tick half reads them live, and they change no piece, emission or
+    occlusion.
+- **Storage invariants the split relies on** (existing, stated so the plan keeps
+  them): a source's existence and attachment `image_view` availability decide
+  emission and occlusion, so they are geometry, but they only change together with
+  an input above. Production allocation and DRI3 promotion install the attachment
+  and sample views together; redirect release clears or replaces the route
+  (`set_redirected_target`, which bumps) before dropping the backing. The audit
+  check catches a break of either.
+- **Scheduling still needs the wake.** The invalidation inputs decide whether a tick
+  walks; they do not schedule it. The scheduler and the pre-walk predicate run first,
+  and a change that misses its wake can leave stale `last_pieces` routing a later
+  paint to the old output only. The guarantee is that the next build an output makes
+  sees the change; the structural wake contract of `walk_needed` stays as it is for
+  scheduling.
+- The kept counters are the node count and the four collapse counters; the draw,
+  hidden-participant and content-classification counters are recomputed each tick.
 - **On a valid tick**, the tick skips `children_index`, the COW suppression probe
   (and its `cow_diag` formatting), `root_node`'s geometry and `visit_window_subtree`,
   and runs the per-tick half over the kept nodes. A valid tick counts as a walk for
@@ -238,10 +240,13 @@ reads the buffer live. yserver does the same split.
 - **Audit check.** While the damage audit is active (`YSERVER_DAMAGE_AUDIT=1`, an
   existing flag), every valid tick is also checked against a full `Visibility::On`
   walk with the same live damage and `elsewhere`.
-  - The comparison covers the full pre-repaint result, before the tick updates
-    `last_pieces` or consumes it: draws, participants, sampled/pieces/presented ids,
-    snapshots, carried, projected damage and every `WalkStats` counter.
-  - A difference logs a validation mismatch, and the tick uses the full walk's result.
+  - The comparison covers the complete pre-repaint `SceneBuild`, before the tick
+    updates `last_pieces` or consumes it: draws, participants, sampled/pieces/presented
+    ids, snapshots with their ordered regions, carried, projected damage, every
+    `WalkStats` counter, and the cursor results (assignment, footprint rectangle,
+    record version, software-cursor tail).
+  - A difference logs a validation mismatch; the tick uses the full walk's result and
+    replaces the output's validated state with that walk's geometry.
   - This is in addition to the audit's pixel comparison, which only runs on eligible
     outputs and cannot attribute a divergence to validation.
 - Telemetry: full walks and valid ticks per second in the same line.
@@ -260,8 +265,11 @@ same production path, the mutation removes both and the test says so.
    participation change, in-place content-offset change (unchanged-extent
    configure), output layout change, COW materialization. The next tick walks in full
    and its result equals a fresh `Visibility::On` build. **Mutation:** per family,
-   remove the invalidation input(s) that carry it (for configure:
-   `structure_generation` and `TrackedWindows::generation()` together).
+   remove the invalidation input(s) that carry it. The layout case uses a
+   position-only CRTC move that keeps `OutputSceneState` (an output rebuild discards
+   it independently). The in-place offset case removes the topology and window
+   comparisons together. COW materialization removes the `cow_host_xid` and
+   top-level-order comparisons together.
 3. After an unchanged tree, a paint ticks on valid state. Its draws, participants,
    sampled/presented/pieces ids, snapshots, carried and projected damage and
    `WalkStats` equal a fresh `Visibility::On` build. The fresh build runs at the same
@@ -287,11 +295,14 @@ same production path, the mutation removes both and the test says so.
 7. A pixmap is created and freed after a valid tick, then a paint lands. The next
    tick is valid. **Mutation:** pixmap allocation bumps `topology_generation` again.
 8. Two outputs. Output 1 has a cursor-only commit in flight. A paint visible only on
-   output 1 is composed on output 1 once the commit retires. **Mutation:**
-   `walked()` counts `CursorCommitInFlight` as a walk.
-9. Software cursor (hardware cursor strategy off), after a valid tick: pointer motion
-   through the production input path. The next tick is valid and draws the cursor at
-   the new position. **Mutation:** the motion branch calls `wake_for_damage` again.
+   output 1, then the production `maybe_composite` path runs before the cursor commit
+   retires, with output 0 ready and `scene_structure_dirty` clear. The paint is
+   composed on output 1 once the commit retires. **Mutation:** `walked()` counts
+   `CursorCommitInFlight` as a walk.
+9. After a valid tick, a wake that changes no geometry (software-cursor motion through
+   the production input path, and a deferred Present reaching `mark_dirty`). The next
+   tick is valid and draws the cursor at its new position. **Mutation:** the
+   invalidation also compares `structure_generation`, bumped in `wake_for_damage`.
 
 ## Measurement
 
@@ -310,7 +321,7 @@ same production path, the mutation removes both and the test says so.
 ## Provenance
 
 - yserver's own code (`scene/tick.rs`, `scene/build.rs`, `scene/walk.rs`,
-  `scene/damage.rs`, `store.rs`, `portable/pointer.rs`).
+  `scene/damage.rs`, `store.rs`).
 - Reference behaviour, Xorg (MIT): `mi/mivaltree.c`. `miComputeClips` is already the
   model of `visit_window_subtree` (it cites it line by line); what this design takes
   is *when* it runs: `miValidateTree` after a structural change, never for a paint.
