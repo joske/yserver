@@ -6,11 +6,13 @@
 uses 8.75% of a core against Xorg's 6.07%. Samueru's frame-pointer profile
 (`/data/Projects/claude-scratch/issue-388/samueru-3/x/yserver-children.txt`) puts
 `build_scene_with` at 16.9% of yserver's user samples; `visit_window_subtree` alone
-is 8.9% and `children_index` 4.75%. His run of the children-index cache (closed
-PR #391) counted **22,830 scene builds in 60 s (~380/s)** against ~50 page flips/s,
-with the window map unchanged across all of them: each build recomputes the same
-visibility for a tree that did not change. The counts do not say which wake started
-each build or how it ended; Part 1's telemetry measures that.
+is 8.9% inclusive (4.9% self) and `children_index` 4.75%. His run of the
+children-index cache (closed PR #391) counted **22,830 scene builds in 60 s (~380/s)**
+against ~50 page flips/s, with the window-map generation unchanged across all of them:
+the window tree did not change, yet each build recomputes visibility. (Visibility also
+depends on shapes, store topology, output layout and the COW; the run did not record
+those.) The counts do not say which wake started each build. Part 1's counters show
+which `walk_needed` predicate admitted each build, not which producer woke it.
 
 Two things in the code cause this:
 
@@ -294,8 +296,11 @@ same production path, the mutation removes both and the test says so.
    the tick's build path, not the uncached draw helper. **Mutation:** the valid tick
    skips the root node.
 4. DRI3 export promotion after a valid tick.
-   - Setup: a visible **Automatic**-redirected window, exported through the DRI3
-     pixmap entry point on an export-capable ICD. The promotion must succeed.
+   - Setup: a visible **Automatic**-redirected window. Name its backing with
+     `CompositeNameWindowPixmap`, then export that pixmap through the DRI3 pixmap entry
+     point on an export-capable ICD (the entry point rejects a window XID). The
+     promotion must succeed and must change the view the scene samples for the
+     window.
    - Then an ordinary paint schedules the next tick, with no structural change.
    - Assert the next tick is valid (no full walk) and the sampled view in its scene,
      before submission, is the new one.
