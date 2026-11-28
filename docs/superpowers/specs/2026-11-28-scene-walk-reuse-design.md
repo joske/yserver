@@ -98,6 +98,11 @@ Two things in the code cause this:
 
 - New `SceneCompositor::wake_for_paint()`. It keeps the damage-audit event recording
   that `wake_for_damage` does, but it does **not** raise `scene_structure_dirty`.
+  - Exception: while the damage audit is active (`YSERVER_DAMAGE_AUDIT=1`, an existing
+    flag) it raises `scene_structure_dirty` as `wake_for_damage` does today. A paint
+    that wrote pixels without recording store damage would otherwise never schedule
+    a tick, and the audit could not see the very failure this part relies on not
+    happening.
   - The painted drawable's presentation damage (`DrawableStore::damage`) schedules the
     compose and makes an output tick, through `pending_presentation_for_output`.
   - Engine paints (`engine/fill_copy.rs`, `engine/text.rs`, `engine/glyphs.rs`,
@@ -136,11 +141,15 @@ Two things in the code cause this:
   wake left to compose it. Today the paint's dirty flag masks this, because it survives
   the skip. Part 1 removes that flag, so this fix is part of Part 1. Dormancy rules are
   unchanged: the output speaks through its retained pieces, as the other skips do.
-- Telemetry: the existing scene telemetry line gains a per-cause tick count. For each
-  tick that builds a scene it counts the first `walk_needed` input that was true:
-  structure, presentation, first frame, owed, pending structure, or audit. The 380
-  builds/s against ~50 flips/s show that most builds compose nothing, but not which
-  wake caused them. These counts answer that.
+- Telemetry: the existing scene telemetry line gains per-output build eligibility
+  counters. For each output build it counts the first `walk_needed` input that was
+  true, in the predicate's order: structure, presentation, first frame, owed,
+  pending structure, or audit. The `structure` bucket still mixes every wake that
+  raises the dirty flag (structural changes, cursor motion, deferred Present, carried
+  damage) and takes precedence over pending presentation damage, so the counters say
+  which predicate admitted a build, not which producer woke it or how the build
+  ended. They show how many builds paints still cause after the split, and how many
+  remain on the dirty flag.
 
 ### Part 2 — validate visibility on structural change
 
@@ -222,6 +231,11 @@ reads the buffer live. yserver does the same split.
   and sample views together; redirect release clears or replaces the route
   (`set_redirected_target`, which bumps) before dropping the backing. The audit
   check catches a break of either.
+- **A kept node whose source does not resolve.** The live lookup returns nothing only
+  if one of those invariants broke. The tick then discards the output's validated
+  state and walks in full on the same tick; under the audit this counts and logs as a
+  validation mismatch. This is the handling of the lookup's empty case, not a
+  separate check.
 - **Scheduling still needs the wake.** The invalidation inputs decide whether a tick
   walks; they do not schedule it. The scheduler and the pre-walk predicate run first,
   and a change that misses its wake can leave stale `last_pieces` routing a later
@@ -268,8 +282,11 @@ same production path, the mutation removes both and the test says so.
    remove the invalidation input(s) that carry it. The layout case uses a
    position-only CRTC move that keeps `OutputSceneState` (an output rebuild discards
    it independently). The in-place offset case removes the topology and window
-   comparisons together. COW materialization removes the `cow_host_xid` and
-   top-level-order comparisons together.
+   comparisons together. COW materialization allocates a `Window` drawable and
+   inserts its geometry, so its mutation removes the topology, window,
+   `cow_host_xid` and top-level-order comparisons together. A top-level restack
+   advances the window generation and changes the order, so its mutation removes
+   both.
 3. After an unchanged tree, a paint ticks on valid state. Its draws, participants,
    sampled/presented/pieces ids, snapshots, carried and projected damage and
    `WalkStats` equal a fresh `Visibility::On` build. The fresh build runs at the same
