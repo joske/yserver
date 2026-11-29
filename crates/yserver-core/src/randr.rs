@@ -4,6 +4,9 @@ use yserver_protocol::x11::randr as proto;
 
 use crate::properties::PropertyValue;
 
+/// The RandR `DPI` value for a scale of 1.0.
+pub const DEFAULT_OUTPUT_DPI: i32 = 96;
+
 mod user_modes;
 pub use user_modes::{RandrUserModes, RandrView, UserMode};
 
@@ -25,7 +28,7 @@ pub use yserver_protocol::x11::randr::transform::{
 /// rather than on `RandrOutput` itself, because hotplug rebuilds
 /// `RandrState` wholesale via `RandrState::from_outputs*` while output ids
 /// stay stable — the property store must survive that rebuild.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RandrOutputProperty {
     /// The value currently visible to `RRGetOutputProperty(pending=false)`.
     /// `None` for a property that has only been `Configure`d, never

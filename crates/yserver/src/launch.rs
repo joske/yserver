@@ -130,6 +130,8 @@ pub struct LaunchOptions {
     pub show_version: bool,
     /// `-layout NAME` — XKB layout for the startup keymap (Xorg-style).
     pub layout: Option<String>,
+    /// `-dpi DPI` — initial RandR `DPI` on every output (default 96).
+    pub output_dpi: Option<i32>,
     /// VRR policy for direct scanout: disabled or property-controlled.
     pub vrr: VrrMode,
     /// What happens when the last established client disconnects:
@@ -336,6 +338,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchOption
             );
         } else if arg == "-layout" {
             o.layout = Some(next_value(&mut it, "-layout")?);
+        } else if arg == "-dpi" {
+            let value = next_value(&mut it, "-dpi")?;
+            let dpi = value
+                .parse::<i32>()
+                .ok()
+                .filter(|&dpi| dpi >= 0)
+                .ok_or_else(|| {
+                    format!("invalid -dpi argument: {value} (expected a nonnegative integer)")
+                })?;
+            o.output_dpi = (dpi != 0).then_some(dpi);
         } else if matches!(arg.as_str(), "-listen" | "-nolisten") {
             let transport = next_value(&mut it, &arg)?;
             if transport == "tcp" {
@@ -1037,6 +1049,27 @@ mod tests {
     fn parse_layout_arg() {
         let opts = parse_args(["-layout".to_string(), "be".to_string()]).unwrap();
         assert_eq!(opts.layout.as_deref(), Some("be"));
+    }
+
+    #[test]
+    fn parse_dpi_consumes_value_and_leaves_display_alone() {
+        assert_eq!(parse(&[]).unwrap().output_dpi, None);
+        let opts = parse(&[":7", "-dpi", "120", "-dpi", "144"]).unwrap();
+        assert_eq!(opts.display, Some(7));
+        assert_eq!(opts.output_dpi, Some(144));
+        assert_eq!(parse(&["-dpi", "144"]).unwrap().display, None);
+        assert_eq!(
+            parse(&["-dpi", "144", "-dpi", "0"]).unwrap().output_dpi,
+            None
+        );
+    }
+
+    #[test]
+    fn parse_dpi_rejects_negative_invalid_and_missing_values() {
+        for bad in ["-1", "1.5", "2147483648", ":7"] {
+            assert!(parse(&["-dpi", bad]).unwrap_err().contains("invalid -dpi"));
+        }
+        assert_eq!(parse(&["-dpi"]).unwrap_err(), "-dpi requires a value");
     }
 
     #[test]

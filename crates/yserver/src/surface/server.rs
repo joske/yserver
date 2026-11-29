@@ -287,7 +287,7 @@ fn serve(
         topology.width,
         topology.height
     );
-    let mut state = topology.into_server_state();
+    let mut state = topology.into_server_state_with_dpi(opts.output_dpi);
     crate::clock::init(state.start_instant);
     install_backend_root_bindings(&mut state, &backend);
     yserver_core::core_loop::process_request::install_default_font(&mut state, &mut backend)?;
