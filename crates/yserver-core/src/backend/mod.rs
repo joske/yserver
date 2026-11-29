@@ -141,12 +141,19 @@ impl BackendTopology {
     /// does.
     #[must_use]
     pub fn into_server_state(self) -> crate::server::ServerState {
-        let mut state = crate::server::ServerState::with_randr_outputs_and_modes(
+        self.into_server_state_with_dpi(None)
+    }
+
+    /// Like [`Self::into_server_state`], with an optional startup DPI override.
+    #[must_use]
+    pub fn into_server_state_with_dpi(self, output_dpi: Option<i32>) -> crate::server::ServerState {
+        let mut state = crate::server::ServerState::with_randr_topology(
             self.width,
             self.height,
             self.outputs,
             self.modes,
             self.capabilities,
+            output_dpi.unwrap_or(crate::randr::DEFAULT_OUTPUT_DPI),
         );
         state.randr.set_providers(self.providers);
         state.randr.limits = self.limits;

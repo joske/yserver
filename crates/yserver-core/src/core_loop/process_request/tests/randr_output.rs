@@ -1169,6 +1169,132 @@ fn change_output_property_header(body_len: usize) -> RequestHeader {
 }
 
 #[test]
+fn randr_dpi_is_writable_and_follows_output_lifetime() {
+    use yserver_protocol::x11::randr as rr;
+
+    let mut state = ServerState::new();
+    let first = state.randr.outputs[0].clone();
+    let second = crate::randr::RandrOutput {
+        output_id: 0x40,
+        crtc_id: 0x41,
+        name: "DP-2".into(),
+        ..first.clone()
+    };
+    let topology = |outputs| crate::randr::RandrState::from_outputs(0, outputs);
+    state.replace_randr_state(topology(vec![first.clone(), second.clone()]));
+
+    let mut backend = RecordingBackend::new();
+    let mut peer = install_client(&mut state, 1);
+    state
+        .randr_select_masks
+        .insert((1, ROOT_WINDOW), rr::NOTIFY_MASK_OUTPUT_PROPERTY);
+    let dpi = state.atoms.id_for("DPI").expect("DPI atom was seeded").0;
+    const INTEGER: u32 = 19;
+    let mut request = |state: &mut ServerState, minor, body: &[u8]| {
+        handle_randr_request(
+            state,
+            &mut backend,
+            ClientId(1),
+            SequenceNumber(1),
+            RequestHeader {
+                opcode: 128,
+                data: minor,
+                length_units: u32::try_from(1 + body.len() / 4).unwrap(),
+            },
+            body,
+        )
+        .unwrap();
+        read_all_available(&mut peer)
+    };
+    let word =
+        |bytes: &[u8], offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let get = |output| {
+        [output, dpi, INTEGER, 0, 1, 0]
+            .map(u32::to_le_bytes)
+            .concat()
+    };
+    let assert_value = |reply: &[u8], value| {
+        assert_eq!(reply.len(), 36);
+        assert_eq!(&reply[..2], &[1, 32]);
+        assert_eq!((word(reply, 8), word(reply, 16)), (INTEGER, 1));
+        assert_eq!(word(reply, 32), value);
+    };
+
+    assert_value(
+        &request(
+            &mut state,
+            rr::RR_GET_OUTPUT_PROPERTY,
+            &get(first.output_id),
+        ),
+        96,
+    );
+    assert_value(
+        &request(
+            &mut state,
+            rr::RR_GET_OUTPUT_PROPERTY,
+            &get(second.output_id),
+        ),
+        96,
+    );
+
+    let event = request(
+        &mut state,
+        rr::RR_CHANGE_OUTPUT_PROPERTY,
+        &change_output_property_body(first.output_id, dpi, INTEGER, 32, 0, &144u32.to_le_bytes()),
+    );
+    assert_eq!(event.len(), 32);
+    assert_eq!(&event[..2], &[90, rr::NOTIFY_OUTPUT_PROPERTY]);
+    assert_eq!((word(&event, 8), word(&event, 12)), (first.output_id, dpi));
+    assert_eq!(event[20], rr::PROPERTY_NEW_VALUE);
+
+    // Reprojection can disconnect an output without destroying its ID.
+    let mut disconnected = first.clone();
+    disconnected.connected = false;
+    state.replace_randr_state(topology(vec![disconnected, second.clone()]));
+    assert_value(
+        &request(
+            &mut state,
+            rr::RR_GET_OUTPUT_PROPERTY,
+            &get(first.output_id),
+        ),
+        144,
+    );
+    assert_value(
+        &request(
+            &mut state,
+            rr::RR_GET_OUTPUT_PROPERTY,
+            &get(second.output_id),
+        ),
+        96,
+    );
+
+    let delete = [first.output_id, dpi].map(u32::to_le_bytes).concat();
+    let event = request(&mut state, rr::RR_DELETE_OUTPUT_PROPERTY, &delete);
+    assert_eq!(event.len(), 32);
+    assert_eq!(event[20], rr::PROPERTY_DELETE);
+    state.replace_randr_state(topology(vec![first.clone(), second.clone()]));
+    let absent = request(
+        &mut state,
+        rr::RR_GET_OUTPUT_PROPERTY,
+        &get(first.output_id),
+    );
+    assert_eq!(absent.len(), 32);
+    assert_eq!(&absent[..2], &[1, 0]);
+    assert_eq!(word(&absent, 8), 0);
+
+    state.replace_randr_state(topology(vec![second.clone()]));
+    state.replace_randr_state(topology(vec![first.clone(), second]));
+    assert_value(
+        &request(
+            &mut state,
+            rr::RR_GET_OUTPUT_PROPERTY,
+            &get(first.output_id),
+        ),
+        96,
+    );
+}
+
+#[test]
 fn randr_change_output_property_creates_and_notifies() {
     use yserver_protocol::x11::randr as x11randr;
 
@@ -2316,10 +2442,14 @@ fn randr_list_output_properties_includes_stored_atoms() {
     let reply = read_all_available(&mut peer);
     assert_eq!(reply[0], 1);
     let n_atoms = u16::from_le_bytes(reply[8..10].try_into().unwrap());
-    assert_eq!(n_atoms, 1);
+    assert_eq!(n_atoms, 2);
     assert_eq!(
         u32::from_le_bytes(reply[32..36].try_into().unwrap()),
         property.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(reply[36..40].try_into().unwrap()),
+        state.atoms.id_for("DPI").unwrap().0
     );
 }
 
@@ -2369,7 +2499,7 @@ fn randr_list_output_properties_orders_newest_first() {
     .expect("list");
     let reply = read_all_available(&mut peer);
     let n_atoms = u16::from_le_bytes(reply[8..10].try_into().unwrap());
-    assert_eq!(n_atoms, 2);
+    assert_eq!(n_atoms, 3);
     // Xorg's RRCreateOutputProperty prepends onto a linked list, so
     // ListOutputProperties enumerates newest-first.
     assert_eq!(
@@ -2380,5 +2510,9 @@ fn randr_list_output_properties_orders_newest_first() {
     assert_eq!(
         u32::from_le_bytes(reply[36..40].try_into().unwrap()),
         first.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(reply[40..44].try_into().unwrap()),
+        state.atoms.id_for("DPI").unwrap().0
     );
 }

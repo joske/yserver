@@ -1,3 +1,4 @@
+mod randr;
 #[cfg(test)]
 mod tests;
 use std::{
@@ -16,7 +17,7 @@ use yserver_protocol::x11::{
 };
 
 use crate::{
-    randr::{RandrOutput, RandrOutputProperty, RandrState},
+    randr::{RandrOutputProperty, RandrState},
     resources::{COMPOSITE_OVERLAY_WINDOW, ROOT_WINDOW, ResourceTable},
     transport::Transport,
 };
@@ -1164,11 +1165,11 @@ pub struct ServerState {
     /// Rebuilds preserve only explicit choices; automatic defaults may follow
     /// the best currently connected output.
     pub randr_primary_output_explicit: bool,
-    /// Client-set RANDR output properties (`RRChangeOutputProperty` /
-    /// `RRConfigureOutputProperty`), keyed by output id then property atom.
+    /// RANDR output properties, keyed by output id then property atom.
     /// See [`RandrOutputProperty`] for why this lives beside `randr` rather
     /// than inside `RandrState`.
     pub randr_output_properties: HashMap<u32, Vec<(AtomId, RandrOutputProperty)>>,
+    pub(crate) startup_output_dpi: i32,
     /// RANDR 1.5 client-defined monitors in `SetMonitor` order. See
     /// [`crate::randr::ClientMonitor`] for why this lives beside `randr`.
     pub randr_client_monitors: Vec<crate::randr::ClientMonitor>,
@@ -2063,6 +2064,11 @@ impl ServerState {
 
     #[must_use]
     pub fn with_geometry(width: u16, height: u16) -> Self {
+        let randr = RandrState::nested(0, width, height);
+        Self::with_geometry_and_randr(width, height, randr, crate::randr::DEFAULT_OUTPUT_DPI)
+    }
+
+    fn with_geometry_and_randr(width: u16, height: u16, randr: RandrState, dpi: i32) -> Self {
         let mut resources = ResourceTable::new();
         if let Some(root) = resources.window_mut(ROOT_WINDOW) {
             root.width = width;
@@ -2128,7 +2134,7 @@ impl ServerState {
                     },
                 );
         }
-        Self {
+        let mut state = Self {
             atoms,
             resources,
             clients: HashMap::new(),
@@ -2137,10 +2143,11 @@ impl ServerState {
             start_instant: Instant::now(),
             host_access: crate::core_loop::auth::HostAccessHandle::default(),
             receive_request: None,
-            randr: RandrState::nested(0, width, height),
+            randr,
             randr_select_masks: HashMap::new(),
             randr_primary_output_explicit: false,
             randr_output_properties: HashMap::new(),
+            startup_output_dpi: dpi,
             randr_client_monitors: Vec::new(),
             randr_user_modes: crate::randr::RandrUserModes::default(),
             randr_unsupported_warned_mask: 0,
@@ -2253,50 +2260,9 @@ impl ServerState {
             xtest_device_atom,
             xi_device_enabled_atom,
             float_atom,
-        }
-    }
-
-    /// Build a `ServerState` seeded with a caller-supplied set of
-    /// RANDR outputs (e.g. from `KmsBackend::randr_outputs`). The
-    /// aggregated screen extent from `outputs` overrides `width` /
-    /// `height` for the root window when non-zero.
-    #[must_use]
-    pub fn with_randr_outputs(
-        width: u16,
-        height: u16,
-        outputs: Vec<RandrOutput>,
-        capabilities: BackendCapabilities,
-    ) -> Self {
-        let mode_table = RandrState::from_outputs(0, outputs.clone()).mode_table;
-        Self::with_randr_outputs_and_modes(width, height, outputs, mode_table, capabilities)
-    }
-
-    /// Build a `ServerState` seeded with a caller-supplied set of
-    /// RANDR outputs and explicit mode table.
-    #[must_use]
-    pub fn with_randr_outputs_and_modes(
-        width: u16,
-        height: u16,
-        outputs: Vec<RandrOutput>,
-        mode_table: Vec<crate::randr::RandrMode>,
-        capabilities: BackendCapabilities,
-    ) -> Self {
-        let mut s = Self::with_geometry(width, height);
-        s.randr = RandrState::from_outputs_with_modes(0, outputs, mode_table);
-        s.dpms = DpmsState::new(capabilities.dpms_capable);
-        s.glx_tfp_supported = capabilities.glx_tfp_supported;
-        s.glx_vendor_names = capabilities.glx_vendor_names;
-        // Re-apply aggregated screen extent to root window if outputs
-        // imply a different size than the (width, height) args.
-        if let Some(root) = s.resources.window_mut(ROOT_WINDOW) {
-            root.width = s.randr.screen_width;
-            root.height = s.randr.screen_height;
-        }
-        if let Some(overlay) = s.resources.window_mut(COMPOSITE_OVERLAY_WINDOW) {
-            overlay.width = s.randr.screen_width;
-            overlay.height = s.randr.screen_height;
-        }
-        s
+        };
+        state.sync_randr_output_properties();
+        state
     }
 
     /// Allocate the next monotonic Present completion id (never 0).

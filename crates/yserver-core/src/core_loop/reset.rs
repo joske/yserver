@@ -436,7 +436,7 @@ pub(crate) fn reset_generation(
         .as_ref()
         .map(crate::rootless::Rootless::for_next_generation);
     let topology = BackendTopology::from_backend(backend);
-    let mut fresh = topology.into_server_state();
+    let mut fresh = topology.into_server_state_with_dpi(Some(state.startup_output_dpi));
     // The one session field that survives literally (the VidMode gamma
     // below is the screen's, not the session's). X11 timestamps must not
     // go backwards: a client reconnecting a millisecond after a reset
@@ -578,7 +578,7 @@ mod tests {
     };
     use crate::{
         backend::{
-            Backend, CrtcConfigToken, PixmapHandle, WindowHandle,
+            Backend, BackendTopology, CrtcConfigToken, PixmapHandle, WindowHandle,
             recording::{RecordedCall, RecordingBackend},
         },
         core_loop::{
@@ -1677,6 +1677,37 @@ mod tests {
             state
                 .access_resource_owner(ResourceId(id), crate::access::ResourceKind::RandrMode)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn reset_generation_restores_startup_output_dpi() {
+        let mut backend = backend_with_topology();
+        let mut state =
+            BackendTopology::from_backend(&mut backend).into_server_state_with_dpi(Some(144));
+        let output = state.randr.outputs[0].output_id;
+        let props = state.randr_output_properties.get_mut(&output).unwrap();
+        let current = props[0].1.current.as_mut().unwrap();
+        assert_eq!(current.data, 144i32.to_le_bytes());
+        current.data = 192i32.to_le_bytes().to_vec();
+        let p = poll();
+        reset_generation(
+            &mut state,
+            &mut backend,
+            p.registry(),
+            &GenerationCounter::new(),
+            &setup_thread::make_registry(),
+            &InputInventory::new(),
+            Locals::new().borrow(),
+        )
+        .expect("reset");
+
+        let dpi = state.atoms.id_for("DPI").unwrap();
+        let props = &state.randr_output_properties[&output];
+        let (_, property) = props.iter().find(|(atom, _)| *atom == dpi).unwrap();
+        assert_eq!(
+            property.current.as_ref().unwrap().data,
+            144i32.to_le_bytes()
         );
     }
 

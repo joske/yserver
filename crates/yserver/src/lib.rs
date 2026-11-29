@@ -841,7 +841,7 @@ pub fn run(opts: launch::LaunchOptions) -> io::Result<()> {
     let topology = BackendTopology::from_backend(&mut backend);
     let (fb_w, fb_h) = (topology.width, topology.height);
     log::info!("yserver: scanout {fb_w}x{fb_h}");
-    let mut state = topology.into_server_state();
+    let mut state = topology.into_server_state_with_dpi(opts.output_dpi);
     // Seed the core's master sprite snapshot from the same real KMS cursor
     // position used by libinput. Slave routing on the first motion must see
     // the startup sprite window, before the master processes that motion.

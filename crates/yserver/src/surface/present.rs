@@ -97,7 +97,9 @@ impl XBackend<SurfacePlatform> {
                 .iter()
                 .map(|m| (m.mode_id, m.width, m.height))
                 .collect::<Vec<_>>();
-        state.randr = RandrState::from_outputs_with_modes(set_time, outputs, modes);
+        state.replace_randr_state(RandrState::from_outputs_with_modes(
+            set_time, outputs, modes,
+        ));
         let randr = &mut state.randr;
         (
             randr.screen_width,

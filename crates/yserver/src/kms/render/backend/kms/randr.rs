@@ -1095,8 +1095,9 @@ impl KmsBackend {
         let providers = self.randr_providers();
         let new_ts = set_time.unwrap_or(prev_ts);
         let ts_now = state.timestamp_now();
-        state.randr =
-            yserver_core::randr::RandrState::from_outputs_with_modes(new_ts, outputs, mode_table);
+        state.replace_randr_state(yserver_core::randr::RandrState::from_outputs_with_modes(
+            new_ts, outputs, mode_table,
+        ));
         // CRTC transforms are client-owned, like the logical size below.
         state.randr.restore_crtc_transforms(prev_transforms);
         let associations: Vec<(u32, u32)> = self

@@ -6,7 +6,7 @@ yserver - X11 server for KMS/DRM on Linux, FreeBSD and OpenBSD
 
 # SYNOPSIS
 
-*yserver* [:_display_] [vt_N_] [-auth _file_] [-displayfd _fd_] [-layout _layout_] [-listen _protocol_] [-nolisten _protocol_] [-noreset|-reset|-terminate] [-query _host_|-indirect _host_|-broadcast] [-port _n_] [-from _address_] [-class _string_] [-displayID _string_] [-once] [--vrr [all]] [--version]
+*yserver* [:_display_] [vt_N_] [-auth _file_] [-displayfd _fd_] [-layout _layout_] [-dpi _dpi_] [-listen _protocol_] [-nolisten _protocol_] [-noreset|-reset|-terminate] [-query _host_|-indirect _host_|-broadcast] [-port _n_] [-from _address_] [-class _string_] [-displayID _string_] [-once] [--vrr [all]] [--version]
 
 # DESCRIPTION
 
@@ -56,6 +56,14 @@ entries say so. *--version* reports what this binary was built with.
 
 *-layout* _layout_
 	XKB layout name, e.g. *be*.
+
+*-dpi* _dpi_
+	Set the initial RandR *DPI* property on each output to a positive
+	integer. The default is *96* (1× scaling); *144* means 1.5×. Pass *0* to
+	use the default. The last *-dpi* option wins. To change one output at runtime, use
+	*xrandr --output* _name_ *--set DPI 144*.
+	Applications must opt in to this property. It does not change screen
+	dimensions, physical output sizes or server-side rendering.
 
 *--vrr*
 	Enable adaptive sync for a client window in direct scanout when its

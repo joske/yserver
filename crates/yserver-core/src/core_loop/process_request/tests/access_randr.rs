@@ -1409,7 +1409,7 @@ fn configure_output_property_denied_keeps_metadata() {
         .randr_output_properties
         .entry(output.0)
         .or_default()
-        .push((yserver_protocol::x11::AtomId(property), baseline.clone()));
+        .push((yserver_protocol::x11::AtomId(property), baseline));
     fixture
         .state
         .randr_select_masks
@@ -1427,16 +1427,12 @@ fn configure_output_property_denied_keeps_metadata() {
         )));
 
     let backend_calls_before = fixture.backend.calls();
+    let properties_before = fixture.state.randr_output_properties[&output.0].clone();
     let bytes = run_request(&mut fixture, 128, rr::RR_CONFIGURE_OUTPUT_PROPERTY, &body);
-    let entries = &fixture.state.randr_output_properties[&output.0];
-    assert_eq!(entries.len(), 1);
-    let stored = &entries[0].1;
-    assert_eq!(stored.current, baseline.current);
-    assert_eq!(stored.pending, baseline.pending);
-    assert_eq!(stored.is_pending, baseline.is_pending);
-    assert_eq!(stored.range, baseline.range);
-    assert_eq!(stored.immutable, baseline.immutable);
-    assert_eq!(stored.valid_values, baseline.valid_values);
+    assert_eq!(
+        fixture.state.randr_output_properties[&output.0],
+        properties_before
+    );
     assert_policy_error(&bytes, 128, rr::RR_CONFIGURE_OUTPUT_PROPERTY);
     assert_eq!(fixture.backend.calls(), backend_calls_before);
 
@@ -1476,7 +1472,7 @@ fn change_output_property_denied_keeps_value() {
         .randr_output_properties
         .entry(output.0)
         .or_default()
-        .push((yserver_protocol::x11::AtomId(property), baseline.clone()));
+        .push((yserver_protocol::x11::AtomId(property), baseline));
     fixture
         .state
         .randr_select_masks
@@ -1493,16 +1489,12 @@ fn change_output_property_denied_keeps_value() {
         )));
 
     let backend_calls_before = fixture.backend.calls();
+    let properties_before = fixture.state.randr_output_properties[&output.0].clone();
     let bytes = run_request(&mut fixture, 128, rr::RR_CHANGE_OUTPUT_PROPERTY, &body);
-    let entries = &fixture.state.randr_output_properties[&output.0];
-    assert_eq!(entries.len(), 1);
-    let stored = &entries[0].1;
-    assert_eq!(stored.current, baseline.current);
-    assert_eq!(stored.pending, baseline.pending);
-    assert_eq!(stored.is_pending, baseline.is_pending);
-    assert_eq!(stored.range, baseline.range);
-    assert_eq!(stored.immutable, baseline.immutable);
-    assert_eq!(stored.valid_values, baseline.valid_values);
+    assert_eq!(
+        fixture.state.randr_output_properties[&output.0],
+        properties_before
+    );
     assert_policy_error(&bytes, 128, rr::RR_CHANGE_OUTPUT_PROPERTY);
     assert_eq!(fixture.backend.calls(), backend_calls_before);
 
@@ -1546,7 +1538,7 @@ fn get_output_property_delete_denied_keeps_property() {
         .randr_output_properties
         .entry(output.0)
         .or_default()
-        .push((AtomId(property), baseline.clone()));
+        .push((AtomId(property), baseline));
     fixture
         .state
         .randr_select_masks
@@ -1562,21 +1554,17 @@ fn get_output_property_delete_denied_keeps_property() {
         )));
 
     let backend_calls_before = fixture.backend.calls();
+    let properties_before = fixture.state.randr_output_properties[&output.0].clone();
     let bytes = run_request(
         &mut fixture,
         128,
         rr::RR_GET_OUTPUT_PROPERTY,
         &output_get_property_body(output, property, 1),
     );
-    let entries = &fixture.state.randr_output_properties[&output.0];
-    assert_eq!(entries.len(), 1);
-    let stored = &entries[0].1;
-    assert_eq!(stored.current, baseline.current);
-    assert_eq!(stored.pending, baseline.pending);
-    assert_eq!(stored.is_pending, baseline.is_pending);
-    assert_eq!(stored.range, baseline.range);
-    assert_eq!(stored.immutable, baseline.immutable);
-    assert_eq!(stored.valid_values, baseline.valid_values);
+    assert_eq!(
+        fixture.state.randr_output_properties[&output.0],
+        properties_before
+    );
     assert_policy_error(&bytes, 128, rr::RR_GET_OUTPUT_PROPERTY);
     assert_eq!(fixture.backend.calls(), backend_calls_before);
 
