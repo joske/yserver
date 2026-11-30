@@ -11,14 +11,14 @@
 
 use super::{
     access_notify_support::{
-        ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED, NOTIFY_RECEIVER_DENIED as DENIED,
-        NOTIFY_SENDER as SENDER, NotifyFixture, property_change_body, receive_trace,
-        request_opcodes,
+        DENY, ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
+        NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
+        check_row, property_change_body, receive_trace, request_opcodes,
     },
     extensions::ExtensionHook,
 };
 use crate::{
-    access::{Decision, DenyError, EventBatch, EventDescription, EventSubject},
+    access::{Decision, EventBatch, EventDescription, EventSubject},
     backend::{KeyboardMappingChange, XkbNewKeyboardInfo, XkbSetEvent, XkbSetOutcome},
     core_loop::{InputOrigin, fanout::fanout_event_to_clients_with_receive, xkb_select},
     host_x11::HostKeyEvent,
@@ -32,10 +32,6 @@ use yserver_protocol::x11::{
 const XKB_EVENT_BASE: u8 = 85;
 const XKB_MAJOR: u8 = 136;
 const NON_XKB: ClientId = ClientId(4);
-const DENY: Decision = Decision::Deny(DenyError {
-    code: yserver_protocol::x11::error::BAD_ACCESS,
-    value: 0,
-});
 
 // XkbSelectEvents `which` bits (XKB.h).
 const SEL_NEW_KEYBOARD: u16 = 1 << 0;
@@ -82,21 +78,27 @@ fn each(clients: &[ClientId], request: Option<(u8, u8)>, xkb_type: u8) -> Vec<Ex
 
 // ---- fixture -------------------------------------------------------------
 
-fn base_fixture() -> NotifyFixture {
-    let mut f = NotifyFixture::new();
+/// XKB extension info the backend answers with, and the receivers' sequences.
+fn use_xkb(f: &mut NotifyFixture) {
     f.backend.xkb_info_result = Some((XKB_MAJOR, XKB_EVENT_BASE, 0));
     for (client, sequence) in [(DENIED, 0x1234), (ALLOWED, 0x5678)] {
         f.state.clients[&client.0]
             .last_sequence
             .store(sequence, Ordering::Relaxed);
     }
-    // Timestamps read zero, so separate runs produce identical bytes.
+}
+
+/// Fixture for the focused tests: XKB in use, timestamps reading zero.
+fn base_fixture() -> NotifyFixture {
+    let mut f = NotifyFixture::new();
+    use_xkb(&mut f);
     f.state.start_instant = std::time::Instant::now() + Duration::from_secs(30);
     f
 }
 
 /// XkbUseExtension + XkbSelectEvents(selectAll = `which`) on the core keyboard.
 fn select(f: &mut NotifyFixture, selections: &[(ClientId, u16)]) {
+    use_xkb(f);
     for (client, which) in selections {
         xkb_select::xkb_select_events(&mut f.state, client.0, 0x0100, *which);
     }
@@ -191,28 +193,9 @@ fn setup_key_indicators(f: &mut NotifyFixture) {
 
 // ---- runner --------------------------------------------------------------
 
-type Streams = Vec<(ClientId, Vec<u8>)>;
-
-struct Row {
-    name: &'static str,
-    setup: fn(&mut NotifyFixture),
-    drive: fn(&mut NotifyFixture),
-    expect: fn(&NotifyFixture) -> Vec<ExpectedReceive>,
-    /// `(xkbType, byte offset, bytes)` the site chooses, checked on every such frame.
-    fields: &'static [(u8, usize, &'static [u8])],
-}
-
-fn is_xkb(frame: &[u8]) -> bool {
-    frame[0] == XKB_EVENT_BASE
-}
-
-fn without_xkb_frames(bytes: &[u8]) -> Vec<u8> {
-    bytes
-        .chunks(32)
-        .filter(|e| !is_xkb(e))
-        .flatten()
-        .copied()
-        .collect()
+/// Every XKB frame is checked; its description is (type, XKB base).
+fn xkb_describe(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<EventDescription> {
+    (frame[0] == XKB_EVENT_BASE).then(|| desc(frame[1]))
 }
 
 /// State a Receive denial must leave as allow-all left it.
@@ -230,110 +213,6 @@ fn effects(f: &NotifyFixture) -> String {
             f.backend.xkb_mods,
         )
     )
-}
-
-/// Build, drive under `decide` (None = no policy), return streams, Receive trace, effects.
-fn run(
-    row: &Row,
-    decide: Option<fn(&super::extensions::RecordedExtensionCheck) -> Decision>,
-) -> (NotifyFixture, Streams, Vec<ExpectedReceive>, String) {
-    let mut f = base_fixture();
-    (row.setup)(&mut f);
-    let mut clients: Vec<_> = f.peers.keys().copied().map(ClientId).collect();
-    clients.sort_by_key(|c| c.0);
-    for client in &clients {
-        f.drain(*client);
-    }
-    let calls = decide.map(|decide| f.install_policy(move |_, call| decide(call)));
-    (row.drive)(&mut f);
-    assert!(
-        crate::core_loop::client_io::failed_writers(&f.state.clients).is_empty(),
-        "{}: delivery queued a disconnect",
-        row.name
-    );
-    let streams = clients.iter().map(|c| (*c, f.drain(*c))).collect();
-    let trace = calls.map_or_else(Vec::new, |calls| {
-        receive_trace(row.name, "policy", &calls.lock().unwrap())
-    });
-    let effects = effects(&f);
-    (f, streams, trace, effects)
-}
-
-fn check_row(row: &Row) {
-    let name = row.name;
-    let (_, plain, _, plain_effects) = run(row, None);
-    let (allow, streams, trace, allow_effects) = run(row, Some(|_| Decision::Allow));
-    assert_eq!(trace, (row.expect)(&allow), "{name}: Receive calls");
-    assert_eq!(streams, plain, "{name}: allow-all changed the bytes");
-    assert_eq!(
-        allow_effects, plain_effects,
-        "{name}: allow-all changed state"
-    );
-
-    for (client, bytes) in &streams {
-        let state = &allow.state.clients[&client.0];
-        let sequence = state.last_sequence.load(Ordering::Relaxed);
-        let sequence = match state.byte_order {
-            ClientByteOrder::LittleEndian => sequence.to_le_bytes(),
-            ClientByteOrder::BigEndian => sequence.to_be_bytes(),
-        };
-        let frames: Vec<&[u8]> = bytes.chunks(32).filter(|e| is_xkb(e)).collect();
-        let delivered: Vec<_> = frames.iter().map(|e| vec![desc(e[1])]).collect();
-        let checked: Vec<_> = trace
-            .iter()
-            .filter(|call| call.client == *client)
-            .map(|call| call.events.clone())
-            .collect();
-        assert_eq!(
-            delivered, checked,
-            "{name}: client {client:?} frames vs checks"
-        );
-        for frame in frames {
-            assert_eq!(frame[2..4], sequence, "{name}: client {client:?} sequence");
-        }
-    }
-    for (xkb_type, offset, bytes) in row.fields {
-        let frames: Vec<_> = streams
-            .iter()
-            .flat_map(|(_, s)| s.chunks(32))
-            .filter(|e| is_xkb(e) && e[1] == *xkb_type)
-            .collect();
-        assert!(!frames.is_empty(), "{name}: no xkbType {xkb_type} frame");
-        for frame in frames {
-            let field = &frame[*offset..*offset + bytes.len()];
-            assert_eq!(field, *bytes, "{name}: xkbType {xkb_type} @{offset}");
-        }
-    }
-
-    assert!(
-        trace.iter().any(|call| call.client == DENIED),
-        "{name}: denies nothing"
-    );
-    let deny = |call: &super::extensions::RecordedExtensionCheck| {
-        if call.hook == ExtensionHook::Receive && call.client == DENIED {
-            DENY
-        } else {
-            Decision::Allow
-        }
-    };
-    let (denied_fixture, denied, denied_trace, denied_effects) = run(row, Some(deny));
-    assert_eq!(
-        denied_trace,
-        (row.expect)(&denied_fixture),
-        "{name}: denial changed the Receive calls"
-    );
-    assert_eq!(
-        denied_effects, allow_effects,
-        "{name}: denial changed state"
-    );
-    for ((client, allowed), (_, got)) in streams.iter().zip(&denied) {
-        let want = if *client == DENIED {
-            without_xkb_frames(allowed)
-        } else {
-            allowed.clone()
-        };
-        assert_eq!(*got, want, "{name}: client {client:?} bytes under denial");
-    }
 }
 
 // ---- rows ----------------------------------------------------------------
@@ -369,7 +248,10 @@ const ROWS: &[Row] = &[
             )
         },
         expect: |_| each(&[DENIED, ALLOWED], Some((XKB_MAJOR, 5)), STATE),
-        fields: &[(STATE, 30, &[XKB_MAJOR, 5])],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![(desc(STATE), 30, vec![XKB_MAJOR, 5])],
+        effects,
     },
     Row {
         name: "K11+K10 physical key StateNotify and indicator follow-ups",
@@ -382,7 +264,15 @@ const ROWS: &[Row] = &[
                 .collect()
         },
         // keycode, eventType=KeyPress, no request; LED reason IndicatorState.
-        fields: &[(STATE, 28, &[38, 2, 0, 0]), (EXT_DEVICE, 10, &[0x10, 0])],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| {
+            vec![
+                (desc(STATE), 28, vec![38, 2, 0, 0]),
+                (desc(EXT_DEVICE), 10, vec![0x10, 0]),
+            ]
+        },
+        effects,
     },
     Row {
         name: "K12 ControlsNotify from XkbSetControls",
@@ -395,10 +285,15 @@ const ROWS: &[Row] = &[
             xkb_request(f, 0x2a6b, 7, &body);
         },
         expect: |_| each(&[DENIED, ALLOWED], Some((XKB_MAJOR, 7)), CONTROLS),
-        fields: &[
-            (CONTROLS, 12, &[1, 0, 0, 0]),
-            (CONTROLS, 26, &[XKB_MAJOR, 7]),
-        ],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| {
+            vec![
+                (desc(CONTROLS), 12, vec![1, 0, 0, 0]),
+                (desc(CONTROLS), 26, vec![XKB_MAJOR, 7]),
+            ]
+        },
+        effects,
     },
     Row {
         name: "K9 per-key repeat ControlsNotify from XkbSetMap",
@@ -411,10 +306,15 @@ const ROWS: &[Row] = &[
             xkb_request(f, 0x2a6b, 9, &set_map_body(8));
         },
         expect: |_| each(&[DENIED, ALLOWED], Some((XKB_MAJOR, 9)), CONTROLS),
-        fields: &[
-            (CONTROLS, 12, &[0, 0, 0, 0x40]),
-            (CONTROLS, 26, &[XKB_MAJOR, 9]),
-        ],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| {
+            vec![
+                (desc(CONTROLS), 12, vec![0, 0, 0, 0x40]),
+                (desc(CONTROLS), 26, vec![XKB_MAJOR, 9]),
+            ]
+        },
+        effects,
     },
     Row {
         name: "K1+K4 NewKeyboard and MapNotify from a _XKB_RULES_NAMES change",
@@ -436,7 +336,15 @@ const ROWS: &[Row] = &[
         },
         // The wire cause stays (0, 0); changed = Keycodes. The site chooses
         // nTypes = 4 for its whole-keymap MapNotify (xkb_layout.rs apply_rules_names_change).
-        fields: &[(NEW_KEYBOARD, 14, &[0, 0, 1, 0]), (MAP, 15, &[4])],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| {
+            vec![
+                (desc(NEW_KEYBOARD), 14, vec![0, 0, 1, 0]),
+                (desc(MAP), 15, vec![4]),
+            ]
+        },
+        effects,
     },
     Row {
         name: "K2 NewKeyboardNotify from XkbGetKbdByName reaches every client",
@@ -455,7 +363,10 @@ const ROWS: &[Row] = &[
             let clients: Vec<_> = f.state.clients.keys().copied().map(ClientId).collect();
             each(&clients, Some((XKB_MAJOR, 23)), NEW_KEYBOARD)
         },
-        fields: &[(NEW_KEYBOARD, 14, &[XKB_MAJOR, 23])],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![(desc(NEW_KEYBOARD), 14, vec![XKB_MAJOR, 23])],
+        effects,
     },
     Row {
         name: "K3 NewKeyboardNotify from an XkbSetMap keycode-range change",
@@ -482,7 +393,10 @@ const ROWS: &[Row] = &[
                 NEW_KEYBOARD,
             )
         },
-        fields: &[(NEW_KEYBOARD, 14, &[XKB_MAJOR, 9])],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![(desc(NEW_KEYBOARD), 14, vec![XKB_MAJOR, 9])],
+        effects,
     },
     Row {
         name: "K4 MapNotify from XkbSetMap: subject is the payload device",
@@ -504,7 +418,10 @@ const ROWS: &[Row] = &[
             xkb_request(f, 0x4c8d, 9, &set_map_body(8));
         },
         expect: |_| vec![rx(DENIED, Some((XKB_MAJOR, 9)), 3, MAP)],
-        fields: &[],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![],
+        effects,
     },
     Row {
         name: "K5 CompatMapNotify from XkbSetCompatMap",
@@ -521,7 +438,10 @@ const ROWS: &[Row] = &[
             xkb_request(f, 0x5d9e, 11, &[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         },
         expect: |_| each(&[DENIED, ALLOWED], Some((XKB_MAJOR, 11)), COMPAT),
-        fields: &[],
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![],
+        effects,
     },
     Row {
         name: "K6+K7 NamesNotify and IndicatorNames ExtensionDeviceNotify from XkbSetNames",
@@ -557,7 +477,10 @@ const ROWS: &[Row] = &[
             ]
             .concat()
         },
-        fields: &[(EXT_DEVICE, 10, &[0x04, 0])], // reason IndicatorNames
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![(desc(EXT_DEVICE), 10, vec![0x04, 0])],
+        effects,
     },
     Row {
         name: "K8+K10 indicator Map/State and ExtensionDeviceNotify from XkbSetIndicatorMap",
@@ -584,7 +507,10 @@ const ROWS: &[Row] = &[
             ]
             .concat()
         },
-        fields: &[(EXT_DEVICE, 10, &[0x18, 0])], // reason IndicatorMaps|IndicatorState
+        order: Order::Total,
+        describe: xkb_describe,
+        fields: |_, _| vec![(desc(EXT_DEVICE), 10, vec![0x18, 0])],
+        effects,
     },
 ];
 
