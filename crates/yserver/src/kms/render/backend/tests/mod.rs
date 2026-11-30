@@ -20,6 +20,7 @@ mod render_clip;
 mod render_picture;
 mod root_scanout;
 mod rootless_host;
+mod scene_validation;
 mod scene_wake;
 mod server_scanout;
 mod stacking;

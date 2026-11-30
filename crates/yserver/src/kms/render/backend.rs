@@ -149,6 +149,8 @@ pub(super) fn scene_input<'a>(
     outputs: &'a [crate::kms::render::scene::OutputLayout],
     fb_size: (u16, u16),
     hw_cursor_suppressed: &'a [bool],
+    windows_generation: u64,
+    shape_generation: u64,
 ) -> crate::kms::render::scene::SceneInput<'a> {
     crate::kms::render::scene::SceneInput {
         window_id: core.window_id,
@@ -161,6 +163,8 @@ pub(super) fn scene_input<'a>(
         outputs,
         fb_size,
         hw_cursor_suppressed,
+        windows_generation,
+        shape_generation,
     }
 }
 
@@ -438,7 +442,7 @@ pub struct XBackend<P: seam::Platform> {
     /// redirect routing and of the shapes, and what it was.
     subwindow_clip_cache: std::cell::RefCell<Option<SubwindowClipCacheEntry>>,
     /// Counts SHAPE changes, for that cache.
-    shape_generation: u64,
+    pub(crate) shape_generation: u64,
 
     /// Set while a RENDER op repeats itself on a destination's inferiors
     /// ([`KmsBackend::include_inferiors_dst_fanout`]), so the repeats do

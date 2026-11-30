@@ -130,6 +130,11 @@ pub struct SceneInput<'a> {
     /// Disable hardware-cursor assignment on outputs where a direct tearing
     /// stream owns cursor visibility policy.
     pub hw_cursor_suppressed: &'a [bool],
+    /// The generation of the window tree (`TrackedWindows::generation`):
+    /// bumped by every mutable borrow of it.
+    pub windows_generation: u64,
+    /// The backend's SHAPE generation: bumped by every shape write.
+    pub shape_generation: u64,
 }
 
 /// The transform of output `idx`, `None` at identity or past the end.

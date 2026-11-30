@@ -50,7 +50,14 @@ fn u32s(values: &[u32]) -> Vec<u8> {
 
 /// Create and map an InputOutput window at (`x`,`y`), `w`x`h`, border width 2,
 /// with a background and border pixel.
-fn create_and_map(f: &mut RecordingSceneFixture, xid: u32, x: i16, y: i16, w: u16, h: u16) {
+pub(super) fn create_and_map(
+    f: &mut RecordingSceneFixture,
+    xid: u32,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+) {
     let mut body = u32s(&[xid, ROOT_WINDOW.0]);
     body.extend(x.to_le_bytes());
     body.extend(y.to_le_bytes());
@@ -68,7 +75,7 @@ fn create_and_map(f: &mut RecordingSceneFixture, xid: u32, x: i16, y: i16, w: u1
     ); // MapWindow
 }
 
-fn create_gc(f: &mut RecordingSceneFixture, gc: u32, drawable: u32) {
+pub(super) fn create_gc(f: &mut RecordingSceneFixture, gc: u32, drawable: u32) {
     dispatch_raw(
         &mut f.events.state,
         &mut f.events.backend,
@@ -281,7 +288,7 @@ fn copy_area(f: &mut RecordingSceneFixture, src: u32, dst: u32, gc: u32, w: u16,
 }
 
 /// ZPixmap PutImage of a `w`x`h` depth-24 image at (`x`,`y`).
-fn put_image(
+pub(super) fn put_image(
     f: &mut RecordingSceneFixture,
     drawable: u32,
     gc: u32,
