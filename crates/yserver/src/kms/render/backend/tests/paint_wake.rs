@@ -328,6 +328,7 @@ fn copy_area_on_one_output_builds_only_that_output() {
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
+    assert_no_flip_pending(&f);
     copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(built, [1, 0], "a CopyArea into L builds only output 0");
@@ -346,6 +347,7 @@ fn put_image_on_one_output_builds_only_that_output() {
         return;
     };
     set_clip(&mut f, ids.gc_r, 0, 0, 50, 50);
+    assert_no_flip_pending(&f);
     put_image(&mut f, ids.r, ids.gc_r, 50, 50, 0, 0);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(
@@ -371,6 +373,7 @@ fn paint_build_is_counted_as_presentation() {
         .map(|o| CAUSES.iter().map(|&c| build_cause(&f, o, c)).sum())
         .collect();
     let presentation_before = build_cause(&f, 0, WalkCause::Presentation);
+    assert_no_flip_pending(&f);
     copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
     tick(&mut f);
     assert_eq!(
@@ -391,6 +394,7 @@ fn paint_on_a_spanning_window_ticks_both_outputs() {
         return;
     };
     // S spans x=800; this paint lands on its output-0 half only.
+    assert_no_flip_pending(&f);
     copy_area(&mut f, ids.pixmap, ids.s, ids.gc_s, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(
@@ -467,6 +471,10 @@ fn audit_paint_still_raises_structure() {
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
+    assert!(
+        !f.events.backend.scene.scene_structure_dirty,
+        "the scene is structurally clean before the paint"
+    );
     copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
     assert!(
         f.events.backend.scene.scene_structure_dirty,
@@ -518,6 +526,15 @@ fn set_clip_mask_pixmap(f: &mut RecordingSceneFixture, gc: u32) {
     );
 }
 
+/// The idle output must have no flip in flight, or a `[0, n]` build count could
+/// be an artefact of a deferred tick rather than of the paint.
+fn assert_no_flip_pending(f: &RecordingSceneFixture) {
+    assert!(
+        !f.events.backend.scene.has_pending_page_flips(),
+        "no page flip is pending before the paint"
+    );
+}
+
 /// Settles the fixture, then checks that `paint` alone makes the scene want a
 /// compose: the structure flag is clear and nothing else is pending before it,
 /// and the paint's own damage is what makes the compose wanted. The paint must
@@ -536,6 +553,10 @@ fn assert_paint_alone_wants_compose(
         "nothing wants a compose before the paint"
     );
     paint(f);
+    assert!(
+        !f.events.backend.scene.scene_structure_dirty,
+        "the paint does not raise the structure flag (audit off)"
+    );
     assert!(
         f.events.backend.for_tests_scene_wants_compose(),
         "the paint's own presentation damage wants a compose"
