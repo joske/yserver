@@ -909,7 +909,7 @@ struct SceneBuild {
 /// The geometry of one output's last `On` walk, kept so a tick on unchanged
 /// structure can skip the walk (#388 plan 2). Holds no storage view, no extent,
 /// no draw and no damage: those are read live on every tick.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct KeptVisibility {
     /// False until a walk has recorded every node. A replay that finds a source
     /// gone clears it, so the next build walks in full.
@@ -930,6 +930,7 @@ struct KeptVisibility {
 
 /// One node of a kept walk: what [`emit_with_pieces`] needs besides the live
 /// source, and the presence it pushed.
+#[derive(Clone)]
 struct KeptNode {
     participant: ParticipantId,
     source_id: crate::kms::render::store::DrawableId,
@@ -1131,9 +1132,10 @@ struct RootNode {
     /// Output-local origin of the root's storage.
     dx: i32,
     dy: i32,
-    /// `src` denominators: the sampled source's extent under `On`, the host
-    /// storage extent under `Off` (what the old emitter divided by; equal
-    /// unless the root is redirected to a backing of a different size).
+    /// `src` denominators, read under `Off` only: the host storage extent (what
+    /// the old emitter divided by; equal unless the root is redirected to a
+    /// backing of a different size). Under `On` `emit_with_pieces` reads the live
+    /// source's extent instead, so these are unused there.
     denom_w: i32,
     denom_h: i32,
 }

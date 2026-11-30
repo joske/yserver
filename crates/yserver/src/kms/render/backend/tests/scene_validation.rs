@@ -466,11 +466,27 @@ fn covered_paint_on_a_valid_tick_goes_dormant_and_heals() {
         "full walk"
     );
     settle(&mut f);
+    // U heals: once its damage composed, it is no longer dormant and nothing of
+    // its damage is left behind (a dormant drawable is hidden from the
+    // pending check, so this is checked directly).
+    assert_eq!(
+        f.events.backend.store.dormant_for_tests(u_id),
+        None,
+        "U is undormant after its cover moved away"
+    );
+    assert!(
+        f.events
+            .backend
+            .store
+            .peek_presentation_damage(u_id)
+            .is_none_or(|snap| snap.region.is_empty()),
+        "U's damage composed and nothing of it is left"
+    );
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
 
 #[test]
-#[ignore = "needs a Vulkan ICD that can export dma-bufs (not lavapipe)"]
+#[ignore = "needs a live Vulkan ICD with dma-buf export"]
 fn dri3_promotion_is_read_live_on_a_valid_tick() {
     let Some((mut f, _ids)) = two_output_paint_fixture() else {
         return;
@@ -478,9 +494,14 @@ fn dri3_promotion_is_read_live_on_a_valid_tick() {
     create_and_map(&mut f, W_DRI3, 20, 300, 120, 120);
     create_gc(&mut f, GC_W_DRI3, W_DRI3);
     settle(&mut f);
+    let full_before_redirect = build_kinds(&f, 0).0;
     redirect_window(&mut f, W_DRI3, false);
     name_window_pixmap(&mut f, W_DRI3, NAMED_PIXMAP);
     settle(&mut f);
+    assert!(
+        build_kinds(&f, 0).0 > full_before_redirect,
+        "the redirect and naming are structure changes: a full walk"
+    );
     let w_id = store_id(&f, W_DRI3).expect("W in store");
     let backing = f
         .events
@@ -626,8 +647,9 @@ fn cursor_motion_and_present_keep_visibility_valid() {
         .expect("the fixture draws a software cursor on output 0");
     // Retire the first tick's flip before the next round.
     settle(&mut f);
-    // A deferred Present reaches `mark_dirty`, which wakes the scene for paint
-    // that carries its own wake: no structure walk.
+    // Stands in for a deferred Present: its copy (the paint above) and then
+    // `mark_dirty` (`present_ext.rs:786`). The Present request path itself is
+    // not set up here; see the Task 3 report.
     Backend::mark_dirty(&mut f.events.backend);
     copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
     pointer_motion(&mut f, 340, 260);

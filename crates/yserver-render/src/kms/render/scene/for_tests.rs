@@ -517,7 +517,8 @@ impl SceneCompositor {
     /// `output_idx` over the same live state, both through the tick's own build
     /// function, with the damage and `elsewhere` the tick computes. `None` when
     /// the output has no kept state matching `input`. The kept state is left as
-    /// it was.
+    /// it was. Both builds use `cursor_prev_pos = None` and
+    /// `hw_strategy_active = false` (the same for both, so the diff is fair).
     pub fn scene_build_pair_for_tests(
         &mut self,
         input: &SceneInput,
@@ -545,7 +546,9 @@ impl SceneCompositor {
             .flat_map(|(_, o)| o.last_pieces.iter().copied())
             .collect();
         let cursor = inner.cursor.clone();
-        let mut kept = std::mem::take(&mut inner.outputs[output_idx].kept);
+        // Both builds run on a copy, so the output's kept state is untouched even
+        // when the replay falls back to a walk.
+        let mut kept = inner.outputs[output_idx].kept.clone();
         let (valid, kind) = build_scene_with(
             input,
             store,
@@ -559,7 +562,6 @@ impl SceneCompositor {
             &elsewhere,
             Some(&mut kept),
         );
-        inner.outputs[output_idx].kept = kept;
         if kind != BuildKind::Valid {
             return None;
         }
