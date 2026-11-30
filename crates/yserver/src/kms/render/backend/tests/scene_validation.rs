@@ -5,7 +5,7 @@
 use super::{
     commit_identity::recording_scene::RecordingSceneFixture,
     paint_wake::{
-        create_and_map, create_gc, put_image, settle, store_id, two_output_paint_fixture,
+        PaintIds, create_and_map, create_gc, put_image, settle, store_id, two_output_paint_fixture,
     },
     *,
 };
@@ -27,6 +27,12 @@ fn u32s(values: &[u32]) -> Vec<u8> {
 /// and no value list, and map it. Storage is allocated at map. With no
 /// background, a size change migrates the content in place (`Migrate`).
 fn create_plain_and_map(f: &mut RecordingSceneFixture, xid: u32, w: u16, h: u16, border: u16) {
+    create_plain(f, xid, w, h, border);
+    map_window(f, xid);
+}
+
+/// Create the window of [`create_plain_and_map`] without mapping it, at (10, 10).
+fn create_plain(f: &mut RecordingSceneFixture, xid: u32, w: u16, h: u16, border: u16) {
     let mut body = u32s(&[xid, ROOT_WINDOW.0]);
     body.extend(10i16.to_le_bytes());
     body.extend(10i16.to_le_bytes());
@@ -35,6 +41,10 @@ fn create_plain_and_map(f: &mut RecordingSceneFixture, xid: u32, w: u16, h: u16,
     }
     body.extend(u32s(&[0, 0])); // CopyFromParent, no value mask
     dispatch_raw(&mut f.events.state, &mut f.events.backend, 1, 0, &body); // CreateWindow
+}
+
+/// MapWindow of `xid`.
+fn map_window(f: &mut RecordingSceneFixture, xid: u32) {
     dispatch_raw(
         &mut f.events.state,
         &mut f.events.backend,
@@ -42,6 +52,17 @@ fn create_plain_and_map(f: &mut RecordingSceneFixture, xid: u32, w: u16, h: u16,
         0,
         &xid.to_le_bytes(),
     ); // MapWindow
+}
+
+/// UnmapWindow of `xid`.
+fn unmap_window(f: &mut RecordingSceneFixture, xid: u32) {
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        10,
+        0,
+        &xid.to_le_bytes(),
+    ); // UnmapWindow
 }
 
 /// ConfigureWindow of `xid` to a square `side` by `side`, border width
@@ -676,6 +697,489 @@ fn cursor_motion_and_present_keep_visibility_valid() {
         (40, 60),
         "the software cursor draw moved with the pointer"
     );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+// ── Structural families (#388 plan 2, Task 4) ────────────────────────
+
+/// The fixture's window L (`paint_wake`), on output 0.
+const LEFT: u32 = 0x0140_0201;
+const W_MAP: u32 = 0x0140_0246;
+const W_UNMAP: u32 = 0x0140_0247;
+const W_DESTROY: u32 = 0x0140_0248;
+const COMPOSITE_REDIRECT_SUBWINDOWS: u8 = 2;
+const COMPOSITE_UNREDIRECT_WINDOW: u8 = 3;
+const COMPOSITE_GET_OVERLAY_WINDOW: u8 = 7;
+/// ConfigureWindow value-mask bit for stack mode.
+const CONFIGURE_STACK_MODE: u16 = 0x0040;
+
+type Step = fn(&mut RecordingSceneFixture, &PaintIds);
+
+/// One structural family (spec test 2). `setup` runs before the first settle
+/// and builds the structure the change needs. `change` is the production
+/// request under test. `output` is the output whose build is measured; its
+/// valid-tick paint lands on a window of that output.
+struct Family {
+    name: &'static str,
+    output: usize,
+    setup: Step,
+    change: Step,
+    /// What the row's mutation removes from `KeptVisibility::matches`.
+    mutation: &'static str,
+    /// A window whose store id must survive the change (the in-place path).
+    keep_id: Option<u32>,
+    /// A redirected window whose pre-change backing view must leave the draw list.
+    old_backing: Option<u32>,
+}
+
+fn nothing(_: &mut RecordingSceneFixture, _: &PaintIds) {}
+
+/// The eleven structural families of the plan, with the map, unmap and
+/// destroy requests split so each assertion is independent.
+fn families() -> Vec<Family> {
+    vec![
+        Family {
+            name: "position-only configure",
+            output: 0,
+            setup: nothing,
+            change: |f, ids| move_window_x(f, ids.l, 30),
+            mutation: "windows_generation",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "restack",
+            output: 0,
+            setup: nothing,
+            change: |f, ids| restack_above(f, ids.l),
+            mutation: "windows_generation + top_level_order",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "shape",
+            output: 0,
+            setup: nothing,
+            change: |f, ids| shape_rectangles(f, ids.l, 0, 0, 50, 50),
+            mutation: "shape_generation",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "redirect",
+            output: 0,
+            setup: nothing,
+            change: |f, ids| redirect_window(f, ids.l, false),
+            mutation: "topology",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "unredirect",
+            output: 0,
+            setup: |f, ids| redirect_window(f, ids.l, false),
+            change: |f, ids| unredirect_window(f, ids.l),
+            mutation: "topology",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "participation",
+            output: 0,
+            setup: nothing,
+            change: |f, _| redirect_subwindows_manual(f, ROOT_WINDOW.0),
+            mutation: "topology",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "in-place content offset",
+            output: 0,
+            setup: |f, _| {
+                create_plain_and_map(f, WINDOW, 100, 100, 2);
+                move_window_x(f, WINDOW, 400);
+            },
+            change: |f, _| configure_square_border(f, WINDOW, 98, 3),
+            mutation: "topology + windows_generation",
+            keep_id: Some(WINDOW),
+            old_backing: None,
+        },
+        Family {
+            name: "map",
+            output: 0,
+            setup: |f, _| {
+                create_plain(f, W_MAP, 100, 100, 0);
+                move_window_x(f, W_MAP, 400);
+            },
+            change: |f, _| map_window(f, W_MAP),
+            mutation: "topology + windows_generation",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "unmap",
+            output: 0,
+            setup: |f, _| {
+                create_plain_and_map(f, W_UNMAP, 100, 100, 0);
+                move_window_x(f, W_UNMAP, 400);
+            },
+            change: |f, _| unmap_window(f, W_UNMAP),
+            mutation: "topology + windows_generation + top_level_order",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "destroy",
+            output: 0,
+            setup: |f, _| {
+                create_plain_and_map(f, W_DESTROY, 100, 100, 0);
+                move_window_x(f, W_DESTROY, 400);
+            },
+            change: |f, _| destroy_window(f, W_DESTROY),
+            mutation: "topology + windows_generation + top_level_order",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "redirected resize",
+            output: 0,
+            setup: |f, ids| redirect_window(f, ids.l, false),
+            change: |f, ids| configure_width(f, ids.l, 150),
+            mutation: "topology + windows_generation",
+            keep_id: None,
+            old_backing: Some(LEFT),
+        },
+        Family {
+            name: "COW materialization",
+            output: 0,
+            setup: nothing,
+            change: |f, _| get_overlay_window(f, ROOT_WINDOW.0),
+            mutation: "topology + windows_generation + cow_host_xid + top_level_order",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "root resize",
+            output: 0,
+            setup: nothing,
+            change: |f, _| set_root_width(f, 1700),
+            // Carried by the kept root node's source, not by the Root rebind: the
+            // root's DrawableId changes (`commit_root_storage`), so replay finds the
+            // source gone and walks in full on the same tick. Removing topology
+            // alone leaves the row passing; it is pinned by that fallback.
+            mutation: "topology (not the carrier; see comment)",
+            keep_id: None,
+            old_backing: None,
+        },
+        Family {
+            name: "output layout",
+            output: 1,
+            setup: nothing,
+            change: |f, _| move_output_origin(f, 1, 820),
+            // Carried by the reset in `sync_output_layouts` (`kept` is cleared for an
+            // output whose layout changed), not by the `matches` layout compare.
+            // Removing the compare alone leaves the row passing.
+            mutation: "OutputLayout (not the carrier; see comment)",
+            keep_id: None,
+            old_backing: None,
+        },
+    ]
+}
+
+/// Lifetime build delta `(full, valid)` on `output` for one tick.
+fn ticked(f: &mut RecordingSceneFixture, output: usize) -> (u64, u64) {
+    let before = build_kinds(f, output);
+    tick(f);
+    let after = build_kinds(f, output);
+    (after.0 - before.0, after.1 - before.1)
+}
+
+/// The sample view of the backing that `xid` redirects to, if any.
+fn backing_view(f: &RecordingSceneFixture, xid: u32) -> Option<ash::vk::ImageView> {
+    let window = store_id(f, xid)?;
+    let backing = f.events.backend.store.redirected_target(window)?;
+    Some(f.events.backend.store.get(backing)?.storage.sample_view)
+}
+
+/// Run one family on a fresh fixture: a valid tick, the change, one tick that
+/// must walk in full, then the rebuilt state checked against a fresh walk and
+/// the next unchanged tick checked valid.
+fn check_family(
+    f: &mut RecordingSceneFixture,
+    ids: &PaintIds,
+    family: &Family,
+) -> Result<(), String> {
+    (family.setup)(f, ids);
+    settle(f);
+    let out = family.output;
+    let (paint, gc) = if out == 0 {
+        (ids.l, ids.gc_l)
+    } else {
+        (ids.r, ids.gc_r)
+    };
+    let kept_id = family.keep_id.and_then(|xid| store_id(f, xid));
+    let old_view = family.old_backing.and_then(|xid| backing_view(f, xid));
+
+    copy_area_at(f, ids.pixmap, paint, gc, 0, 0, 64, 64);
+    let pre = ticked(f, out);
+    if pre != (0, 1) {
+        return Err(format!(
+            "before the change the tick was full {} / valid {}, expected a valid tick",
+            pre.0, pre.1
+        ));
+    }
+    settle(f);
+
+    (family.change)(f, ids);
+    let post = ticked(f, out);
+    if post != (1, 0) {
+        return Err(format!(
+            "the change's tick was full {} / valid {}, expected one full walk",
+            post.0, post.1
+        ));
+    }
+    let observed = f
+        .events
+        .backend
+        .last_tick_build_for_tests(out)
+        .ok_or("the change's tick left no observation")?;
+    if let Some(view) = old_view
+        && observed.draw_views.contains(&view)
+    {
+        return Err("the old backing's view is still drawn after the resize".into());
+    }
+    if let Some(kept) = kept_id
+        && store_id(f, family.keep_id.unwrap_or_default()) != Some(kept)
+    {
+        return Err("the window's storage was reallocated instead of updated in place".into());
+    }
+
+    let (valid, fresh) = f
+        .events
+        .backend
+        .scene_build_pair_for_tests(out)
+        .ok_or("no kept visibility matches the live state after the full walk")?;
+    if let Some(diff) = valid.diff(&fresh) {
+        return Err(format!(
+            "the kept build differs from a fresh walk: {diff:?}"
+        ));
+    }
+
+    settle(f);
+    copy_area_at(f, ids.pixmap, paint, gc, 0, 0, 64, 64);
+    let next = ticked(f, out);
+    if next != (0, 1) {
+        return Err(format!(
+            "the next unchanged tick was full {} / valid {}, expected a valid tick",
+            next.0, next.1
+        ));
+    }
+    settle(f);
+    if f.events.backend.store.has_pending_presentation_damage() {
+        return Err("presentation damage is stranded after settle".into());
+    }
+    Ok(())
+}
+
+/// Every structural family invalidates the kept visibility of its output: the
+/// first tick after the request walks in full, and the next unchanged tick is
+/// valid. Each row runs on a fresh fixture, so one failing row cannot hide the
+/// others, and all failing rows are reported together. Each row names what its
+/// mutation removes from `KeptVisibility::matches`. A removal that leaves a row
+/// passing names a carrier elsewhere instead (see the root and layout rows).
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn each_structural_change_walks_in_full() {
+    let mut failures = Vec::new();
+    for family in families() {
+        let Some((mut f, ids)) = two_output_paint_fixture() else {
+            return;
+        };
+        if let Err(e) = check_family(&mut f, &ids, &family) {
+            failures.push(format!(
+                "[{} | mutation: {}] {e}",
+                family.name, family.mutation
+            ));
+        }
+        f.finish();
+    }
+    assert!(
+        failures.is_empty(),
+        "structural families that did not invalidate:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// ConfigureWindow of `xid` to stack mode Above (the top of its siblings).
+fn restack_above(f: &mut RecordingSceneFixture, xid: u32) {
+    let mut body = u32s(&[xid]);
+    body.extend(CONFIGURE_STACK_MODE.to_le_bytes());
+    body.extend(0u16.to_le_bytes());
+    body.extend(0u32.to_le_bytes()); // Above
+    dispatch_raw(&mut f.events.state, &mut f.events.backend, 12, 0, &body); // ConfigureWindow
+}
+
+/// Composite UnredirectWindow of `xid`: window, then the update byte (unused)
+/// and padding, the same eight bytes as RedirectWindow.
+fn unredirect_window(f: &mut RecordingSceneFixture, xid: u32) {
+    let mut body = xid.to_le_bytes().to_vec();
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        COMPOSITE_MAJOR,
+        COMPOSITE_UNREDIRECT_WINDOW,
+        &body,
+    );
+}
+
+/// Composite RedirectSubwindows of `window` in Manual mode.
+fn redirect_subwindows_manual(f: &mut RecordingSceneFixture, window: u32) {
+    let mut body = window.to_le_bytes().to_vec();
+    body.extend_from_slice(&[1, 0, 0, 0]); // update mode: Manual
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        COMPOSITE_MAJOR,
+        COMPOSITE_REDIRECT_SUBWINDOWS,
+        &body,
+    );
+}
+
+/// Composite GetOverlayWindow of `window`: materializes the COW.
+fn get_overlay_window(f: &mut RecordingSceneFixture, window: u32) {
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        COMPOSITE_MAJOR,
+        COMPOSITE_GET_OVERLAY_WINDOW,
+        &window.to_le_bytes(),
+    );
+}
+
+/// RANDR SetScreenSize: the logical screen becomes `width` by 600.
+fn set_root_width(f: &mut RecordingSceneFixture, width: u16) {
+    Backend::set_logical_screen_size(&mut f.events.backend, width, 600)
+        .expect("logical screen resize");
+}
+
+/// A position-only RANDR CRTC move of output `idx` to x = `x`: the same
+/// 800x600 mode at 60 Hz as the fixture's outputs.
+fn move_output_origin(f: &mut RecordingSceneFixture, idx: usize, x: i32) {
+    let backend = &mut f.events.backend;
+    // The per-CRTC tests attach the outputs to one render route first.
+    super::per_crtc_config::use_same_device_route(backend);
+    let name = backend.platform.outputs[idx].key.connector_name.clone();
+    let output_id = Backend::randr_outputs_and_modes(backend)
+        .0
+        .into_iter()
+        .find(|o| o.name == name)
+        .expect("output in the RandR projection")
+        .output_id;
+    let mode = yserver_core::backend::ModeSpec {
+        width: 800,
+        height: 600,
+        vrefresh: 60,
+        user_timing: None,
+    };
+    Backend::apply_crtc_config(backend, output_id, &name, Some(mode), x, 0)
+        .expect("CRTC origin move");
+}
+
+/// Smoke check, no mutation. A position-only RANDR move of output 0 changes
+/// only output 0's layout (`apply_crtc_position` → `sync_output_layouts`, which
+/// resets only the outputs whose layout changed), so output 1 stays valid and
+/// its next paint is one valid tick, equal to a fresh walk. The rebuild path
+/// (`rebuild_outputs`, which drops every output's kept state) is reached only
+/// by a modeset. A same-footprint modeset on this fixture fails before it
+/// reaches the scene: without a scanout pool with ENOTTY from DRM, with one
+/// with "live output no longer needs scanout reallocation". So the drop on
+/// rebuild is not pinned here.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn output_origin_move_keeps_the_other_output_valid() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
+    let pre = ticked(&mut f, 1);
+    assert_eq!(pre, (0, 1), "output 1 is valid before the move");
+    settle(&mut f);
+
+    move_output_origin(&mut f, 0, 20);
+
+    copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
+    let post = ticked(&mut f, 1);
+    assert_eq!(
+        post,
+        (0, 1),
+        "output 1 keeps its kept visibility across output 0's move"
+    );
+    assert_valid_matches_fresh_on(&mut f, 1);
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+/// `assert_valid_matches_fresh` for an output other than 0.
+fn assert_valid_matches_fresh_on(f: &mut RecordingSceneFixture, output: usize) {
+    let (valid, fresh) = f
+        .events
+        .backend
+        .scene_build_pair_for_tests(output)
+        .expect("the output has kept visibility matching the live state");
+    assert_eq!(
+        valid.diff(&fresh),
+        None,
+        "the valid-path build must equal a fresh walk"
+    );
+}
+
+/// Spec test 5. S spans both outputs. Output 1 has a flip pending, so its
+/// damage waits. A PutImage confined to S's output-1 side is damage on output
+/// 1 only, and output 0's valid tick classifies it as other-output content:
+/// output 0 composes nothing from it. Retiring the flip composes it on output 1.
+/// Mutation: the valid path passes an empty `elsewhere`.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn other_output_damage_on_a_valid_tick() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    // Output 0 gets a valid kept state from a paint of its own window.
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    tick(&mut f);
+    settle(&mut f);
+    assert_valid_matches_fresh_on(&mut f, 0);
+    // Output 1 composes a frame and its flip stays pending.
+    copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
+    tick(&mut f);
+    assert!(
+        f.events.backend.scene.has_pending_page_flips(),
+        "output 1's flip is pending for this scenario"
+    );
+    // S's output-1 side: S is at x 700..900, so local x 100..200 is output 1.
+    put_image(&mut f, ids.s, ids.gc_s, 50, 50, 100, 0);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "output 0 runs a valid tick for output 1's damage"
+    );
+    let observed = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .expect("output 0 built");
+    assert!(
+        observed.content_other_output > 0,
+        "the damage classifies OtherOutput on output 0"
+    );
+    // Retire the flip: output 1 composes its damage.
     settle(&mut f);
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
