@@ -33,8 +33,10 @@
 - **Lavapipe command** (every `--ignored` run, loaded or not; `<filters>` are test-name filters, `<name>` a log name):
 
   ```bash
-  set -o pipefail; L=/data/Projects/claude-scratch/issue-388/reuse/logs; mkdir -p $L && source /data/Projects/claude-scratch/issue-388/walk/lvp-env.sh && cargo test -p yserver --lib -- --ignored <filters> 2>&1 | tee $L/<name>.log | tail -30 && ! grep -q "SKIP recording_scene" $L/<name>.log
+  set -o pipefail; L=/data/Projects/claude-scratch/issue-388/reuse/logs; mkdir -p $L && source /data/Projects/claude-scratch/issue-388/walk/lvp-env.sh && cargo test -p yserver --lib -- --ignored --nocapture <filters> 2>&1 | tee $L/<name>.log | tail -30 && ! grep -q "SKIP recording_scene" $L/<name>.log
   ```
+
+  `--nocapture` is required: libtest hides what a passing test prints, so without it a skipped test shows as `ok` and the `SKIP`/`skipping:` greps can never fail (found in plan 1 Task 4 review).
 
   A `SKIP recording_scene` line fails the run: a skipped fixture test reports success. Below, `LVP(<filters>)` means this command.
 - **Per-task gate:** fmt and clippy (below), `LVP()` with no filter once (the whole lib `--ignored` suite, unloaded), then the task's rule F runs. `:2123` is the Present Copy fallback, so Tasks 2 and 3 add 5 loaded runs of `present_scanout tearing cursor_sprites commit_identity`.
