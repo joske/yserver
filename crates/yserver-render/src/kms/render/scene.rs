@@ -55,6 +55,8 @@ use damage::*;
 use damage_audit::*;
 #[cfg(test)]
 use flip::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use for_tests::{SceneBuildObservation, SceneBuildProbe};
 #[cfg(test)]
 use lifecycle::drain_deferred_scene_resources;
 #[cfg(test)]
@@ -84,7 +86,7 @@ use super::{
     gpu::FenceTicket,
     region::Region,
     scanout_damage::ScanoutDamage,
-    scene_diff::{PresenceSignature, ScenePresence},
+    scene_diff::{ParticipantId, PresenceSignature, ScenePresence},
     store::{DamageSnapshot, DrawableKind, RegionSet},
     transform_intermediate::TransformIntermediate,
 };
@@ -446,10 +448,18 @@ struct OutputSceneState {
     ///
     /// Exact between structural changes: visibility on an output changes only
     /// through a structural change, and every one sets `scene_structure_dirty`,
-    /// which forces the walk before this set is consulted again. A fresh state
+    /// which forces a tick. That tick validates the output's kept visibility
+    /// (#388 plan 2) and walks only if an input moved, so this set is refreshed
+    /// on every tick that builds the output, walked or valid. A fresh state
     /// (startup, `rebuild_outputs`) starts empty, and a drawable in NO output's
     /// set is treated as unknown ⇒ every output walks — conservative.
     last_pieces: std::collections::HashSet<crate::kms::render::store::DrawableId>,
+    /// The geometry of this output's last `On` walk, reused by a valid tick
+    /// (#388 plan 2). Empty until a walk records it.
+    kept: KeptVisibility,
+    /// Test-only: what this output's last tick built, after any fallback.
+    #[cfg(any(test, feature = "test-support"))]
+    last_tick_build: Option<for_tests::SceneBuildObservation>,
     /// The presentation-damage epoch of every drawable this output's most
     /// recent submitted compose carried. Another output's compose of a
     /// drawable at a newer epoch hands this one the damage
@@ -847,6 +857,12 @@ struct WalkSink<'a> {
     /// preserved, and either its next paint (`HiddenDamage`) or the mover's
     /// structural change (`NoPieces`) brings it back.
     presented_ids: Vec<crate::kms::render::store::DrawableId>,
+    /// `true` on an `On` walk that records its geometry (#388 plan 2).
+    record: bool,
+    /// The nodes recorded so far, in emission order; empty unless `record`.
+    kept_nodes: Vec<KeptNode>,
+    /// Cleared when a recorded node did not emit, so nothing is kept.
+    kept_ok: bool,
     /// The sampled sources that emitted at least one piece on this output.
     /// With `presented_ids` this decides the dormancy REASON: not presented
     /// and no pieces anywhere ⇒ `DormantReason::NoPieces`; not presented but
@@ -888,6 +904,61 @@ struct SceneBuild {
     presented_ids: Vec<crate::kms::render::store::DrawableId>,
     /// See [`WalkSink::pieces_ids`]. Feeds the tick's `had_pieces` set.
     pieces_ids: Vec<crate::kms::render::store::DrawableId>,
+}
+
+/// The geometry of one output's last `On` walk, kept so a tick on unchanged
+/// structure can skip the walk (#388 plan 2). Holds no storage view, no extent,
+/// no draw and no damage: those are read live on every tick.
+#[derive(Default)]
+struct KeptVisibility {
+    /// False until a walk has recorded every node. A replay that finds a source
+    /// gone clears it, so the next build walks in full.
+    complete: bool,
+    /// The validation inputs, as the walk saw them.
+    windows_generation: u64,
+    shape_generation: u64,
+    topology: u64,
+    top_level_order: Vec<u32>,
+    layout: Option<OutputLayout>,
+    cow_host_xid: Option<u32>,
+    /// The walk's stats at the end of the walk. A replay restores only the
+    /// structural counters (`nodes_visited` and the four collapse counters).
+    structural: WalkStats,
+    /// Every node that reached `emit_node`, in computation order.
+    nodes: Vec<KeptNode>,
+}
+
+/// One node of a kept walk: what [`emit_with_pieces`] needs besides the live
+/// source, and the presence it pushed.
+struct KeptNode {
+    participant: ParticipantId,
+    source_id: crate::kms::render::store::DrawableId,
+    place: Vec<vk::Rect2D>,
+    dx: i32,
+    dy: i32,
+    alpha_passthrough: bool,
+    /// The visible pieces per place rect, as [`node_pieces`] produced them.
+    pieces: Vec<Vec<vk::Rect2D>>,
+}
+
+impl KeptVisibility {
+    /// True iff the walk this state recorded would produce the same geometry
+    /// now: every validation input is unchanged.
+    fn matches(
+        &self,
+        input: &SceneInput,
+        layout: &OutputLayout,
+        cow_host_xid: Option<u32>,
+        topology: u64,
+    ) -> bool {
+        self.complete
+            && self.windows_generation == input.windows_generation
+            && self.shape_generation == input.shape_generation
+            && self.topology == topology
+            && self.top_level_order == input.top_level_order
+            && self.layout.as_ref() == Some(layout)
+            && self.cow_host_xid == cow_host_xid
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

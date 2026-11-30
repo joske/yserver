@@ -26,7 +26,9 @@ fn build_with_elsewhere(
         false,
         mode,
         elsewhere,
+        None,
     )
+    .0
 }
 
 // ── Step 1 stage C: content damage clipped to visibility ─────────────

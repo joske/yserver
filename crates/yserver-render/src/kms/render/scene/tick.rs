@@ -575,7 +575,8 @@ pub(super) fn walk_needed(
 /// walk and the drawable is not in its retained `last_pieces`. The second clause
 /// is what makes skipping safe: an output that did not walk (flip pending,
 /// retry deadline, nothing pending) has unchanged visibility since its last
-/// walk — every structural change forces a walk everywhere — so if the drawable
+/// walk — every structural change forces a tick everywhere, and a valid tick
+/// keeps the geometry — so if the drawable
 /// has pieces there, that output may present it once it walks, and its pre-walk
 /// predicate WILL walk it, because the drawable is armed and in its
 /// `last_pieces`. Until then it must stay armed. Returns `(keep_armed,
@@ -614,9 +615,10 @@ pub(super) fn dormancy_inputs(
 ///
 /// Why the sets are trustworthy without geometry: where a drawable is visible
 /// changes only through a structural change, and every structural change sets
-/// `scene_structure_dirty`, which forces the walk on its own. So whenever this
-/// function is the deciding input, the sets are from a walk of the current
-/// structure.
+/// `scene_structure_dirty`, which forces a tick on its own. That tick validates
+/// the output's kept visibility and walks if any of its inputs moved (#388 plan
+/// 2), so whenever this function is the deciding input, the sets are from a
+/// build of the current structure.
 ///
 /// Multi-output: a drawable spanning both outputs is in both sets ⇒ both walk.
 /// One on output 0 only ⇒ output 1 skips; its damage is captured by output 0's
@@ -782,7 +784,10 @@ fn tick_one_output(
     // `build_scene` returns, and this is the pass whose cost grows with the
     // window count. Timed on every tick that gets this far, composed or not.
     let build_scene_start = std::time::Instant::now();
-    let mut built = build_scene_with(
+    // The kept visibility leaves the output for the build and goes back after
+    // it, so the build never holds a borrow of the output (#388 plan 2).
+    let mut kept = std::mem::take(&mut inner.outputs[output_idx].kept);
+    let (mut built, build_kind) = build_scene_with(
         input,
         store,
         output_idx,
@@ -793,7 +798,10 @@ fn tick_one_output(
         hw_can_run,
         Visibility::On,
         elsewhere,
+        Some(&mut kept),
     );
+    inner.outputs[output_idx].kept = kept;
+    telemetry.record_scene_build_kind(output_idx, build_kind);
     telemetry.record_build_scene_ns(
         u64::try_from(build_scene_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
     );
@@ -816,6 +824,11 @@ fn tick_one_output(
         // fails, the old HW sprite remains the sole visible cursor; if it
         // succeeds, retirement forces a later SW repaint.
         built.omit_software_cursor_for_hide();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        inner.outputs[output_idx].last_tick_build =
+            Some(super::for_tests::SceneBuildObservation::of(&built));
     }
 
     // Idle free-run fix (cut 2b): record the sampled sources whose pending

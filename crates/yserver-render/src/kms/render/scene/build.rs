@@ -2,8 +2,9 @@ use crate::kms::{
     render::{
         region::Region,
         scene::{
-            CarriedDamage, ContentDamage, CursorAssignment, CursorEntry, Emitted, OutputSink,
-            RootNode, SceneBuild, SceneInput, Visibility, WalkSink, WalkStats,
+            CarriedDamage, ContentDamage, CursorAssignment, CursorEntry, Emitted, KeptNode,
+            KeptVisibility, OutputSink, RootNode, SceneBuild, SceneInput, Visibility, WalkSink,
+            WalkStats,
             cursor::cursor_footprint_rect,
             damage::{clip_rect_to_output_extent, project_onto_output},
             repaint::draw_dst_rect_inward,
@@ -12,6 +13,7 @@ use crate::kms::{
         },
         scene_diff::{ParticipantId, PresenceSignature, SceneRole, presence_from_place},
         store::{DrawableKind, DrawableStore, RegionSet},
+        telemetry::BuildKind,
     },
     vk::compositor::{CompositeDraw, CompositeScene},
 };
@@ -38,6 +40,9 @@ impl<'a> WalkSink<'a> {
             piece_split: Vec::new(),
             presented_ids: Vec::new(),
             pieces_ids: Vec::new(),
+            record: false,
+            kept_nodes: Vec::new(),
+            kept_ok: true,
         }
     }
 
@@ -142,7 +147,9 @@ pub(super) fn build_scene(
         hw_strategy_active,
         mode,
         &nowhere,
+        None,
     )
+    .0
 }
 
 /// Test-only (#133): the `Visibility::On` draw list for `output_idx` as
@@ -250,12 +257,65 @@ pub(super) fn build_scene_with(
     // `On`; the damage audit's reference and the tests use `Off`.
     mode: Visibility,
     elsewhere: &std::collections::HashSet<crate::kms::render::store::DrawableId>,
-) -> SceneBuild {
+    // #388 plan 2: the output's kept visibility. A valid `On` build replays it
+    // instead of walking; a walk records its geometry into it. `None` walks and
+    // keeps nothing (`build_scene`, the audit reference, the tests).
+    kept: Option<&mut KeptVisibility>,
+) -> (SceneBuild, BuildKind) {
     let bg = [0.0, 0.0, 0.0, 1.0];
     // A transformed output walks its whole footprint (spec D4).
     let (layout_x0, layout_y0, layout_w, layout_h) = input.outputs[output_idx].root_rect;
+    let topology = store.topology_generation();
 
     let mut sink = WalkSink::new(output_idx, (layout_x0, layout_y0), elsewhere);
+    let replayed = match kept.as_deref() {
+        Some(k)
+            if mode == Visibility::On
+                && k.matches(input, &input.outputs[output_idx], cow_host_xid, topology) =>
+        {
+            replay_kept(&mut sink, k, store, layout_w, layout_h)
+        }
+        _ => false,
+    };
+    let kind = if replayed {
+        BuildKind::Valid
+    } else {
+        // A replay that stopped part-way left its sink half-written: start over.
+        sink = WalkSink::new(output_idx, (layout_x0, layout_y0), elsewhere);
+        sink.record = mode == Visibility::On && kept.is_some();
+        walk_tree(input, store, output_idx, cow_host_xid, mode, &mut sink);
+        if let Some(k) = kept.filter(|_| sink.record) {
+            record_kept(k, &mut sink, input, output_idx, cow_host_xid, topology);
+        }
+        BuildKind::Full
+    };
+    walk_tail(
+        input,
+        store,
+        output_idx,
+        output_sink,
+        cursor,
+        hw_strategy_active,
+        bg,
+        sink,
+        kind,
+    )
+}
+
+/// The tree pass of a full walk, into `sink`: every top-level subtree in
+/// computation order, then the root. Everything `Visibility::On` decides about
+/// visibility happens here; a valid tick skips it.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn walk_tree(
+    input: &SceneInput,
+    store: &mut DrawableStore,
+    output_idx: usize,
+    cow_host_xid: Option<u32>,
+    mode: Visibility,
+    sink: &mut WalkSink<'_>,
+) {
+    let (layout_x0, layout_y0, layout_w, layout_h) = input.outputs[output_idx].root_rect;
     // Stage 4c.3 — the root samples through `redirected_target` like any other
     // node; geometry stays the host drawable's. Decided up front, emitted last
     // (see below).
@@ -424,7 +484,7 @@ pub(super) fn build_scene_with(
             layout_h,
             mode,
             &mut universe,
-            &mut sink,
+            sink,
             // Top-level windows start with no redirected ancestor;
             // the flag flips on inside the recursion when entering
             // a redirected window's subtree.
@@ -455,8 +515,13 @@ pub(super) fn build_scene_with(
     // emitter pushed it. Under `On` it gets what the top-levels left.
     if let Some(root) = root {
         sink.stats.nodes_visited += 1;
+        let participant = ParticipantId {
+            role: SceneRole::Root,
+            xid: input.window_id,
+            generation: root.id.as_u64(),
+        };
         if let Some(out) = emit_node(
-            &mut sink,
+            sink,
             mode,
             &universe,
             &root.place,
@@ -465,6 +530,7 @@ pub(super) fn build_scene_with(
             (root.denom_w, root.denom_h),
             false,
             root.source_id,
+            participant,
             store,
             layout_w,
             layout_h,
@@ -474,18 +540,27 @@ pub(super) fn build_scene_with(
                 root.place.len(),
                 out.emitted,
             );
-            push_presence(
-                &mut sink,
-                root.place,
-                out,
-                ParticipantId {
-                    role: SceneRole::Root,
-                    xid: input.window_id,
-                    generation: root.id.as_u64(),
-                },
-            );
+            push_presence(sink, root.place, out, participant);
         }
     }
+}
+
+/// Everything after the visibility decision, for both a walk and a replay: the
+/// reversal into painter's order, the trace, the cursor strategy and the build.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn walk_tail(
+    input: &SceneInput,
+    store: &DrawableStore,
+    output_idx: usize,
+    output_sink: &dyn OutputSink,
+    cursor: Option<CursorEntry>,
+    hw_strategy_active: bool,
+    bg: [f32; 4],
+    mut sink: WalkSink<'_>,
+    kind: BuildKind,
+) -> (SceneBuild, BuildKind) {
+    let (layout_x0, layout_y0, layout_w, layout_h) = input.outputs[output_idx].root_rect;
     sink.reverse();
     let WalkSink {
         output_idx: _,
@@ -501,6 +576,9 @@ pub(super) fn build_scene_with(
         piece_split: _,
         mut presented_ids,
         mut pieces_ids,
+        record: _,
+        kept_nodes: _,
+        kept_ok: _,
     } = sink;
     log::trace!(
         "render scene_walk end output={output_idx} draws={n_draws} \
@@ -596,7 +674,7 @@ pub(super) fn build_scene_with(
         bg_color: bg,
         draws,
     };
-    SceneBuild {
+    let build = SceneBuild {
         scene,
         snapshots,
         carried,
@@ -610,7 +688,8 @@ pub(super) fn build_scene_with(
         stats,
         presented_ids,
         pieces_ids,
-    }
+    };
+    (build, kind)
 }
 
 fn root_node(
@@ -967,6 +1046,8 @@ pub(super) fn emit_with_pieces(
 
 /// Emit one node: [`node_pieces`] into the sink's scratch, then
 /// [`emit_with_pieces`]. `None` exactly when `emit_with_pieces` returns `None`.
+/// On a recording walk the node's geometry is kept for the valid ticks that
+/// follow (#388 plan 2); a node that did not emit makes the kept state unusable.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_node(
     sink: &mut WalkSink<'_>,
@@ -978,6 +1059,7 @@ pub(super) fn emit_node(
     off_denom: (i32, i32),
     alpha_passthrough: bool,
     source_id: crate::kms::render::store::DrawableId,
+    participant: ParticipantId,
     store: &DrawableStore,
     layout_w: u32,
     layout_h: u32,
@@ -998,8 +1080,86 @@ pub(super) fn emit_node(
         layout_w,
         layout_h,
     );
+    if sink.record {
+        if out.is_some() {
+            sink.kept_nodes.push(KeptNode {
+                participant,
+                source_id,
+                place: place.to_vec(),
+                dx,
+                dy,
+                alpha_passthrough,
+                pieces: pieces.clone(),
+            });
+        } else {
+            sink.kept_ok = false;
+        }
+    }
     sink.piece_split = pieces;
     out
+}
+
+/// Replays a kept `On` walk on a valid tick (#388 plan 2): each kept node
+/// through the per-tick half on its kept pieces, in the order the walk emitted
+/// them, then the walk's structural counters. Returns `false` when a kept source
+/// no longer resolves; the sink then holds part of the replay, and the caller
+/// starts over on a fresh sink.
+pub(super) fn replay_kept(
+    sink: &mut WalkSink<'_>,
+    kept: &KeptVisibility,
+    store: &DrawableStore,
+    layout_w: u32,
+    layout_h: u32,
+) -> bool {
+    for node in &kept.nodes {
+        // `On` never reads the `Off` denominator: the live source's extent is used.
+        let Some(out) = emit_with_pieces(
+            sink,
+            Visibility::On,
+            &node.pieces,
+            &node.place,
+            node.dx,
+            node.dy,
+            (0, 0),
+            node.alpha_passthrough,
+            node.source_id,
+            store,
+            layout_w,
+            layout_h,
+        ) else {
+            return false;
+        };
+        push_presence(sink, node.place.clone(), out, node.participant);
+    }
+    let structural = kept.structural;
+    sink.stats.nodes_visited = structural.nodes_visited;
+    sink.stats.collapses_mine = structural.collapses_mine;
+    sink.stats.collapses_claim = structural.collapses_claim;
+    sink.stats.collapses_taken = structural.collapses_taken;
+    sink.stats.collapses_taken_skipped = structural.collapses_taken_skipped;
+    true
+}
+
+/// Keeps the geometry a recording walk produced, against the inputs it saw.
+fn record_kept(
+    kept: &mut KeptVisibility,
+    sink: &mut WalkSink<'_>,
+    input: &SceneInput,
+    output_idx: usize,
+    cow_host_xid: Option<u32>,
+    topology: u64,
+) {
+    kept.complete = sink.kept_ok;
+    kept.windows_generation = input.windows_generation;
+    kept.shape_generation = input.shape_generation;
+    kept.topology = topology;
+    kept.top_level_order.clear();
+    kept.top_level_order
+        .extend_from_slice(input.top_level_order);
+    kept.layout = Some(input.outputs[output_idx].clone());
+    kept.cow_host_xid = cow_host_xid;
+    kept.structural = sink.stats;
+    kept.nodes = std::mem::take(&mut sink.kept_nodes);
 }
 
 /// Push the node's presence, consuming the decision's `place`. Called after the

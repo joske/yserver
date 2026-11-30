@@ -171,6 +171,45 @@ impl KmsBackend {
         .collect()
     }
 
+    /// Test-only (#388 plan 2): the valid-path and fresh `On` builds of
+    /// `output_idx` over the live state, through the tick's own build function.
+    /// `None` when the output has no kept visibility matching the state.
+    pub fn scene_build_pair_for_tests(
+        &mut self,
+        output_idx: usize,
+    ) -> Option<(
+        crate::kms::render::scene::SceneBuildProbe,
+        crate::kms::render::scene::SceneBuildProbe,
+    )> {
+        let outputs = self.platform.scene_output_layouts();
+        let hw_cursor_suppressed = self.tearing_cursor_suppression_mask();
+        let cow_host_xid = yserver_core::backend::Backend::cow_host_xid(self);
+        let input = crate::kms::render::backend::scene_input(
+            &self.core,
+            &self.windows,
+            &outputs,
+            self.platform.fb_dimensions(),
+            &hw_cursor_suppressed,
+            self.windows.generation(),
+            self.shape_generation,
+        );
+        self.scene.scene_build_pair_for_tests(
+            &input,
+            &mut self.store,
+            &self.platform,
+            output_idx,
+            cow_host_xid,
+        )
+    }
+
+    /// Test-only (#388 plan 2): what `output_idx`'s last tick built.
+    pub fn last_tick_build_for_tests(
+        &self,
+        output_idx: usize,
+    ) -> Option<crate::kms::render::scene::SceneBuildObservation> {
+        self.scene.last_tick_build_for_tests(output_idx)
+    }
+
     /// Test-only (#133): the `Visibility::On` draw list for output 0 as
     /// `(x, y, w, h)`. Pairs with
     /// [`Self::scene_participant_places_for_tests`], whose `visible` is

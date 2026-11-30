@@ -4,10 +4,14 @@
 
 use super::{
     commit_identity::recording_scene::RecordingSceneFixture,
-    paint_wake::{create_gc, put_image, settle, two_output_paint_fixture},
+    paint_wake::{
+        create_and_map, create_gc, put_image, settle, store_id, two_output_paint_fixture,
+    },
     *,
 };
+use crate::kms::render::store::DormantReason;
 use yserver_core::resources::ROOT_WINDOW;
+use yserver_protocol::x11::ResourceId;
 
 const PIXMAP: u32 = 0x0140_0241;
 const GC_PIXMAP: u32 = 0x0140_0242;
@@ -274,6 +278,382 @@ fn every_shape_request_moves_shape_generation() {
         let after = f.events.backend.shape_generation;
         assert_ne!(before, after, "{name} must move shape_generation");
     }
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+// ── Kept visibility (#388 plan 2, Task 3) ────────────────────────────
+
+const U: u32 = 0x0140_0250;
+const C: u32 = 0x0140_0251;
+const GC_U: u32 = 0x0140_0252;
+const W_DRI3: u32 = 0x0140_0253;
+const GC_W_DRI3: u32 = 0x0140_0254;
+const NAMED_PIXMAP: u32 = 0x0140_0255;
+/// Composite request minors (major 144).
+const COMPOSITE_REDIRECT_WINDOW: u8 = 1;
+const COMPOSITE_NAME_WINDOW_PIXMAP: u8 = 6;
+const COMPOSITE_MAJOR: u8 = 144;
+
+/// One scheduled tick, with the GPU work it submitted waited for.
+fn tick(f: &mut RecordingSceneFixture) {
+    Backend::maybe_composite(&mut f.events.backend).expect("tick");
+    f.events.wait_for_submitted_gpu_work();
+}
+
+/// Lifetime `(full, valid)` scene builds on `output`.
+fn build_kinds(f: &RecordingSceneFixture, output: usize) -> (u64, u64) {
+    f.events.backend.telemetry.lifetime.build_kinds(output)
+}
+
+/// CopyArea of the fixture's root-depth source pixmap into `dst` at (`dst_x`, `dst_y`).
+fn copy_area_at(
+    f: &mut RecordingSceneFixture,
+    src: u32,
+    dst: u32,
+    gc: u32,
+    dst_x: i16,
+    dst_y: i16,
+    w: u16,
+    h: u16,
+) {
+    let mut body = u32s(&[src, dst, gc]);
+    body.extend(0i16.to_le_bytes()); // source x
+    body.extend(0i16.to_le_bytes()); // source y
+    body.extend(dst_x.to_le_bytes());
+    body.extend(dst_y.to_le_bytes());
+    body.extend(w.to_le_bytes());
+    body.extend(h.to_le_bytes());
+    dispatch_raw(&mut f.events.state, &mut f.events.backend, 62, 0, &body); // CopyArea
+}
+
+/// ConfigureWindow moving `xid` to x = `x`.
+fn move_window_x(f: &mut RecordingSceneFixture, xid: u32, x: i32) {
+    let mut body = u32s(&[xid]);
+    body.extend(1u16.to_le_bytes()); // value mask: x
+    body.extend(0u16.to_le_bytes());
+    body.extend(x.to_le_bytes());
+    dispatch_raw(&mut f.events.state, &mut f.events.backend, 12, 0, &body); // ConfigureWindow
+}
+
+/// Composite RedirectWindow of `xid` (Automatic when `manual` is false).
+fn redirect_window(f: &mut RecordingSceneFixture, xid: u32, manual: bool) {
+    let mut body = xid.to_le_bytes().to_vec();
+    body.extend_from_slice(&[u8::from(manual), 0, 0, 0]);
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        COMPOSITE_MAJOR,
+        COMPOSITE_REDIRECT_WINDOW,
+        &body,
+    );
+}
+
+/// Composite NameWindowPixmap of `window` as `pixmap`.
+fn name_window_pixmap(f: &mut RecordingSceneFixture, window: u32, pixmap: u32) {
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        COMPOSITE_MAJOR,
+        COMPOSITE_NAME_WINDOW_PIXMAP,
+        &u32s(&[window, pixmap]),
+    );
+}
+
+/// The kept geometry of output 0 reproduces a fresh `On` walk over the live
+/// state: the pair's valid-path build equals the fresh build.
+fn assert_valid_matches_fresh(f: &mut RecordingSceneFixture) {
+    let (valid, fresh) = f
+        .events
+        .backend
+        .scene_build_pair_for_tests(0)
+        .expect("output 0 has kept visibility matching the live state");
+    assert_eq!(
+        valid.diff(&fresh),
+        None,
+        "the valid-path build must equal a fresh walk"
+    );
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn paint_ticks_on_kept_visibility() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    assert_valid_matches_fresh(&mut f);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "a paint on kept visibility is one valid build and no full walk"
+    );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn pixmap_churn_keeps_visibility_valid() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    // Allocating and freeing a pixmap changes no window-side walk input.
+    create_pixmap(&mut f, PIXMAP, 24, 16, 16);
+    free_pixmap(&mut f, PIXMAP);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "pixmap churn leaves the next tick valid"
+    );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn covered_paint_on_a_valid_tick_goes_dormant_and_heals() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    // U sits on output 0 only; C is raised above its right part.
+    create_and_map(&mut f, U, 400, 400, 100, 100);
+    create_gc(&mut f, GC_U, U);
+    create_and_map(&mut f, C, 450, 400, 100, 100);
+    settle(&mut f);
+    let u_id = store_id(&f, U).expect("U in store");
+    // Paint only the covered part of U: absolute x 450..470.
+    let before = build_kinds(&f, 0);
+    copy_area_at(&mut f, ids.pixmap, U, GC_U, 50, 0, 20, 20);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "valid tick"
+    );
+    let observed = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .expect("the tick built output 0");
+    assert!(
+        observed.content_hidden > 0,
+        "the covered paint classifies Hidden on the valid tick"
+    );
+    assert_eq!(
+        f.events.backend.store.dormant_for_tests(u_id),
+        Some(DormantReason::HiddenDamage),
+        "a valid tick feeds dormancy like a walk"
+    );
+    // Move C away: the mover's structure walks in full and U's damage composes.
+    let before = build_kinds(&f, 0);
+    move_window_x(&mut f, C, -200);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 0),
+        "full walk"
+    );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+#[test]
+#[ignore = "needs a Vulkan ICD that can export dma-bufs (not lavapipe)"]
+fn dri3_promotion_is_read_live_on_a_valid_tick() {
+    let Some((mut f, _ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    create_and_map(&mut f, W_DRI3, 20, 300, 120, 120);
+    create_gc(&mut f, GC_W_DRI3, W_DRI3);
+    settle(&mut f);
+    redirect_window(&mut f, W_DRI3, false);
+    name_window_pixmap(&mut f, W_DRI3, NAMED_PIXMAP);
+    settle(&mut f);
+    let w_id = store_id(&f, W_DRI3).expect("W in store");
+    let backing = f
+        .events
+        .backend
+        .store
+        .redirected_target(w_id)
+        .expect("W redirects to a backing");
+    let old_view = f
+        .events
+        .backend
+        .store
+        .get(backing)
+        .expect("backing")
+        .storage
+        .sample_view;
+    // Export the named pixmap through the DRI3 entry point, as tests/dri3.rs does.
+    let named_host = f
+        .events
+        .state
+        .resources
+        .pixmap(ResourceId(NAMED_PIXMAP))
+        .and_then(|p| p.host_xid.map(|h| h.as_raw()))
+        .expect("named pixmap has a host handle");
+    match Backend::dri3_export_pixmap_buffers(&mut f.events.backend, named_host) {
+        Ok(_) => {}
+        Err(e) if e.to_string().contains("ERROR_FORMAT_NOT_SUPPORTED") => {
+            eprintln!("skip: ICD cannot export dma-bufs (lavapipe on CI): {e}");
+            return;
+        }
+        Err(e) => panic!("export the named pixmap: {e}"),
+    }
+    let new_view = f
+        .events
+        .backend
+        .store
+        .get(backing)
+        .expect("backing")
+        .storage
+        .sample_view;
+    assert_ne!(old_view, new_view, "the promotion changed the sample view");
+    let before = build_kinds(&f, 0);
+    put_image(&mut f, W_DRI3, GC_W_DRI3, 20, 20, 0, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "valid tick"
+    );
+    let observed = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .expect("the tick built output 0");
+    assert!(
+        observed.draw_views.contains(&new_view) && !observed.draw_views.contains(&old_view),
+        "the valid tick samples the promoted view, read live"
+    );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+/// A pointer motion to (`x`, `y`) through the backend's host-input entry point.
+fn pointer_motion(f: &mut RecordingSceneFixture, x: i32, y: i32) {
+    Backend::on_host_input(
+        &mut f.events.backend,
+        &mut f.events.state,
+        yserver_core::core_loop::message::HostInputEvent::PointerMotion {
+            origin: yserver_core::core_loop::InputOrigin::NestedHost,
+            motion_delta: None,
+            device_axes: None,
+            x,
+            y,
+            time: 0,
+            relative: false,
+            dx: 0,
+            dy: 0,
+        },
+    );
+}
+
+/// A 16x16 ARGB root cursor defined through the Backend trait, as the cursor
+/// tests do: the scene then draws it in software on output 0.
+fn define_root_argb_cursor(f: &mut RecordingSceneFixture) {
+    let root = f.events.backend.core.window_id;
+    let source = Backend::create_pixmap(&mut f.events.backend, None, 32, 16, 16)
+        .expect("cursor source pixmap");
+    Backend::put_image(
+        &mut f.events.backend,
+        None,
+        source.as_raw(),
+        32,
+        16,
+        16,
+        0,
+        0,
+        &[0x12, 0x34, 0x56, 0xff].repeat(16 * 16),
+    )
+    .expect("cursor pixels");
+    let picture = Backend::render_create_picture(
+        &mut f.events.backend,
+        None,
+        yserver_core::backend::AnyHandle::Pixmap(source),
+        0,
+        0,
+        &[],
+    )
+    .expect("cursor picture")
+    .expect("picture handle");
+    let cursor = Backend::render_create_cursor(&mut f.events.backend, None, picture, 2, 1)
+        .expect("cursor")
+        .expect("cursor handle");
+    Backend::render_free_picture(&mut f.events.backend, None, picture.as_raw())
+        .expect("free cursor picture");
+    Backend::free_pixmap(&mut f.events.backend, None, source.as_raw()).expect("free source");
+    Backend::define_cursor(&mut f.events.backend, None, root, cursor.as_raw())
+        .expect("define root cursor");
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn cursor_motion_and_present_keep_visibility_valid() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    define_root_argb_cursor(&mut f);
+    settle(&mut f);
+    // Software-cursor motion changes the cursor's position, not any walk input.
+    pointer_motion(&mut f, 300, 200);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "valid tick"
+    );
+    let first = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .and_then(|b| b.software_cursor_rect)
+        .expect("the fixture draws a software cursor on output 0");
+    // Retire the first tick's flip before the next round.
+    settle(&mut f);
+    // A deferred Present reaches `mark_dirty`, which wakes the scene for paint
+    // that carries its own wake: no structure walk.
+    Backend::mark_dirty(&mut f.events.backend);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    pointer_motion(&mut f, 340, 260);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "valid tick"
+    );
+    let second = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .and_then(|b| b.software_cursor_rect)
+        .expect("the software cursor is still drawn");
+    assert_ne!(first, second, "the cursor moved");
+    assert_eq!(
+        (
+            second.offset.x - first.offset.x,
+            second.offset.y - first.offset.y
+        ),
+        (40, 60),
+        "the software cursor draw moved with the pointer"
+    );
     settle(&mut f);
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }

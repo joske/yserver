@@ -1043,6 +1043,13 @@ pub(super) fn visit_window_subtree(
         // and dividing by the host size stretches it — the pre-step-1
         // behaviour, kept under `Off` only so the audit's reference stays
         // comparable frame for frame.
+        // Identity is the host drawable, so a redirect swap is a resample
+        // rather than a replacement.
+        let participant = ParticipantId {
+            role: SceneRole::Window,
+            xid: host_xid,
+            generation: s.d_id.as_u64(),
+        };
         let emitted = emit_node(
             sink,
             mode,
@@ -1053,22 +1060,12 @@ pub(super) fn visit_window_subtree(
             (node.win_w, node.win_h),
             under_cow_subtree,
             s.source_id,
+            participant,
             store,
             layout_w,
             layout_h,
         );
-        // Identity is the host drawable, so a redirect swap is a resample
-        // rather than a replacement.
-        emitted_presence = emitted.map(|out| {
-            (
-                out,
-                ParticipantId {
-                    role: SceneRole::Window,
-                    xid: host_xid,
-                    generation: s.d_id.as_u64(),
-                },
-            )
-        });
+        emitted_presence = emitted.map(|out| (out, participant));
     }
 
     // Step 5: claim from the caller's universe. An opaque node takes its whole

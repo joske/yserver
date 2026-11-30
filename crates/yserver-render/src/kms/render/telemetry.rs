@@ -86,6 +86,14 @@ pub enum WalkCause {
     Audit,
 }
 
+/// How a scene build got its geometry (#388 plan 2): walked in full, or
+/// replayed from the output's kept visibility on a valid tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildKind {
+    Full,
+    Valid,
+}
+
 /// Number of [`WalkCause`] variants: width of each per-output row.
 pub const WALK_CAUSE_COUNT: usize = 6;
 
@@ -98,6 +106,8 @@ pub const TELEMETRY_OUTPUTS: usize = 8;
 pub struct Bucket {
     /// Builds per output, per [`WalkCause`] (indexed by `cause as usize`).
     pub walk_cause_counts: [[u64; WALK_CAUSE_COUNT]; TELEMETRY_OUTPUTS],
+    /// Scene builds per output, as `[full, valid]` (indexed by `BuildKind`).
+    pub build_kind_counts: [[u64; 2]; TELEMETRY_OUTPUTS],
     pub paint_submits: u64,
     pub composite_submits: u64,
     pub one_shot_submits: u64,
@@ -482,6 +492,14 @@ impl Bucket {
             .get(output_idx)
             .map_or(0, |row| row[cause as usize])
     }
+
+    /// `(full, valid)` scene builds on `output_idx`. Zero past the output cap.
+    #[must_use]
+    pub fn build_kinds(&self, output_idx: usize) -> (u64, u64) {
+        self.build_kind_counts
+            .get(output_idx)
+            .map_or((0, 0), |row| (row[0], row[1]))
+    }
 }
 
 impl Telemetry {
@@ -608,6 +626,22 @@ impl Telemetry {
             }
             out
         };
+        let (full_walks, valid_ticks) = {
+            let mut full = String::new();
+            let mut valid = String::new();
+            for (idx, row) in b.build_kind_counts.iter().enumerate() {
+                if row[0] == 0 && row[1] == 0 {
+                    continue;
+                }
+                if !full.is_empty() {
+                    full.push(' ');
+                    valid.push(' ');
+                }
+                full.push_str(&format!("out{idx}={}", row[0]));
+                valid.push_str(&format!("out{idx}={}", row[1]));
+            }
+            (full, valid)
+        };
         #[allow(clippy::cast_precision_loss)]
         let damage_region_fraction = if b.output_pixels > 0 {
             b.damage_region_pixels as f64 / b.output_pixels as f64
@@ -697,6 +731,7 @@ impl Telemetry {
              active_scratch_bytes_high_water={} \
              cursor_move_ebusy/s={} cursor_move_ebusy(lifetime)={} \
              walk_cause/s[{walk_causes}] \
+             scene_full_walks/s[{full_walks}] scene_valid_ticks/s[{valid_ticks}] \
              submitted_queue_depth={}",
             b.paint_submits,
             b.composite_submits,
@@ -1063,6 +1098,16 @@ impl Telemetry {
         let c = cause as usize;
         self.bucket.walk_cause_counts[output_idx][c] += 1;
         self.lifetime.walk_cause_counts[output_idx][c] += 1;
+    }
+
+    /// Count one scene build on `output_idx` by how it got its geometry.
+    pub(crate) fn record_scene_build_kind(&mut self, output_idx: usize, kind: BuildKind) {
+        if output_idx >= TELEMETRY_OUTPUTS {
+            return;
+        }
+        let k = kind as usize;
+        self.bucket.build_kind_counts[output_idx][k] += 1;
+        self.lifetime.build_kind_counts[output_idx][k] += 1;
     }
 
     pub fn record_damage_pixels(&mut self, damaged: u64, output: u64) {

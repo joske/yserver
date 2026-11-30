@@ -8,6 +8,8 @@ use crate::kms::render::scene::OutputSink;
 use crate::kms::render::scene::Repaint;
 #[cfg(any(test, feature = "test-support"))]
 use crate::kms::render::scene::ScalePass;
+#[cfg(any(test, feature = "test-support"))]
+use crate::kms::render::scene::SceneBuild;
 use crate::kms::render::scene::SceneCompositor;
 #[cfg(any(test, feature = "test-support"))]
 use crate::kms::render::scene::SceneInput;
@@ -15,6 +17,8 @@ use crate::kms::render::scene::SceneInput;
 use crate::kms::render::scene::Visibility;
 #[cfg(any(test, feature = "test-support"))]
 use crate::kms::render::scene::build::build_scene;
+#[cfg(any(test, feature = "test-support"))]
+use crate::kms::render::scene::build::build_scene_with;
 #[cfg(any(test, feature = "test-support"))]
 use crate::kms::render::scene::compose::record_and_submit_render;
 #[cfg(any(test, feature = "test-support"))]
@@ -29,6 +33,8 @@ use crate::kms::render::scene::output_transform;
 use crate::kms::render::scene::repaint::draw_dst_rect_inward;
 #[cfg(any(test, feature = "test-support"))]
 use crate::kms::render::store::DrawableStore;
+#[cfg(any(test, feature = "test-support"))]
+use crate::kms::render::telemetry::BuildKind;
 #[cfg(any(test, feature = "test-support"))]
 use ash::vk;
 #[cfg(any(test, feature = "test-support"))]
@@ -387,4 +393,201 @@ fn read_general_image_for_tests(
     let len = usize::try_from(bytes).expect("size");
     // SAFETY: mapped for `bytes`, the copy's fence has signalled.
     unsafe { std::slice::from_raw_parts(staging.mapped().as_ptr(), len) }.to_vec()
+}
+
+// ── #388 plan 2: validated visibility, observed through the tick ──────
+
+/// Test-only: what one scene build drew and reported, for the validation tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug)]
+pub struct SceneBuildObservation {
+    /// The participants, in painter's order.
+    pub participants: Vec<crate::kms::render::scene_diff::ParticipantId>,
+    /// The sampled view of every draw, in draw order.
+    pub draw_views: Vec<ash::vk::ImageView>,
+    pub content_hidden: u64,
+    pub content_off_output: u64,
+    pub content_other_output: u64,
+    /// The destination rect of the software-cursor draw, if the cursor is one.
+    pub software_cursor_rect: Option<ash::vk::Rect2D>,
+    /// The clipped cursor footprint of this build, whichever plane it uses.
+    pub new_cursor_rect: Option<ash::vk::Rect2D>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SceneBuildObservation {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(super) fn of(build: &SceneBuild) -> Self {
+        let software_cursor_rect = build.software_cursor_tail.and_then(|(draw, _)| {
+            let d = build.scene.draws.get(draw)?;
+            Some(ash::vk::Rect2D {
+                offset: ash::vk::Offset2D {
+                    x: d.dst_origin[0] as i32,
+                    y: d.dst_origin[1] as i32,
+                },
+                extent: ash::vk::Extent2D {
+                    width: d.dst_size[0] as u32,
+                    height: d.dst_size[1] as u32,
+                },
+            })
+        });
+        Self {
+            participants: build.participants.iter().map(|p| p.id).collect(),
+            draw_views: build.scene.draws.iter().map(|d| d.image_view).collect(),
+            content_hidden: build.stats.content_hidden,
+            content_off_output: build.stats.content_off_output,
+            content_other_output: build.stats.content_other_output,
+            software_cursor_rect,
+            new_cursor_rect: build.new_cursor_rect,
+        }
+    }
+}
+
+/// Test-only: one scene build, opaque to the test except for its observation
+/// and its diff against another build.
+#[cfg(any(test, feature = "test-support"))]
+pub struct SceneBuildProbe(SceneBuild);
+
+#[cfg(any(test, feature = "test-support"))]
+impl SceneBuildProbe {
+    /// What the build drew and reported.
+    #[must_use]
+    pub fn observe(&self) -> SceneBuildObservation {
+        SceneBuildObservation::of(&self.0)
+    }
+
+    /// The first field that differs from `other`, named, or `None` when the
+    /// two builds agree on every field.
+    #[must_use]
+    pub fn diff(&self, other: &SceneBuildProbe) -> Option<String> {
+        scene_build_diff(&self.0, &other.0)
+    }
+}
+
+/// The first differing field of two builds, by name, cursor results first.
+/// Covers the complete pre-repaint build: the audit check (#388 plan 2) uses the
+/// same comparison.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn scene_build_diff(a: &SceneBuild, b: &SceneBuild) -> Option<String> {
+    if a.cursor_assignment != b.cursor_assignment {
+        return Some("cursor_assignment".to_string());
+    }
+    if a.new_cursor_rect != b.new_cursor_rect {
+        return Some("new_cursor_rect".to_string());
+    }
+    if a.cursor_record_version != b.cursor_record_version {
+        return Some("cursor_record_version".to_string());
+    }
+    if a.software_cursor_tail != b.software_cursor_tail {
+        return Some("software_cursor_tail".to_string());
+    }
+    if format!("{:?}", a.scene.draws) != format!("{:?}", b.scene.draws) {
+        return Some("draws".to_string());
+    }
+    if a.participants != b.participants {
+        return Some("participants".to_string());
+    }
+    if a.sampled_ids != b.sampled_ids {
+        return Some("sampled_ids".to_string());
+    }
+    if a.pieces_ids != b.pieces_ids {
+        return Some("pieces_ids".to_string());
+    }
+    if a.presented_ids != b.presented_ids {
+        return Some("presented_ids".to_string());
+    }
+    if format!("{:?}", a.snapshots) != format!("{:?}", b.snapshots) {
+        return Some("snapshots".to_string());
+    }
+    if format!("{:?}", a.carried) != format!("{:?}", b.carried) {
+        return Some("carried".to_string());
+    }
+    if format!("{:?}", a.projected_damage) != format!("{:?}", b.projected_damage) {
+        return Some("projected_damage".to_string());
+    }
+    if a.stats != b.stats {
+        return Some("stats".to_string());
+    }
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SceneCompositor {
+    /// Test-only (#388 plan 2): the valid-path build and a fresh `On` build of
+    /// `output_idx` over the same live state, both through the tick's own build
+    /// function, with the damage and `elsewhere` the tick computes. `None` when
+    /// the output has no kept state matching `input`. The kept state is left as
+    /// it was.
+    pub fn scene_build_pair_for_tests(
+        &mut self,
+        input: &SceneInput,
+        store: &mut DrawableStore,
+        sink: &dyn OutputSink,
+        output_idx: usize,
+        cow_host_xid: Option<u32>,
+    ) -> Option<(SceneBuildProbe, SceneBuildProbe)> {
+        let inner = self.inner.as_mut()?;
+        let layout = input.outputs.get(output_idx)?;
+        let topology = store.topology_generation();
+        if !inner
+            .outputs
+            .get(output_idx)?
+            .kept
+            .matches(input, layout, cow_host_xid, topology)
+        {
+            return None;
+        }
+        let elsewhere: std::collections::HashSet<crate::kms::render::store::DrawableId> = inner
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != output_idx)
+            .flat_map(|(_, o)| o.last_pieces.iter().copied())
+            .collect();
+        let cursor = inner.cursor.clone();
+        let mut kept = std::mem::take(&mut inner.outputs[output_idx].kept);
+        let (valid, kind) = build_scene_with(
+            input,
+            store,
+            output_idx,
+            sink,
+            cursor.clone(),
+            None,
+            cow_host_xid,
+            false,
+            Visibility::On,
+            &elsewhere,
+            Some(&mut kept),
+        );
+        inner.outputs[output_idx].kept = kept;
+        if kind != BuildKind::Valid {
+            return None;
+        }
+        let (fresh, _) = build_scene_with(
+            input,
+            store,
+            output_idx,
+            sink,
+            cursor,
+            None,
+            cow_host_xid,
+            false,
+            Visibility::On,
+            &elsewhere,
+            None,
+        );
+        Some((SceneBuildProbe(valid), SceneBuildProbe(fresh)))
+    }
+
+    /// Test-only (#388 plan 2): what `output_idx`'s last tick built, after any
+    /// fallback, before submission.
+    #[must_use]
+    pub fn last_tick_build_for_tests(&self, output_idx: usize) -> Option<SceneBuildObservation> {
+        self.inner
+            .as_ref()?
+            .outputs
+            .get(output_idx)?
+            .last_tick_build
+            .clone()
+    }
 }
