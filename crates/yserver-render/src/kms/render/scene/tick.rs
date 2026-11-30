@@ -3,9 +3,9 @@ use crate::kms::{
         region::Region,
         scene::{
             CarriedDamage, ComposeRenderTarget, CursorAssignment, CursorTransition, FailedSubmitBo,
-            FinishOutcome, FrameHandoff, FullReason, InFlightStage, OutputRoute, OutputSceneState,
-            OutputSink, OutputWalkReport, PendingAck, Repaint, RepaintPlan, ScalePass,
-            SceneCompositor, SceneCompositorInner, SceneError, SceneInput, TickOutcome,
+            FinishOutcome, FrameHandoff, FullReason, InFlightStage, KeptVisibility, OutputRoute,
+            OutputSceneState, OutputSink, OutputWalkReport, PendingAck, Repaint, RepaintPlan,
+            ScalePass, SceneCompositor, SceneCompositorInner, SceneError, SceneInput, TickOutcome,
             TickSkipReason, Visibility,
             build::build_scene_with,
             compose::{
@@ -19,13 +19,15 @@ use crate::kms::{
             damage::{clip_rect_to_output_extent, fan_out_carried_damage},
             damage_audit::{
                 audit_has_unretired_event, audit_idle_recompare_due, audit_overlay_pipeline,
-                audit_reference_scene, audit_sampled_pairs, damage_audit_enabled,
-                emit_damage_audit_heartbeat, run_damage_audit,
+                audit_reference_scene, audit_sampled_pairs, damage_audit_armed,
+                damage_audit_enabled, emit_damage_audit_heartbeat, note_validation_mismatch,
+                run_damage_audit,
             },
             flip::{
                 drain_pending_pool_releases, handle_scanout_render_completion_inner,
                 retire_failed_submit_bos,
             },
+            for_tests::scene_build_diff,
             output_transform,
             repaint::{
                 cull_scene_to_region, draw_dst_rect_inward, opaque_cover_exists, plan_repaint,
@@ -34,7 +36,7 @@ use crate::kms::{
         },
         scene_diff::structural_damage,
         store::{DamageSnapshot, DrawableStore},
-        telemetry::{Telemetry, WalkCause},
+        telemetry::{BuildKind, Telemetry, WalkCause},
     },
     vk::{
         compositor::{CompositeScene, PresentError},
@@ -787,7 +789,7 @@ fn tick_one_output(
     // The kept visibility leaves the output for the build and goes back after
     // it, so the build never holds a borrow of the output (#388 plan 2).
     let mut kept = std::mem::take(&mut inner.outputs[output_idx].kept);
-    let (mut built, build_kind) = build_scene_with(
+    let (mut built, mut build_kind) = build_scene_with(
         input,
         store,
         output_idx,
@@ -800,6 +802,47 @@ fn tick_one_output(
         elsewhere,
         Some(&mut kept),
     );
+    // Damage audit (#388 plan 2): a valid tick must equal a fresh `On` walk over
+    // the same live state, and an unresolved kept source must be counted. On a
+    // difference the full walk's result is used and replaces the kept geometry.
+    if damage_audit_armed(inner) {
+        if built.replay_fell_back {
+            note_validation_mismatch(inner, output_idx, "unresolved-source");
+        } else if build_kind == BuildKind::Valid {
+            let (fresh, _) = build_scene_with(
+                input,
+                store,
+                output_idx,
+                sink,
+                inner.cursor.clone(),
+                cursor_prev_pos_before,
+                cow_host_xid,
+                hw_can_run,
+                Visibility::On,
+                elsewhere,
+                None,
+            );
+            if let Some(field) = scene_build_diff(&fresh, &built) {
+                note_validation_mismatch(inner, output_idx, &field);
+                kept = KeptVisibility::default();
+                let (full, _) = build_scene_with(
+                    input,
+                    store,
+                    output_idx,
+                    sink,
+                    inner.cursor.clone(),
+                    cursor_prev_pos_before,
+                    cow_host_xid,
+                    hw_can_run,
+                    Visibility::On,
+                    elsewhere,
+                    Some(&mut kept),
+                );
+                built = full;
+                build_kind = BuildKind::Full;
+            }
+        }
+    }
     inner.outputs[output_idx].kept = kept;
     telemetry.record_scene_build_kind(output_idx, build_kind);
     telemetry.record_build_scene_ns(

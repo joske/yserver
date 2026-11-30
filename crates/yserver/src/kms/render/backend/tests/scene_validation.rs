@@ -9,9 +9,13 @@ use super::{
     },
     *,
 };
-use crate::kms::render::store::DormantReason;
+use crate::kms::render::{
+    scene::KeptCorruption,
+    store::{DormantReason, DrawableId},
+};
 use yserver_core::resources::ROOT_WINDOW;
 use yserver_protocol::x11::ResourceId;
+use yserver_render::kms::render::scene_diff::SceneRole;
 
 const PIXMAP: u32 = 0x0140_0241;
 const GC_PIXMAP: u32 = 0x0140_0242;
@@ -1251,6 +1255,148 @@ fn other_output_damage_on_a_valid_tick() {
         "output 0 carried none of output 1's damage"
     );
     // Retire the flip: output 1 composes its damage.
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+// ── Damage audit and the unresolved-source fallback (#388 plan 2, Task 5) ──
+
+/// Whether `build` drew the root and the window whose store id is `l_id`.
+fn draws_root_and_l(
+    build: &crate::kms::render::scene::SceneBuildObservation,
+    l_id: DrawableId,
+) -> bool {
+    build.participants.iter().any(|p| p.role == SceneRole::Root)
+        && build
+            .participants
+            .iter()
+            .any(|p| p.generation == l_id.as_u64())
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn audit_repairs_a_wrong_kept_state() {
+    if std::env::var_os("YSERVER_DAMAGE_AUDIT").is_none() {
+        println!("skipping: run with YSERVER_DAMAGE_AUDIT=1");
+        return;
+    }
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    let l_id = store_id(&f, ids.l).expect("L has a store id");
+    f.events
+        .backend
+        .scene
+        .corrupt_kept_visibility_for_tests(0, KeptCorruption::DropRootNode);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    tick(&mut f);
+    assert_eq!(
+        f.events.backend.scene.validation_mismatches_for_tests(),
+        1,
+        "the audit counts the wrong kept state once"
+    );
+    let built = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .expect("the tick built output 0");
+    assert!(
+        draws_root_and_l(&built, l_id),
+        "the tick used the full walk's result, not the wrong kept state"
+    );
+    settle(&mut f);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "the second paint is a valid tick: the kept state was replaced"
+    );
+    assert_eq!(
+        f.events.backend.scene.validation_mismatches_for_tests(),
+        1,
+        "the valid tick after the repair finds no new mismatch"
+    );
+    settle(&mut f);
+    assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+/// The cursor fields `scene_build_diff` reports, by name.
+const CURSOR_FIELDS: [&str; 4] = [
+    "cursor_assignment",
+    "new_cursor_rect",
+    "cursor_record_version",
+    "software_cursor_tail",
+];
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn scene_build_diff_compares_cursor_results() {
+    let Some((mut f, _ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    define_root_argb_cursor(&mut f);
+    settle(&mut f);
+    let (first_valid, first_fresh) = f
+        .events
+        .backend
+        .scene_build_pair_for_tests(0)
+        .expect("output 0 has kept visibility matching the live state");
+    // Software-cursor motion changes the cursor's footprint, no walk input.
+    pointer_motion(&mut f, 340, 260);
+    let (second_valid, second_fresh) = f
+        .events
+        .backend
+        .scene_build_pair_for_tests(0)
+        .expect("cursor motion leaves the kept visibility valid");
+    let named = first_valid
+        .diff(&second_valid)
+        .expect("the two valid builds differ: the cursor moved");
+    assert!(
+        CURSOR_FIELDS.contains(&named.as_str()),
+        "the difference is named as a cursor result, got {named}"
+    );
+    assert_eq!(
+        first_fresh.diff(&second_fresh).as_deref(),
+        Some(named.as_str()),
+        "the two fresh builds name the same difference"
+    );
+    settle(&mut f);
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn dead_source_walks_in_full_on_the_same_tick() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    let l_id = store_id(&f, ids.l).expect("L has a store id");
+    f.events
+        .backend
+        .scene
+        .corrupt_kept_visibility_for_tests(0, KeptCorruption::DeadSource);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 0),
+        "an unresolved kept source walks in full on the same tick"
+    );
+    let built = f
+        .events
+        .backend
+        .last_tick_build_for_tests(0)
+        .expect("the tick built output 0");
+    assert!(
+        draws_root_and_l(&built, l_id),
+        "the fallback walk draws the root and L"
+    );
     settle(&mut f);
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }

@@ -268,12 +268,15 @@ pub(super) fn build_scene_with(
     let topology = store.topology_generation();
 
     let mut sink = WalkSink::new(output_idx, (layout_x0, layout_y0), elsewhere);
+    let mut replay_fell_back = false;
     let replayed = match kept.as_deref() {
         Some(k)
             if mode == Visibility::On
                 && k.matches(input, &input.outputs[output_idx], cow_host_xid, topology) =>
         {
-            replay_kept(&mut sink, k, store, layout_w, layout_h)
+            let ok = replay_kept(&mut sink, k, store, layout_w, layout_h);
+            replay_fell_back = !ok;
+            ok
         }
         _ => false,
     };
@@ -289,7 +292,7 @@ pub(super) fn build_scene_with(
         }
         BuildKind::Full
     };
-    walk_tail(
+    let (mut built, kind) = walk_tail(
         input,
         store,
         output_idx,
@@ -299,7 +302,9 @@ pub(super) fn build_scene_with(
         bg,
         sink,
         kind,
-    )
+    );
+    built.replay_fell_back = replay_fell_back;
+    (built, kind)
 }
 
 /// The tree pass of a full walk, into `sink`: every top-level subtree in
@@ -688,6 +693,7 @@ fn walk_tail(
         stats,
         presented_ids,
         pieces_ids,
+        replay_fell_back: false,
     };
     (build, kind)
 }

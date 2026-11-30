@@ -286,14 +286,31 @@ impl SceneCompositor {
     }
 
     pub(super) fn damage_audit_active(&self) -> bool {
-        damage_audit_enabled()
-            && self.inner.as_ref().is_some_and(|inner| {
-                inner
-                    .outputs
-                    .iter()
-                    .any(|output| output.damage_audit.is_some())
-            })
+        self.inner.as_ref().is_some_and(damage_audit_armed)
     }
+}
+
+/// [`SceneCompositor::damage_audit_active`] for code that holds the inner state.
+pub(super) fn damage_audit_armed(inner: &SceneCompositorInner) -> bool {
+    damage_audit_enabled()
+        && inner
+            .outputs
+            .iter()
+            .any(|output| output.damage_audit.is_some())
+}
+
+/// Counts a validation mismatch of the kept visibility (#388 plan 2) and logs
+/// it. `field` names the first differing field, or the fallback that fired.
+pub(super) fn note_validation_mismatch(
+    inner: &mut SceneCompositorInner,
+    output_idx: usize,
+    field: &str,
+) {
+    inner.validation_mismatches = inner.validation_mismatches.saturating_add(1);
+    log::warn!(
+        "damage-audit\tvalidation-mismatch\toutput={output_idx}\tfield={field}\ttotal={}",
+        inner.validation_mismatches
+    );
 }
 
 pub(super) fn damage_audit_enabled() -> bool {

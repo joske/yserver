@@ -56,7 +56,7 @@ use damage_audit::*;
 #[cfg(test)]
 use flip::*;
 #[cfg(any(test, feature = "test-support"))]
-pub use for_tests::{SceneBuildObservation, SceneBuildProbe};
+pub use for_tests::{KeptCorruption, SceneBuildObservation, SceneBuildProbe};
 #[cfg(test)]
 use lifecycle::drain_deferred_scene_resources;
 #[cfg(test)]
@@ -648,6 +648,10 @@ struct SceneCompositorInner {
     outputs: Vec<OutputSceneState>,
     damage_audit_ledger: VecDeque<DamageAuditLedgerEntry>,
     damage_audit_next_event_id: u64,
+    /// Kept-visibility validation mismatches found by the damage audit (#388
+    /// plan 2): a valid tick that differed from a fresh walk, or an unresolved
+    /// kept source that forced a full walk.
+    validation_mismatches: u64,
     /// Stage 3f.8: software cursor sprite. Registered once at
     /// backend init via `register_cursor`; appended to the scene
     /// draw list at top-of-z by `build_scene`. `None` until
@@ -888,6 +892,9 @@ struct SceneBuild {
     /// Version of the cursor sprite contributing `new_cursor_rect`.
     /// `None` when the cursor is hidden on this output.
     cursor_record_version: Option<u64>,
+    /// True when this build's kept visibility was unresolved (a kept source no
+    /// longer resolves) and the build walked in full instead (#388 plan 2).
+    replay_fell_back: bool,
     /// Tail indices of the optional software-cursor draw and sampled id. The
     /// outer transition state machine removes this contribution for the first
     /// phase of Hw→Sw, before it submits the cursorless hide frame.

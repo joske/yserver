@@ -470,7 +470,6 @@ impl SceneBuildProbe {
 /// The first differing field of two builds, by name, cursor results first.
 /// Covers the complete pre-repaint build: the audit check (#388 plan 2) uses the
 /// same comparison.
-#[cfg(any(test, feature = "test-support"))]
 pub(super) fn scene_build_diff(a: &SceneBuild, b: &SceneBuild) -> Option<String> {
     if a.cursor_assignment != b.cursor_assignment {
         return Some("cursor_assignment".to_string());
@@ -514,8 +513,49 @@ pub(super) fn scene_build_diff(a: &SceneBuild, b: &SceneBuild) -> Option<String>
     None
 }
 
+/// Test-only (#388 plan 2): how to damage an output's kept visibility, so a test
+/// can drive the audit and the fallback.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug)]
+pub enum KeptCorruption {
+    /// Drop the root's node from the kept geometry.
+    DropRootNode,
+    /// Point the first kept node at a drawable that does not exist.
+    DeadSource,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl SceneCompositor {
+    /// Test-only (#388 plan 2): damages output `output_idx`'s kept geometry.
+    pub fn corrupt_kept_visibility_for_tests(&mut self, output_idx: usize, how: KeptCorruption) {
+        let Some(output) = self
+            .inner
+            .as_mut()
+            .and_then(|inner| inner.outputs.get_mut(output_idx))
+        else {
+            return;
+        };
+        match how {
+            KeptCorruption::DropRootNode => output.kept.nodes.retain(|node| {
+                node.participant.role != crate::kms::render::scene_diff::SceneRole::Root
+            }),
+            KeptCorruption::DeadSource => {
+                if let Some(node) = output.kept.nodes.first_mut() {
+                    node.source_id = crate::kms::render::store::DrawableId::for_tests(u64::MAX);
+                }
+            }
+        }
+    }
+
+    /// Test-only (#388 plan 2): validation mismatches the damage audit has
+    /// counted so far.
+    #[must_use]
+    pub fn validation_mismatches_for_tests(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.validation_mismatches)
+    }
+
     /// Test-only (#388 plan 2): the valid-path build and a fresh `On` build of
     /// `output_idx` over the same live state, both through the tick's own build
     /// function, with the damage and `elsewhere` the tick computes. `None` when

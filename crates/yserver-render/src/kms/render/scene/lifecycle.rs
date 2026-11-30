@@ -137,6 +137,7 @@ impl SceneCompositor {
             outputs,
             damage_audit_ledger: VecDeque::new(),
             damage_audit_next_event_id: 0,
+            validation_mismatches: 0,
             cursor: None,
             root_readbacks: Vec::new(),
         };
