@@ -31,6 +31,23 @@ impl SceneCompositor {
         self.scene_structure_dirty = true;
     }
 
+    /// Schedule the compose for a protocol paint without marking the scene
+    /// structure dirty. The paint's own presentation damage (recorded through
+    /// `DrawableStore::damage`) is what makes the tick walk, and
+    /// `pending_presentation_for_output` then picks only the outputs that
+    /// drawable can reach. Used only by the paint sites whose every write is
+    /// recorded as damage and that change no walk input (spec, "Part 1").
+    /// While the damage audit is active it still raises the structure flag,
+    /// because the audit re-compares every output on each walk.
+    #[track_caller]
+    pub fn wake_for_paint(&mut self) {
+        self.cursor_only_wake = false;
+        if self.damage_audit_active() {
+            self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
+            self.scene_structure_dirty = true;
+        }
+    }
+
     /// Mark a redraw caused only by the software cursor footprint. Preserve
     /// an existing ordinary scene wake so cursor motion cannot hide client or
     /// structural damage that was already waiting to be composed.

@@ -1878,7 +1878,7 @@ impl<P: Platform> XBackend<P> {
                 // depth-32 backing, so stamping the whole scissor (not only
                 // the mask's pixels) is exact, not an approximation.
                 self.stamp_opaque_alpha_if_shared(dst_target, &scissors);
-                self.scene.wake_for_damage();
+                self.scene.wake_for_paint();
                 // ONE masked draw replaces the run fan-out. Telemetry: Task 15.
                 return Ok(());
             }
@@ -1987,7 +1987,7 @@ impl<P: Platform> XBackend<P> {
                 self.telemetry.record_paint_submit();
                 self.trace_simple(SubmitKind::CopyArea, dst_target.backing_id(), 1);
             }
-            self.scene.wake_for_damage();
+            self.scene.wake_for_paint();
             return Ok(());
         }
         // Non-mask clip machinery (GC clip-rect intersect + ClipByChildren
@@ -2043,7 +2043,7 @@ impl<P: Platform> XBackend<P> {
                         dst_depth,
                     );
                 }
-                self.scene.wake_for_damage();
+                self.scene.wake_for_paint();
                 return Ok(());
             }
         }
@@ -2120,7 +2120,7 @@ impl<P: Platform> XBackend<P> {
             // Present Copy into COW/backings must wake the scene
             // compositor immediately; otherwise the damage can sit
             // until an unrelated input event arrives.
-            self.scene.wake_for_damage();
+            self.scene.wake_for_paint();
         }
         Ok(())
     }
@@ -2414,7 +2414,7 @@ impl<P: Platform> XBackend<P> {
                 }
                 self.telemetry.record_paint_submit();
                 self.trace_simple(SubmitKind::PutImage, target.backing_id(), 1);
-                self.scene.wake_for_damage();
+                self.scene.wake_for_paint();
                 return Ok(());
             }
             if !matches!(function, GcFunction::Copy) || plane_mask != full_mask {
@@ -2435,7 +2435,7 @@ impl<P: Platform> XBackend<P> {
                 );
                 self.telemetry.record_paint_submit();
                 self.trace_simple(SubmitKind::PutImage, target.backing_id(), 1);
-                self.scene.wake_for_damage();
+                self.scene.wake_for_paint();
                 return Ok(());
             }
         }

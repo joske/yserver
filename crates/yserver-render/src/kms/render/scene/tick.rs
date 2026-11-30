@@ -519,7 +519,9 @@ pub(super) fn skip_for_empty_damage(damage_empty: bool, first_frame: bool, owed:
 ///   routing, storage reallocation, cursor image or software-cursor position,
 ///   root overlay, output topology, direct-scanout transitions) calls
 ///   `wake_for_damage` or `mark_scene_structure_*`. A hardware-cursor move
-///   goes straight to the plane and correctly does not set it.
+///   goes straight to the plane and correctly does not set it. A protocol
+///   paint that calls `wake_for_paint` does not set it: its presentation damage
+///   reaches the walk through `pending_presentation` instead.
 /// - `pending_presentation` — an ARMED drawable painted, was not acked, and
 ///   can land on THIS output: see [`pending_presentation_for_output`]. Dormant
 ///   drawables (`DormantReason`) are excluded by design; a `HiddenDamage` one
