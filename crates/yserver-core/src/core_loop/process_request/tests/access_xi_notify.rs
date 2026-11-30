@@ -17,7 +17,7 @@ use super::{
         append_event_u16, append_event_u32, check_row, receive_trace, request_opcodes,
         split_frames,
     },
-    extensions::{ExtensionHook, RecordedExtensionCheck},
+    extensions::ExtensionHook,
     xi_hotplug::{
         xi_hotplug_create_child, xi_hotplug_select_hierarchy, xi_hotplug_select_presence,
         xi_hotplug_set_enabled,
@@ -52,6 +52,8 @@ const ORIGINATOR: u16 = 0x31;
 /// Sequences of the two receivers' selections; the sequence of their next events.
 const DENIED_SEQ: u16 = 0x42;
 const ALLOWED_SEQ: u16 = 0x53;
+/// An XISelectEvents driver: (fixture, client, request sequence, window).
+type Select = fn(&mut NotifyFixture, ClientId, u16, ResourceId);
 
 // ---- fixtures and drivers ------------------------------------------------
 
@@ -178,19 +180,16 @@ fn select_hierarchy(
     );
 }
 
-/// XISelectEvents with the DeviceChanged mask on `window` for `device`.
-fn select_device_changed(
+/// XISelectEvents with `mask` on `window` for `device`; the request must complete.
+fn select_xi2(
     fixture: &mut NotifyFixture,
     client: ClientId,
     sequence: u16,
     window: ResourceId,
     device: u16,
+    mask: u32,
 ) {
-    let body = super::xi2_grabs::xi_dynamic_select_events_body(
-        window.0,
-        device,
-        crate::xinput::XI2_DEVICE_CHANGED_MASK,
-    );
+    let body = super::xi2_grabs::xi_dynamic_select_events_body(window.0, device, mask);
     let outcome = fixture
         .request(
             client,
@@ -202,11 +201,44 @@ fn select_device_changed(
             },
             &body,
         )
-        .expect("XISelectEvents DeviceChanged selection");
+        .expect("XISelectEvents through production dispatcher");
     assert!(
         matches!(outcome, RequestOutcome::Handled),
         "XISelectEvents must complete without disconnecting its issuer"
     );
+}
+
+fn select_device_changed(
+    fixture: &mut NotifyFixture,
+    client: ClientId,
+    sequence: u16,
+    window: ResourceId,
+    device: u16,
+) {
+    select_xi2(
+        fixture,
+        client,
+        sequence,
+        window,
+        device,
+        crate::xinput::XI2_DEVICE_CHANGED_MASK,
+    );
+}
+
+fn select_master_device_changed(
+    fixture: &mut NotifyFixture,
+    client: ClientId,
+    sequence: u16,
+    window: ResourceId,
+) {
+    select_device_changed(fixture, client, sequence, window, MASTER_POINTER);
+}
+
+/// Both receivers select `select` on the child window.
+fn select_pair(f: &mut NotifyFixture, select: Select) {
+    hotplug_setup(f);
+    select(f, DENIED, DENIED_SEQ, CHILD_WINDOW);
+    select(f, ALLOWED, ALLOWED_SEQ, CHILD_WINDOW);
 }
 
 /// Label-free XI1 selection of one event class on `device`.
@@ -250,24 +282,14 @@ fn select_xi1_class(
 }
 
 fn select_xi2_property_event(fixture: &mut NotifyFixture, client: ClientId, sequence: u16) {
-    let body = super::xi2_grabs::xi_dynamic_select_events_body(
-        ROOT_WINDOW.0,
+    select_xi2(
+        fixture,
+        client,
+        sequence,
+        ROOT_WINDOW,
         0, // XIAllDevices
         crate::xinput::XI2_PROPERTY_EVENT_MASK,
     );
-    let outcome = fixture
-        .request(
-            client,
-            SequenceNumber(sequence),
-            RequestHeader {
-                opcode: XI_MAJOR,
-                data: 46,
-                length_units: 5,
-            },
-            &body,
-        )
-        .expect("XISelectEvents through production dispatcher");
-    assert!(matches!(outcome, RequestOutcome::Handled));
     assert!(
         fixture.drain(client).is_empty(),
         "XISelectEvents has no reply or error"
@@ -455,21 +477,6 @@ fn mapping_request_body(request: XiMappingRequest) -> (u8, Vec<u8>) {
     }
 }
 
-fn mapping_device_state(state: &crate::server::ServerState) -> Vec<(u16, Option<u16>, bool)> {
-    state
-        .xi_devices
-        .devices()
-        .iter()
-        .map(|device| {
-            (
-                device.id,
-                state.xi_devices.attachment(device.id),
-                device.enabled,
-            )
-        })
-        .collect()
-}
-
 /// Selects the mapping event for DENIED and ALLOWED (the receivers of every mapping row).
 fn select_mapping_receivers(fixture: &mut NotifyFixture, request: XiMappingRequest) {
     let (device, offset) = (mapping_device(request), mapping_event_offset(request));
@@ -480,7 +487,6 @@ fn select_mapping_receivers(fixture: &mut NotifyFixture, request: XiMappingReque
 
 /// Issues the request from `issuer` (the sender, or a receiver that is also the originator).
 fn issue_mapping_request(fixture: &mut NotifyFixture, issuer: ClientId, request: XiMappingRequest) {
-    let before = mapping_device_state(&fixture.state);
     let (minor, body) = mapping_request_body(request);
     let outcome = fixture
         .request(
@@ -499,42 +505,22 @@ fn issue_mapping_request(fixture: &mut NotifyFixture, issuer: ClientId, request:
         crate::core_loop::client_io::failed_writers(&fixture.state.clients).is_empty(),
         "mapping request and Receive denial do not fail a writer"
     );
-    if matches!(request, XiMappingRequest::ChangeKeyboardDevice) {
-        assert_eq!(
-            mapping_device_state(&fixture.state),
-            before,
-            "ChangeKeyboardDevice preserves the XI device attachments and enabled state"
-        );
-    }
 }
 
 /// Mapping event fields the site sets. DeviceMappingNotify carries the device
 /// in byte 1, the request in byte 4 and the first key code in byte 5; DeviceChangeNotify
 /// carries the device in byte 1 and the request in byte 8 (after its time).
 fn mapping_fields(request: XiMappingRequest) -> FieldPins {
-    // The request byte and first key code that the mapping event carries.
-    let (request_byte, first_keycode) = match request {
-        XiMappingRequest::ChangeDeviceKeyMapping => (1, Some(8)),
-        XiMappingRequest::SetDeviceButtonMapping => (2, None),
-        XiMappingRequest::SetDeviceModifierMapping => (0, None),
-        XiMappingRequest::ChangeKeyboardDevice => (1, None),
-    };
     let event = mapping_event(request);
-    let mut fields = vec![(event, 1, vec![mapping_device(request) as u8])];
+    let device = (event, 1, vec![mapping_device(request) as u8]);
     match request {
-        XiMappingRequest::ChangeKeyboardDevice => {
-            fields.push((event, 8, vec![request_byte]));
+        XiMappingRequest::ChangeKeyboardDevice => vec![device, (event, 8, vec![1])],
+        XiMappingRequest::ChangeDeviceKeyMapping => {
+            vec![device, (event, 4, vec![1]), (event, 5, vec![8])]
         }
-        XiMappingRequest::ChangeDeviceKeyMapping
-        | XiMappingRequest::SetDeviceModifierMapping
-        | XiMappingRequest::SetDeviceButtonMapping => {
-            fields.push((event, 4, vec![request_byte]));
-            if let Some(keycode) = first_keycode {
-                fields.push((event, 5, vec![keycode]));
-            }
-        }
+        XiMappingRequest::SetDeviceModifierMapping => vec![device, (event, 4, vec![0])],
+        XiMappingRequest::SetDeviceButtonMapping => vec![device, (event, 4, vec![2])],
     }
-    fields
 }
 
 // ---- property events -----------------------------------------------------
@@ -607,107 +593,80 @@ macro_rules! mapping_row {
     };
 }
 
+/// A hotplug row: both receivers select the site's form on the child window and get its copy.
+macro_rules! hotplug_row {
+    ($name:literal, $setup:expr, $drive:expr, $request:expr, $event:expr, $fields:expr) => {
+        Row {
+            name: $name,
+            setup: $setup,
+            drive: $drive,
+            expect: |_| receivers($request, EventSubject::Window(CHILD_WINDOW), $event()),
+            order: Order::PerClient,
+            describe: xi_describe,
+            fields: $fields,
+            effects: xi_effects,
+        }
+    };
+}
+
 // ---- rows: X1–X3 hotplug -------------------------------------------------
 
-/// Both receivers select the presence, hierarchy or DeviceChanged form on the child.
-fn select_pair_presence(f: &mut NotifyFixture) {
-    hotplug_setup(f);
-    select_presence(f, DENIED, DENIED_SEQ, CHILD_WINDOW);
-    select_presence(f, ALLOWED, ALLOWED_SEQ, CHILD_WINDOW);
-}
-
-fn select_pair_hierarchy(f: &mut NotifyFixture) {
-    hotplug_setup(f);
-    select_hierarchy(f, DENIED, DENIED_SEQ, CHILD_WINDOW);
-    select_hierarchy(f, ALLOWED, ALLOWED_SEQ, CHILD_WINDOW);
-}
-
-fn select_pair_device_changed(f: &mut NotifyFixture) {
-    hotplug_setup(f);
-    select_device_changed(f, DENIED, DENIED_SEQ, CHILD_WINDOW, MASTER_POINTER);
-    select_device_changed(f, ALLOWED, ALLOWED_SEQ, CHILD_WINDOW, MASTER_POINTER);
-}
-
-/// Presence copy fields: the change kind (3 = disabled) and the device id.
-fn presence_fields() -> FieldPins {
+/// Presence copy: the change (3 = disabled), the device, and the control word (always 0).
+fn presence_fields(order: ClientByteOrder) -> FieldPins {
     vec![
         (presence_event(), 8, vec![3]),
         (presence_event(), 9, vec![POINTER_ID as u8]),
+        (presence_event(), 10, enc16(order, 0)),
     ]
 }
 
 /// X1 from a request: XIChangeProperty disables the device; presence goes to CHILD.
-const X1_REQUEST: Row = Row {
-    name: "X1 DevicePresenceNotify from a disable request",
-    setup: select_pair_presence,
-    drive: disable_pointer,
-    expect: |_| {
-        receivers(
-            opcodes(57),
-            EventSubject::Window(CHILD_WINDOW),
-            presence_event(),
-        )
-    },
-    order: Order::PerClient,
-    describe: xi_describe,
-    fields: |_, _| presence_fields(),
-    effects: xi_effects,
-};
+const X1_REQUEST: Row = hotplug_row!(
+    "X1 DevicePresenceNotify from a disable request",
+    |f| select_pair(f, select_presence),
+    disable_pointer,
+    opcodes(57),
+    presence_event,
+    |_, order| presence_fields(order)
+);
 
 /// X1 from server work: no request; the facet is disabled and published directly.
-const X1_SERVER_WORK: Row = Row {
-    name: "X1 DevicePresenceNotify from server work",
-    setup: select_pair_presence,
-    drive: |f| {
+const X1_SERVER_WORK: Row = hotplug_row!(
+    "X1 DevicePresenceNotify from server work",
+    |f| select_pair(f, select_presence),
+    |f| {
         assert!(f.state.xi_set_facet_client_disabled(POINTER_ID, true));
         crate::xinput::hotplug::publish_facet_disabled(&mut f.state, POINTER_ID);
     },
-    expect: |_| receivers(None, EventSubject::Window(CHILD_WINDOW), presence_event()),
-    order: Order::PerClient,
-    describe: xi_describe,
-    fields: |_, _| presence_fields(),
-    effects: xi_effects,
-};
+    None,
+    presence_event,
+    |_, order| presence_fields(order)
+);
 
-const X2_HIERARCHY: Row = Row {
-    name: "X2 HierarchyChanged from a disable request",
-    setup: select_pair_hierarchy,
-    drive: disable_pointer,
-    expect: |_| {
-        receivers(
-            opcodes(57),
-            EventSubject::Window(CHILD_WINDOW),
-            hierarchy_event(),
-        )
-    },
-    order: Order::PerClient,
-    describe: xi_describe,
+const X2_HIERARCHY: Row = hotplug_row!(
+    "X2 HierarchyChanged from a disable request",
+    |f| select_pair(f, select_hierarchy),
+    disable_pointer,
+    opcodes(57),
+    hierarchy_event,
     // Flags word of the header, and the changed device's record (the last of five,
     // at byte 80) with its flags word at byte 88.
-    fields: |_, order| {
+    |_, order| {
         vec![
             (hierarchy_event(), 16, enc32(order, 128)),
             (hierarchy_event(), 80, enc16(order, POINTER_ID)),
             (hierarchy_event(), 88, enc32(order, 128)),
         ]
-    },
-    effects: xi_effects,
-};
+    }
+);
 
-const X3_DEVICE_CHANGED: Row = Row {
-    name: "X3 DeviceChanged from a slave switch",
-    setup: select_pair_device_changed,
-    drive: slave_switch,
-    expect: |_| {
-        receivers(
-            None,
-            EventSubject::Window(CHILD_WINDOW),
-            device_changed_event(),
-        )
-    },
-    order: Order::PerClient,
-    describe: xi_describe,
-    fields: |f, order| {
+const X3_DEVICE_CHANGED: Row = hotplug_row!(
+    "X3 DeviceChanged from a slave switch",
+    |f| select_pair(f, select_master_device_changed),
+    slave_switch,
+    None,
+    device_changed_event,
+    |f, order| {
         let slave = f
             .state
             .xi_last_slave(MASTER_POINTER)
@@ -715,10 +674,11 @@ const X3_DEVICE_CHANGED: Row = Row {
         vec![
             (device_changed_event(), 10, enc16(order, MASTER_POINTER)),
             (device_changed_event(), 18, enc16(order, slave)),
+            // reason: XI_SLAVE_SWITCH = 1.
+            (device_changed_event(), 20, vec![1]),
         ]
-    },
-    effects: xi_effects,
-};
+    }
+);
 
 // ---- rows: X5–X8 mapping -------------------------------------------------
 
@@ -732,23 +692,7 @@ const X5_KEY_MAP_FANOUT: Row = mapping_row!(
 /// X5b: the XKB key-map change emits the XI1 copy; server work, no request.
 const X5B_XKB_KEY_MAP: Row = Row {
     name: "X5b DeviceMappingNotify after an XKB key-map change",
-    setup: |f| {
-        select_xi1_class(
-            f,
-            DENIED,
-            DENIED_SEQ,
-            MASTER_KEYBOARD,
-            crate::xinput::XI_DEVICE_MAPPING_NOTIFY_OFFSET,
-        );
-        select_xi1_class(
-            f,
-            ALLOWED,
-            ALLOWED_SEQ,
-            MASTER_KEYBOARD,
-            crate::xinput::XI_DEVICE_MAPPING_NOTIFY_OFFSET,
-        );
-        denied_big_endian(f);
-    },
+    setup: |f| select_mapping_receivers(f, XiMappingRequest::ChangeDeviceKeyMapping),
     drive: |f| {
         crate::core_loop::xkb_select::send_legacy_map_notify(
             &mut f.state,
@@ -827,26 +771,16 @@ const X9_X10_PROPERTY: Row = Row {
     },
     drive: issue_property_change,
     expect: |_| {
-        let device = |events| ExpectedReceive {
-            client: DENIED,
-            request: opcodes(57),
-            subject: EventSubject::Device(XTEST_POINTER),
-            events,
-        };
         let x1 = xi1_event(crate::xinput::XI_DEVICE_PROPERTY_NOTIFY_OFFSET);
         [DENIED, ALLOWED]
             .into_iter()
             .flat_map(|client| {
-                [
-                    ExpectedReceive {
-                        client,
-                        ..device(vec![xi2_property_event()])
-                    },
-                    ExpectedReceive {
-                        client,
-                        ..device(vec![x1])
-                    },
-                ]
+                [xi2_property_event(), x1].map(|event| ExpectedReceive {
+                    client,
+                    request: opcodes(57),
+                    subject: EventSubject::Device(XTEST_POINTER),
+                    events: vec![event],
+                })
             })
             .collect()
     },
@@ -859,6 +793,7 @@ const X9_X10_PROPERTY: Row = Row {
             (xi2_property_event(), 10, enc16(order, XTEST_POINTER)),
             (xi2_property_event(), 16, enc32(order, atom)),
             (xi2_property_event(), 20, vec![1]), // PropertyCreated
+            (x1, 1, vec![0]),                    // state: NewValue
             (x1, 8, enc32(order, atom)),
             (x1, 31, vec![XTEST_POINTER as u8]),
         ]
@@ -898,17 +833,18 @@ fn multiset(calls: &[ExpectedReceive]) -> Vec<String> {
 
 struct PairEmitter {
     name: &'static str,
-    select: fn(&mut NotifyFixture, ClientId, u16, ResourceId),
+    select: Select,
     drive: fn(&mut NotifyFixture),
     event: EventDescription,
     request: Option<RequestOpcodes>,
+    /// Whether the emitter's frames carry class blocks to walk (X3).
+    class_blocks: bool,
 }
 
-/// One client selects the root and the child window; returns its Receive trace and bytes.
-fn pair_run(
-    emitter: &PairEmitter,
-    decide: fn(&RecordedExtensionCheck) -> Decision,
-) -> (Vec<ExpectedReceive>, Vec<u8>) {
+/// One client selects the root and the child window. Denies the FIRST Receive
+/// check for that client (whichever window the emitter's map order visits
+/// first). Returns the Receive trace, the client's bytes and the end state.
+fn pair_run(emitter: &PairEmitter, deny_first: bool) -> (Vec<ExpectedReceive>, Vec<u8>, String) {
     let (mut fixture, _) = hotplug_fixture();
     denied_big_endian(&mut fixture);
     (emitter.select)(&mut fixture, DENIED, DENIED_SEQ, ROOT_WINDOW);
@@ -916,10 +852,21 @@ fn pair_run(
     for client in [SENDER, DENIED, ALLOWED] {
         fixture.drain(client);
     }
-    let calls = fixture.install_policy(move |_, call| decide(call));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let calls = fixture.install_policy(move |_, call| {
+        if deny_first
+            && call.hook == ExtensionHook::Receive
+            && call.client == DENIED
+            && seen.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            DENY
+        } else {
+            Decision::Allow
+        }
+    });
     (emitter.drive)(&mut fixture);
     let trace = receive_trace(emitter.name, "policy", &calls.lock().unwrap());
-    (trace, fixture.drain(DENIED))
+    (trace, fixture.drain(DENIED), xi_effects(&fixture))
 }
 
 /// X1, X2 and X3 each loop over windows: denying one (client, window) pair drops
@@ -927,14 +874,6 @@ fn pair_run(
 /// client varies, so the checks are compared as a multiset.
 #[test]
 fn receive_xi_pair_loops_drop_only_the_denied_window() {
-    fn select_master_device_changed(
-        fixture: &mut NotifyFixture,
-        client: ClientId,
-        sequence: u16,
-        window: ResourceId,
-    ) {
-        select_device_changed(fixture, client, sequence, window, MASTER_POINTER);
-    }
     let emitters = [
         PairEmitter {
             name: "X1 presence",
@@ -942,6 +881,7 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
             drive: disable_pointer,
             event: presence_event(),
             request: opcodes(57),
+            class_blocks: false,
         },
         PairEmitter {
             name: "X2 hierarchy",
@@ -949,6 +889,7 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
             drive: disable_pointer,
             event: hierarchy_event(),
             request: opcodes(57),
+            class_blocks: false,
         },
         PairEmitter {
             name: "X3 DeviceChanged",
@@ -956,18 +897,9 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
             drive: slave_switch,
             event: device_changed_event(),
             request: None,
+            class_blocks: true,
         },
     ];
-    fn deny_child(call: &RecordedExtensionCheck) -> Decision {
-        if call.hook == ExtensionHook::Receive
-            && call.client == DENIED
-            && call.receive == Some(EventSubject::Window(CHILD_WINDOW))
-        {
-            DENY
-        } else {
-            Decision::Allow
-        }
-    }
     for emitter in &emitters {
         let root = ExpectedReceive {
             client: DENIED,
@@ -981,7 +913,7 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
         };
         let expected = [root, child];
 
-        let (allow_trace, allow_bytes) = pair_run(emitter, |_| Decision::Allow);
+        let (allow_trace, allow_bytes, allow_effects) = pair_run(emitter, false);
         assert_eq!(
             multiset(&allow_trace),
             multiset(&expected),
@@ -990,8 +922,13 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
         );
         let allow_frames = split_frames(&allow_bytes, ClientByteOrder::BigEndian);
         assert_eq!(allow_frames.len(), 2, "{}: allow-all copies", emitter.name);
+        if emitter.class_blocks {
+            for frame in &allow_frames {
+                assert_class_blocks_walk(frame, ClientByteOrder::BigEndian);
+            }
+        }
 
-        let (deny_trace, deny_bytes) = pair_run(emitter, deny_child);
+        let (deny_trace, deny_bytes, deny_effects) = pair_run(emitter, true);
         assert_eq!(
             multiset(&deny_trace),
             multiset(&expected),
@@ -1001,7 +938,12 @@ fn receive_xi_pair_loops_drop_only_the_denied_window() {
         assert_eq!(
             split_frames(&deny_bytes, ClientByteOrder::BigEndian),
             vec![allow_frames[0]],
-            "{}: the root copy still arrives, the child copy is dropped",
+            "{}: the second pair's copy still arrives, the first is dropped",
+            emitter.name
+        );
+        assert_eq!(
+            deny_effects, allow_effects,
+            "{}: denial leaves the device state as allow-all left it",
             emitter.name
         );
     }
@@ -1056,22 +998,13 @@ fn receive_xi_bootstrap_drops_only_the_denied_master() {
     for frame in &allow_frames {
         assert_class_blocks_walk(frame, ClientByteOrder::BigEndian);
     }
-    assert_eq!(
-        read_u16(&allow_frames[0][10..12], ClientByteOrder::BigEndian),
-        MASTER_POINTER
-    );
-    assert_eq!(
-        read_u16(&allow_frames[0][18..20], ClientByteOrder::BigEndian),
-        POINTER_ID
-    );
-    assert_eq!(
-        read_u16(&allow_frames[1][10..12], ClientByteOrder::BigEndian),
-        MASTER_KEYBOARD
-    );
-    assert_eq!(
-        read_u16(&allow_frames[1][18..20], ClientByteOrder::BigEndian),
-        keyboard_id
-    );
+    for (frame, (master, slave)) in allow_frames
+        .iter()
+        .zip([(MASTER_POINTER, POINTER_ID), (MASTER_KEYBOARD, keyboard_id)])
+    {
+        assert_eq!(read_u16(&frame[10..12], ClientByteOrder::BigEndian), master);
+        assert_eq!(read_u16(&frame[18..20], ClientByteOrder::BigEndian), slave);
+    }
 
     let (deny_trace, deny_bytes, _) = run(true);
     assert_eq!(deny_trace, expected, "both masters are still checked");
@@ -1089,6 +1022,10 @@ fn assert_class_blocks_walk(frame: &[u8], order: ClientByteOrder) {
     let num_classes = read_u16(&frame[16..18], order);
     let mut offset = 32;
     for _ in 0..num_classes {
+        assert!(
+            offset + 4 <= frame.len(),
+            "class block at {offset} runs past the frame"
+        );
         let units = usize::from(read_u16(&frame[offset + 2..offset + 4], order));
         assert!(units > 0, "class block at {offset} has no length");
         offset += 4 * units;
@@ -1104,28 +1041,13 @@ fn assert_class_blocks_walk(frame: &[u8], order: ClientByteOrder) {
 fn bootstrap_device_changed_fixture() -> (NotifyFixture, u16, u16) {
     let mut fixture = NotifyFixture::new();
     let pointer_id = seed_pointer_for_t3(&mut fixture.state);
-    let keyboard_ids = fixture
-        .state
-        .xi_register_source(&crate::core_loop::DeviceInfo {
-            source_id: crate::xinput::InputSourceId(0x4b45_5942),
-            enabled: true,
-            resume_key: None,
-            capabilities: crate::xinput::InputCapabilities {
-                keyboard: true,
-                pointer: false,
-                touch: false,
-            },
-            name: "Access test keyboard".into(),
-            device_node: "/dev/input/access-test-keyboard".into(),
-            sysname: "access-test-keyboard".into(),
-            vendor_id: 1,
-            product_id: 2,
-            is_touchpad: false,
-            config: Default::default(),
-        });
-    let keyboard_id = *keyboard_ids
-        .first()
-        .expect("keyboard source creates one XI keyboard facet");
+    let (_, keyboard_id) = xi_dynamic_grab_source(
+        &mut fixture.state,
+        0x4b45_5942,
+        true,
+        false,
+        "Access test keyboard",
+    );
     assert!(
         fixture
             .state
@@ -1144,63 +1066,49 @@ fn bootstrap_device_changed_fixture() -> (NotifyFixture, u16, u16) {
 }
 
 /// Mapping replies and events: each stream as (type byte, sequence) in production
-/// order, with no policy installed. Pins the orders `control.rs` produces.
+/// order, with no policy installed. Pins the orders `control.rs` produces. The
+/// receivers get the originator's event kinds minus the reply, on their own sequence.
 #[test]
 fn receive_xi_mapping_no_policy_order_matches_control() {
     const CORE_MAPPING_NOTIFY: u8 = 34;
     const REPLY: u8 = 1;
     let xi_mapping = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_MAPPING_NOTIFY_OFFSET;
-    let kind = |byte: u8, sequence: u16| (byte, sequence);
-    // (request, expected SENDER / DENIED / ALLOWED streams). The originator selects.
+    // (request, the originator's (type byte, sequence) stream in production order).
     let cases = [
         (
             XiMappingRequest::SetDeviceButtonMapping,
-            // Reply first, then the originator's inline copy; receivers get only the XI copy.
-            [
-                vec![kind(REPLY, ORIGINATOR), kind(xi_mapping, ORIGINATOR)],
-                vec![kind(xi_mapping, DENIED_SEQ)],
-                vec![kind(xi_mapping, ALLOWED_SEQ)],
-            ],
+            // Reply first, then the originator's inline copy.
+            vec![(REPLY, ORIGINATOR), (xi_mapping, ORIGINATOR)],
         ),
         (
             XiMappingRequest::ChangeDeviceKeyMapping,
-            // Core MappingNotify, then the XI copy, for the originator and receivers alike.
-            [
-                vec![
-                    kind(CORE_MAPPING_NOTIFY, ORIGINATOR),
-                    kind(xi_mapping, ORIGINATOR),
-                ],
-                vec![
-                    kind(CORE_MAPPING_NOTIFY, DENIED_SEQ),
-                    kind(xi_mapping, DENIED_SEQ),
-                ],
-                vec![
-                    kind(CORE_MAPPING_NOTIFY, ALLOWED_SEQ),
-                    kind(xi_mapping, ALLOWED_SEQ),
-                ],
-            ],
+            // Core MappingNotify, then the XI copy.
+            vec![(CORE_MAPPING_NOTIFY, ORIGINATOR), (xi_mapping, ORIGINATOR)],
         ),
         (
             XiMappingRequest::SetDeviceModifierMapping,
-            // XI copy, core MappingNotify, then the reply (originator only).
-            [
-                vec![
-                    kind(xi_mapping, ORIGINATOR),
-                    kind(CORE_MAPPING_NOTIFY, ORIGINATOR),
-                    kind(REPLY, ORIGINATOR),
-                ],
-                vec![
-                    kind(xi_mapping, DENIED_SEQ),
-                    kind(CORE_MAPPING_NOTIFY, DENIED_SEQ),
-                ],
-                vec![
-                    kind(xi_mapping, ALLOWED_SEQ),
-                    kind(CORE_MAPPING_NOTIFY, ALLOWED_SEQ),
-                ],
+            // XI copy, core MappingNotify, then the reply.
+            vec![
+                (xi_mapping, ORIGINATOR),
+                (CORE_MAPPING_NOTIFY, ORIGINATOR),
+                (REPLY, ORIGINATOR),
             ],
         ),
     ];
-    for (request, expected) in cases {
+    for (request, originator) in cases {
+        let receiver = |sequence: u16| -> Vec<(u8, u16)> {
+            originator
+                .iter()
+                .filter(|(byte, _)| *byte != REPLY)
+                .map(|(byte, _)| (*byte, sequence))
+                .collect()
+        };
+        let expected = [
+            originator.clone(),
+            receiver(DENIED_SEQ),
+            receiver(ALLOWED_SEQ),
+        ];
+
         let mut fixture = NotifyFixture::new();
         fixture.state.start_instant = std::time::Instant::now() + Duration::from_secs(30);
         select_xi1_class(
@@ -1254,10 +1162,20 @@ fn receive_xtest_device_changed_checks_root_selectors() {
             Decision::Allow
         }
     });
+    let before = xi_effects(&fixture);
     assert!(
         crate::core_loop::fanout::emit_xi2_device_changed_slave_pointer(&mut fixture.state, 137)
             .is_empty(),
         "policy denial is not a transport disconnect"
+    );
+    assert_eq!(
+        xi_effects(&fixture),
+        before,
+        "denial leaves the device state unchanged"
+    );
+    assert!(
+        crate::core_loop::client_io::failed_writers(&fixture.state.clients).is_empty(),
+        "denial does not fail a writer"
     );
     let root = |client| ExpectedReceive {
         client,
