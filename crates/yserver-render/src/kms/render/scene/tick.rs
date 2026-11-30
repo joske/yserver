@@ -54,14 +54,15 @@ impl TickOutcome {
 
     /// True iff `build_scene` ran for this output (so its presented and
     /// pieces ids were recorded and its `last_pieces` refreshed). The
-    /// `PendingAcks`/`RetryDeadline`/`NothingPending` skips return BEFORE
-    /// the walk; everything else runs it. `tick` reconciles dormancy on any
-    /// tick where some output walked; the outputs that did not walk speak
-    /// through their retained `last_pieces` — see `dormancy_inputs`.
+    /// `PendingAcks`/`CursorCommitInFlight`/`RetryDeadline`/`NothingPending`
+    /// skips return BEFORE the walk; everything else runs it. `tick` reconciles
+    /// dormancy on any tick where some output walked; the outputs that did not
+    /// walk speak through their retained `last_pieces` — see `dormancy_inputs`.
     pub(super) fn walked(self) -> bool {
         !matches!(
             self,
             Self::Skipped(TickSkipReason::PendingAcks)
+                | Self::Skipped(TickSkipReason::CursorCommitInFlight)
                 | Self::Skipped(TickSkipReason::RetryDeadline)
                 | Self::Skipped(TickSkipReason::NothingPending)
         )

@@ -105,6 +105,14 @@ pub(super) fn two_output_paint_fixture() -> Option<(RecordingSceneFixture, Paint
         Ok(None) => return None,
         Err(error) => panic!("paint wake fixture construction failed: {error}"),
     };
+    let ids = install_paint_windows(&mut f);
+    settle(&mut f);
+    Some((f, ids))
+}
+
+/// The paint-wake windows, GCs and source pixmap on a two-output fixture,
+/// created through the request path. Nothing is settled here.
+pub(super) fn install_paint_windows(f: &mut RecordingSceneFixture) -> PaintIds {
     install_client_for_render(&mut f.events.state, 14);
     f.events
         .state
@@ -113,12 +121,12 @@ pub(super) fn two_output_paint_fixture() -> Option<(RecordingSceneFixture, Paint
         .expect("root")
         .host_xid = yserver_core::backend::WindowHandle::from_raw(f.events.backend.core.window_id);
 
-    create_and_map(&mut f, L, 10, 10, 200, 200); // output 0 only
-    create_and_map(&mut f, R, 810, 10, 200, 200); // output 1 only
-    create_and_map(&mut f, S, 700, 300, 200, 200); // spans x=800
-    create_gc(&mut f, GC_L, L);
-    create_gc(&mut f, GC_R, R);
-    create_gc(&mut f, GC_S, S);
+    create_and_map(f, L, 10, 10, 200, 200); // output 0 only
+    create_and_map(f, R, 810, 10, 200, 200); // output 1 only
+    create_and_map(f, S, 700, 300, 200, 200); // spans x=800
+    create_gc(f, GC_L, L);
+    create_gc(f, GC_R, R);
+    create_gc(f, GC_S, S);
     // CreatePixmap: depth in the detail byte, then pid, drawable, width, height.
     let mut body = u32s(&[PIXMAP, ROOT_WINDOW.0]);
     body.extend(64u16.to_le_bytes());
@@ -131,19 +139,15 @@ pub(super) fn two_output_paint_fixture() -> Option<(RecordingSceneFixture, Paint
         &body,
     );
 
-    settle(&mut f);
-    Some((
-        f,
-        PaintIds {
-            l: L,
-            r: R,
-            s: S,
-            gc_l: GC_L,
-            gc_r: GC_R,
-            gc_s: GC_S,
-            pixmap: PIXMAP,
-        },
-    ))
+    PaintIds {
+        l: L,
+        r: R,
+        s: S,
+        gc_l: GC_L,
+        gc_r: GC_R,
+        gc_s: GC_S,
+        pixmap: PIXMAP,
+    }
 }
 
 /// Deliver every accepted-but-unretired flip on each output through the
@@ -797,4 +801,135 @@ fn clipped_paint_leaves_the_scene_quiet() {
     let built = builds_per_output(&mut f, tick);
     assert_eq!(built, [0, 0], "a clipped-away paint builds nothing");
     f.finish();
+}
+
+/// Tick, then drain every output's accepted flips through the cursor fixture's
+/// completion ledger, until a tick builds nothing and nothing is pending.
+fn settle_cursor_fixture(
+    fixture: &mut super::cursor_sprites::support::AtomicPathFixture,
+    delivered: &mut std::collections::HashSet<super::cursor_sprites::support::CompletionKey>,
+) {
+    use super::cursor_sprites::support as cursor_support;
+    for _ in 0..16 {
+        let built = builds_per_output(&mut fixture.scene, tick);
+        cursor_support::drain_unretired_output_events(fixture, delivered, 0);
+        cursor_support::drain_unretired_output_events(fixture, delivered, 1);
+        if built == [0, 0]
+            && !fixture.scene.events.backend.scene.has_pending_page_flips()
+            && !fixture
+                .scene
+                .events
+                .backend
+                .store
+                .has_pending_presentation_damage()
+        {
+            return;
+        }
+    }
+    panic!("paint during cursor commit fixture did not settle");
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+// Mutation: `TickOutcome::walked()` counts `CursorCommitInFlight` as a walk
+// (the code before this task). The reconcile then dormants R on output 1.
+fn paint_during_cursor_commit_is_composed_after_it_retires() {
+    use super::cursor_sprites::support as cursor_support;
+    use crate::drm::atomic::AtomicCommitKind;
+
+    let Some(mut fixture) =
+        cursor_support::AtomicPathFixture::with_output_count(cursor_support::PathKind::Physical, 2)
+            .expect("two-output cursor fixture construction")
+    else {
+        return;
+    };
+    let ids = install_paint_windows(&mut fixture.scene);
+    let mut delivered = std::collections::HashSet::new();
+    let cursor = cursor_support::create_argb_cursor(
+        &mut fixture.scene.events.backend,
+        (8, 8),
+        [0xff, 0xff, 0xff, 0xff],
+        (0, 0),
+    );
+    let x1 = fixture.scene.events.backend.platform.outputs[1].x + 120;
+    cursor_support::establish_hardware_cursor_on_output(
+        &mut fixture,
+        &mut delivered,
+        cursor,
+        1,
+        (x1, 110),
+    );
+    settle_cursor_fixture(&mut fixture, &mut delivered);
+
+    // A cursor-only commit on output 1, left in flight.
+    Backend::warp_pointer_root(
+        &mut fixture.scene.events.backend,
+        &mut fixture.scene.events.state,
+        x1 + 200,
+        150,
+    );
+    Backend::maybe_composite(&mut fixture.scene.events.backend).expect("cursor motion tick");
+    assert!(
+        fixture
+            .scene
+            .events
+            .backend
+            .platform
+            .cursor_commit_in_flight_for_output(1),
+        "the cursor motion commit is in flight on output 1"
+    );
+    let device_fd = fixture.scene.kms_fd(1);
+    let crtc1 = fixture.scene.events.backend.platform.outputs[1].output.crtc;
+    let start =
+        cursor_support::accepted_live_records(&fixture.scene.events.recorders[&device_fd]).len();
+
+    // A clipped PutImage into R, visible only on output 1.
+    set_clip(&mut fixture.scene, ids.gc_r, 10, 10, 20, 20);
+    put_image(&mut fixture.scene, ids.r, ids.gc_r, 20, 20, 10, 10);
+    let r = store_id(&fixture.scene, ids.r).expect("R in store");
+
+    // While the cursor commit is in flight, output 1 cannot walk; R must stay awake.
+    let built = builds_per_output(&mut fixture.scene, tick);
+    assert_eq!(
+        built[1], 0,
+        "output 1 cannot build while its cursor commit is in flight"
+    );
+    assert_eq!(
+        fixture.scene.events.backend.store.dormant_for_tests(r),
+        None,
+        "R is not dormant while output 1's cursor commit is in flight"
+    );
+
+    // Retire the cursor commit, then the production tick composes the paint.
+    cursor_support::retire_pending_output(&mut fixture.scene.events, &mut delivered, 1, 30);
+    let built = builds_per_output(&mut fixture.scene, tick);
+    assert!(
+        built[1] > 0,
+        "output 1 composes the paint once its cursor commit retires"
+    );
+    let composed =
+        cursor_support::accepted_live_records(&fixture.scene.events.recorders[&device_fd])
+            .into_iter()
+            .skip(start)
+            .any(|record| {
+                record.kind != AtomicCommitKind::CursorOnly
+                    && record.events.iter().any(|event| event.crtc == crtc1)
+            });
+    assert!(
+        composed,
+        "a non-cursor commit carries the paint on output 1"
+    );
+
+    // Rule A: the paint's presentation damage is acked once its flip retires.
+    settle_cursor_fixture(&mut fixture, &mut delivered);
+    assert!(
+        !fixture
+            .scene
+            .events
+            .backend
+            .store
+            .has_pending_presentation_damage(),
+        "the paint's presentation damage is acked once the flip retires"
+    );
+    fixture.scene.finish();
 }
