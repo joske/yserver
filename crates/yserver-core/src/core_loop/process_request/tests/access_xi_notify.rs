@@ -507,7 +507,12 @@ fn literal_device_changed_event(
     bytes
 }
 
-fn literal_xtest_device_changed_event(sequence: u16, order: ClientByteOrder) -> Vec<u8> {
+fn literal_xtest_device_changed_event(
+    sequence: u16,
+    order: ClientByteOrder,
+    buttons: &[u32],
+    axes: &[u32],
+) -> Vec<u8> {
     // The existing emitter builds this shared class block in little endian;
     // preserve those bytes while the event header follows the recipient.
     let class_order = ClientByteOrder::LittleEndian;
@@ -521,14 +526,14 @@ fn literal_xtest_device_changed_event(sequence: u16, order: ClientByteOrder) -> 
     );
     super::access_notify_support::append_event_u16(&mut classes, class_order, 10); // CorePointerProc buttons
     classes.extend_from_slice(&[0; 4]); // DeviceChanged does not report button state
-    for atom in 0x4b_u32..=0x51 {
+    for &atom in buttons {
         super::access_notify_support::append_event_u32(&mut classes, class_order, atom);
     }
     for _ in 0..3 {
         super::access_notify_support::append_event_u32(&mut classes, class_order, 0);
     }
 
-    for (axis, label, value) in [(0_u16, 0x52_u32, 400_i32), (1, 0x53, 300)] {
+    for (axis, label, value) in [(0_u16, axes[0], 400_i32), (1, axes[1], 300)] {
         super::access_notify_support::append_event_u16(&mut classes, class_order, 2); // ValuatorClass
         super::access_notify_support::append_event_u16(&mut classes, class_order, 11); // 11 units
         super::access_notify_support::append_event_u16(
@@ -577,7 +582,12 @@ fn literal_xtest_device_changed_event(sequence: u16, order: ClientByteOrder) -> 
     bytes
 }
 
-fn literal_physical_pointer_classes(source_id: u16, order: ClientByteOrder) -> Vec<u8> {
+fn literal_physical_pointer_classes(
+    source_id: u16,
+    order: ClientByteOrder,
+    buttons: &[u32],
+    axes: &[u32],
+) -> Vec<u8> {
     let mut classes = Vec::new();
     super::access_notify_support::append_event_u16(&mut classes, order, 1); // ButtonClass
     super::access_notify_support::append_event_u16(&mut classes, order, 10); // 10 four-byte units
@@ -585,14 +595,14 @@ fn literal_physical_pointer_classes(source_id: u16, order: ClientByteOrder) -> V
     super::access_notify_support::append_event_u16(&mut classes, order, 7); // seven buttons
     super::access_notify_support::append_event_u16(&mut classes, order, 0); // state bitmap (4 bytes), first half
     super::access_notify_support::append_event_u16(&mut classes, order, 0); // state bitmap, second half: all zero
-    for atom in 0x5d_u32..=0x63 {
+    for &atom in buttons {
         super::access_notify_support::append_event_u32(&mut classes, order, atom);
     }
     for (axis, atom, max, value) in [
-        (0u16, 0x64_u32, -1_i32, 400_i32),
-        (1, 0x65, -1, 300),
-        (2, 0x66, 0, 0),
-        (3, 0x67, 0, 0),
+        (0u16, axes[0], -1_i32, 400_i32),
+        (1, axes[1], -1, 300),
+        (2, axes[2], 0, 0),
+        (3, axes[3], 0, 0),
     ] {
         super::access_notify_support::append_event_u16(&mut classes, order, 2); // ValuatorClass
         super::access_notify_support::append_event_u16(&mut classes, order, 11); // 11 units
@@ -623,6 +633,33 @@ fn literal_physical_pointer_classes(source_id: u16, order: ClientByteOrder) -> V
     classes
 }
 
+/// Label atoms the pointer emitters intern (`pointer_class_data_for_device`,
+/// XI `devices.rs`), looked up by name. Interned in the test build closure,
+/// before the drive: the emitter then finds the same ids in the fixture table.
+struct PointerLabels {
+    buttons: [u32; 7],
+    axes: [u32; 4],
+}
+
+impl PointerLabels {
+    fn intern(state: &mut crate::server::ServerState) -> Self {
+        const BUTTONS: [&str; 7] = [
+            "Button Left",
+            "Button Middle",
+            "Button Right",
+            "Button Wheel Up",
+            "Button Wheel Down",
+            "Button Horiz Wheel Left",
+            "Button Horiz Wheel Right",
+        ];
+        const AXES: [&str; 4] = ["Rel X", "Rel Y", "Rel Vert Scroll", "Rel Horiz Scroll"];
+        Self {
+            buttons: BUTTONS.map(|name| state.atoms.intern(name, false).0),
+            axes: AXES.map(|name| state.atoms.intern(name, false).0),
+        }
+    }
+}
+
 fn literal_keyboard_classes(source_id: u16, order: ClientByteOrder) -> Vec<u8> {
     let mut classes = Vec::new();
     super::access_notify_support::append_event_u16(&mut classes, order, 0); // KeyClass
@@ -641,13 +678,14 @@ fn literal_bootstrap_device_changed_stream(
     pointer_id: u16,
     keyboard_id: u16,
     order: ClientByteOrder,
+    labels: &PointerLabels,
 ) -> Vec<u8> {
     let pointer_event = literal_device_changed_event(
         sequence,
         crate::xinput::DEVICEID_MASTER_POINTER,
         pointer_id,
         7,
-        &literal_physical_pointer_classes(pointer_id, order),
+        &literal_physical_pointer_classes(pointer_id, order, &labels.buttons, &labels.axes),
         order,
     );
     let keyboard_event = literal_device_changed_event(
@@ -716,6 +754,7 @@ fn receive_xi_device_changed_denial_per_window() {
     // mutation: drop the subject loop variable and check W(ROOT_WINDOW)
     let build = || {
         let (mut fixture, device_id) = hotplug_fixture();
+        let labels = PointerLabels::intern(&mut fixture.state);
         select_device_changed(
             &mut fixture,
             NOTIFY_RECEIVER_DENIED,
@@ -730,10 +769,10 @@ fn receive_xi_device_changed_denial_per_window() {
             CHILD_WINDOW,
             crate::xinput::DEVICEID_MASTER_POINTER,
         );
-        (fixture, device_id)
+        (fixture, (device_id, labels))
     };
     let act = |fixture: &mut NotifyFixture,
-               device_id: &u16,
+               (device_id, _): &(u16, PointerLabels),
                _: &std::sync::Mutex<Vec<ExpectedReceive>>| {
         assert!(
             crate::xinput::hotplug::announce_xi2_slave_switch(
@@ -756,14 +795,19 @@ fn receive_xi_device_changed_denial_per_window() {
         ("DeviceChanged root copy denied", ROOT_WINDOW),
         ("DeviceChanged child copy denied", CHILD_WINDOW),
     ] {
-        let expect = |device_id: &u16| {
+        let expect = |(device_id, labels): &(u16, PointerLabels)| {
             let device_id = *device_id;
             let event = literal_device_changed_event(
                 4,
                 crate::xinput::DEVICEID_MASTER_POINTER,
                 device_id,
                 7,
-                &literal_physical_pointer_classes(device_id, ClientByteOrder::LittleEndian),
+                &literal_physical_pointer_classes(
+                    device_id,
+                    ClientByteOrder::LittleEndian,
+                    &labels.buttons,
+                    &labels.axes,
+                ),
                 ClientByteOrder::LittleEndian,
             );
             let description = device_changed_description();
@@ -813,11 +857,12 @@ fn receive_xi_bootstrap_denies_one_master_only() {
     // mutation: skip the bootstrap Receive check (the explicit-Allow count must fail)
     // mutation: return RequestOutcome::Disconnect from XISelectEvents
     let build = || {
-        let (fixture, pointer_id, keyboard_id) = bootstrap_device_changed_fixture();
-        (fixture, (pointer_id, keyboard_id))
+        let (mut fixture, pointer_id, keyboard_id) = bootstrap_device_changed_fixture();
+        let labels = PointerLabels::intern(&mut fixture.state);
+        (fixture, (pointer_id, keyboard_id, labels))
     };
     let act = |fixture: &mut NotifyFixture,
-               _: &(u16, u16),
+               _: &(u16, u16, PointerLabels),
                _: &std::sync::Mutex<Vec<ExpectedReceive>>| {
         select_device_changed(fixture, NOTIFY_RECEIVER_DENIED, 20, ROOT_WINDOW, 0);
         assert_eq!(
@@ -849,7 +894,7 @@ fn receive_xi_bootstrap_denies_one_master_only() {
         ("bootstrap denies first master copy", 1, true),
         ("bootstrap denies both master copies", 2, false),
     ] {
-        let expect = |(pointer_id, keyboard_id): &(u16, u16)| {
+        let expect = |(pointer_id, keyboard_id, labels): &(u16, u16, PointerLabels)| {
             let event = EventDescription::extension(35, 137, 1);
             let receive = ExpectedReceive {
                 client: NOTIFY_RECEIVER_DENIED,
@@ -862,6 +907,7 @@ fn receive_xi_bootstrap_denies_one_master_only() {
                 *pointer_id,
                 *keyboard_id,
                 ClientByteOrder::LittleEndian,
+                labels,
             );
             let denied_bytes = if denied_count == 1 {
                 literal_device_changed_event(
@@ -908,6 +954,7 @@ fn receive_xi_device_changed_baseline_frames() {
     // mutation: swap the bootstrap master order
     // mutation: hard-code little-endian class encoding at X3 or X4
     let (mut changed, device_id) = hotplug_fixture();
+    let labels = PointerLabels::intern(&mut changed.state);
     select_device_changed(
         &mut changed,
         NOTIFY_RECEIVER_DENIED,
@@ -944,8 +991,12 @@ fn receive_xi_device_changed_baseline_frames() {
         .is_empty()
     );
     let changed_wire = changed.drain(NOTIFY_RECEIVER_DENIED);
-    let pointer_classes =
-        literal_physical_pointer_classes(device_id, ClientByteOrder::LittleEndian);
+    let pointer_classes = literal_physical_pointer_classes(
+        device_id,
+        ClientByteOrder::LittleEndian,
+        &labels.buttons,
+        &labels.axes,
+    );
     let changed_event = literal_device_changed_event(
         4,
         crate::xinput::DEVICEID_MASTER_POINTER,
@@ -964,7 +1015,12 @@ fn receive_xi_device_changed_baseline_frames() {
         crate::xinput::DEVICEID_MASTER_POINTER,
         device_id,
         7,
-        &literal_physical_pointer_classes(device_id, ClientByteOrder::BigEndian),
+        &literal_physical_pointer_classes(
+            device_id,
+            ClientByteOrder::BigEndian,
+            &labels.buttons,
+            &labels.axes,
+        ),
         ClientByteOrder::BigEndian,
     );
     assert_eq!(
@@ -973,6 +1029,7 @@ fn receive_xi_device_changed_baseline_frames() {
     );
 
     let (mut bootstrap, pointer_id, keyboard_id) = bootstrap_device_changed_fixture();
+    let bootstrap_labels = PointerLabels::intern(&mut bootstrap.state);
     select_device_changed(
         &mut bootstrap,
         NOTIFY_RECEIVER_DENIED,
@@ -996,6 +1053,7 @@ fn receive_xi_device_changed_baseline_frames() {
             pointer_id,
             keyboard_id,
             ClientByteOrder::LittleEndian,
+            &bootstrap_labels,
         ),
         "bootstrap complete literal frames retain pointer then keyboard order"
     );
@@ -1007,6 +1065,7 @@ fn receive_xi_device_changed_baseline_frames() {
             pointer_id,
             keyboard_id,
             ClientByteOrder::BigEndian,
+            &bootstrap_labels,
         ),
         "bootstrap encodes both complete frames and class payloads in recipient byte order"
     );
@@ -1061,15 +1120,15 @@ fn receive_xtest_device_changed_checks_root_selectors() {
             "the allowed recipient's ROOT selection is installed"
         );
     };
-    let expected_denied = literal_xtest_device_changed_event(0x31, ClientByteOrder::LittleEndian);
-    let expected_allowed = literal_xtest_device_changed_event(0x42, ClientByteOrder::BigEndian);
-
     let build = || {
         let mut fixture = NotifyFixture::new();
+        let labels = PointerLabels::intern(&mut fixture.state);
         select_root_recipients(&mut fixture);
-        (fixture, ())
+        (fixture, labels)
     };
-    let act = |fixture: &mut NotifyFixture, _: &(), _: &std::sync::Mutex<Vec<ExpectedReceive>>| {
+    let act = |fixture: &mut NotifyFixture,
+               _: &PointerLabels,
+               _: &std::sync::Mutex<Vec<ExpectedReceive>>| {
         assert!(
             crate::core_loop::fanout::emit_xi2_device_changed_slave_pointer(
                 &mut fixture.state,
@@ -1079,7 +1138,19 @@ fn receive_xtest_device_changed_checks_root_selectors() {
             "policy denial is not a transport disconnect"
         );
     };
-    let expect = |_: &()| {
+    let expect = |labels: &PointerLabels| {
+        let expected_denied = literal_xtest_device_changed_event(
+            0x31,
+            ClientByteOrder::LittleEndian,
+            &labels.buttons,
+            &labels.axes,
+        );
+        let expected_allowed = literal_xtest_device_changed_event(
+            0x42,
+            ClientByteOrder::BigEndian,
+            &labels.buttons,
+            &labels.axes,
+        );
         let event = EventDescription::extension(35, 137, 1);
         let receives = [NOTIFY_RECEIVER_DENIED, NOTIFY_RECEIVER_ALLOWED]
             .into_iter()
