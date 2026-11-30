@@ -159,7 +159,7 @@
     - Skip only on the narrow match `tests/dri3.rs:159-163` uses (`ERROR_FORMAT_NOT_SUPPORTED`, printing `skip:`); every other error panics.
     - Assert that tick counted `Valid`, and that `last_tick_build_for_tests` for W's output has the new view in `draw_views` and not the old one. Rule A: retire, nothing pending.
     - **Mutation:** the kept node stores the view, and the valid path uses it.
-    - **Hardware run (rule C):** codex only compiles it and confirms the `LVP` run prints its `skip:` line. The coordinator runs the passing run and the mutation run on an export-capable ICD, without `lvp-env.sh`, after asking the user first, and checks that neither run printed `skip:` or `SKIP recording_scene`.
+    - **Hardware run (rule C):** codex only compiles it and confirms the `LVP` run prints its `skip:` line. The coordinator runs the passing run and the mutation run on an export-capable ICD, without `lvp-env.sh`, after asking the user first — the request says the mutation run binds an already-destroyed `VkImageView` (undefined behaviour on the GPU, not just a failing assertion) and runs it on a GPU that is not driving the desktop or a game — and checks that neither run printed `skip:` or `SKIP recording_scene`.
   - `pixmap_churn_keeps_visibility_valid` (spec test 7): after a valid tick, create and free a pixmap, then paint L. The next tick is `Valid`. **Mutation:** Task 1's narrowing is reverted for allocate.
   - `cursor_motion_and_present_keep_visibility_valid` (spec test 9): after a valid tick:
     - a software-cursor motion through `Backend::on_host_input(PointerMotion)`, on a fixture whose cursor is SW (`hw_cursor_suppressed` or a cursor too big for the plane: the builder picks whichever the fixture supports);
@@ -229,7 +229,7 @@
   | output layout | a position-only CRTC move through RANDR that keeps `OutputSceneState` | `OutputLayout` |
   | COW materialization | Composite `GetOverlayWindow` | topology + window generation + `cow_host_xid` + top-level order |
   | map / unmap / destroy (Review Focus 2) | `MapWindow`, `UnmapWindow`, `DestroyWindow` | window generation |
-  | redirected resize (Review Focus 3) | `ConfigureWindow` width on an Automatic-redirected window | topology |
+  | redirected resize (Review Focus 3) | `ConfigureWindow` width on an Automatic-redirected window | topology + window generation (`configure_subwindow_geometry` always takes `windows.get_mut`) |
   | root resize (Review Focus 4) | RANDR `SetScreenSize` | topology (Root rebind) |
 
   For the redirected-resize row, also assert that `last_tick_build_for_tests(..).draw_views` never holds the old backing's view.
@@ -259,7 +259,7 @@
 **Files:**
 - Modify: `crates/yserver-render/src/kms/render/scene/tick.rs` (the audit comparison after the valid build and before `last_pieces` is written)
 - Modify: `crates/yserver-render/src/kms/render/scene/damage_audit.rs` (mismatch counter + log line, next to the existing audit report)
-- Modify: `crates/yserver-render/src/kms/render/scene/for_tests.rs` (`corrupt_kept_visibility_for_tests(&mut self, output_idx: usize, how: KeptCorruption)` with `pub enum KeptCorruption { DropRootNode, DeadSource }`; `validation_mismatches_for_tests(&self) -> u64`)
+- Modify: `crates/yserver-render/src/kms/render/scene/for_tests.rs` (`corrupt_kept_visibility_for_tests(&mut self, output_idx: usize, how: KeptCorruption)` with `pub enum KeptCorruption { DropRootNode, DeadSource }`; `validation_mismatches_for_tests(&self) -> u64`; and in `scene.rs`, `#[cfg(any(test, feature = "test-support"))] pub use for_tests::{KeptCorruption, SceneBuildObservation, SceneBuildProbe};` so the yserver-crate tests can name them — `mod for_tests` is private)
 - Modify: `crates/yserver-render/src/kms/render/scene/tests/projection.rs` (bench)
 - Test: `crates/yserver/src/kms/render/backend/tests/scene_validation.rs`
 
