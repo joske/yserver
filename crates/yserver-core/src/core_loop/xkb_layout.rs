@@ -188,8 +188,7 @@ pub fn apply_rules_names_change(state: &mut ServerState, backend: &mut dyn Backe
 
 /// Send an `XkbMapNotify` carrying `notify` to every client whose map
 /// details include one of its changes (Xorg `XkbSendMapNotify`:
-/// `mapNotifyMask & changed`). Returns all selected recipients, including
-/// those whose delivery is denied.
+/// `mapNotifyMask & changed`). Returns the recipients.
 pub(crate) fn send_xkb_map_notify(
     state: &mut ServerState,
     xkb_event_base: u8,
