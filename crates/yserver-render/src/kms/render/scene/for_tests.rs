@@ -412,6 +412,8 @@ pub struct SceneBuildObservation {
     pub software_cursor_rect: Option<ash::vk::Rect2D>,
     /// The clipped cursor footprint of this build, whichever plane it uses.
     pub new_cursor_rect: Option<ash::vk::Rect2D>,
+    /// The damage this build carried into its pending acknowledgement.
+    pub carried: usize,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -439,6 +441,7 @@ impl SceneBuildObservation {
             content_other_output: build.stats.content_other_output,
             software_cursor_rect,
             new_cursor_rect: build.new_cursor_rect,
+            carried: build.carried.len(),
         }
     }
 }

@@ -335,7 +335,6 @@ impl SceneCompositor {
             o.damage.invalidate();
             o.prev_presented.clear();
             o.last_pieces.clear();
-            o.kept = KeptVisibility::default();
         }
         ensure_intermediates(inner, layouts)?;
         if changed {

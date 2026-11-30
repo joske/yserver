@@ -841,6 +841,9 @@ fn families() -> Vec<Family> {
             keep_id: None,
             old_backing: None,
         },
+        // The count check pins the draw_views assertion: a count failure returns
+        // first, so under a mutation that also breaks the view this row reports
+        // the count, not the view.
         Family {
             name: "redirected resize",
             output: 0,
@@ -864,23 +867,24 @@ fn families() -> Vec<Family> {
             output: 0,
             setup: nothing,
             change: |f, _| set_root_width(f, 1700),
-            // Carried by the kept root node's source, not by the Root rebind: the
-            // root's DrawableId changes (`commit_root_storage`), so replay finds the
-            // source gone and walks in full on the same tick. Removing topology
-            // alone leaves the row passing; it is pinned by that fallback.
-            mutation: "topology (not the carrier; see comment)",
+            // The Root rebind (topology) carries a root resize. `replay_kept`
+            // returning false for an unresolved kept source is the guard for a
+            // broken invariant, not a carrier: the root's drawable id changes, so
+            // the kept root node no longer resolves. The mutation removes both
+            // guards, as spec test 2 requires where two inputs cover one path.
+            mutation: "topology + replay_kept skips an unresolved source",
             keep_id: None,
             old_backing: None,
         },
         Family {
             name: "output layout",
             output: 1,
-            setup: nothing,
+            // The per-CRTC tests attach the outputs to one render route first.
+            setup: |f, _| {
+                super::per_crtc_config::use_same_device_route(&mut f.events.backend);
+            },
             change: |f, _| move_output_origin(f, 1, 820),
-            // Carried by the reset in `sync_output_layouts` (`kept` is cleared for an
-            // output whose layout changed), not by the `matches` layout compare.
-            // Removing the compare alone leaves the row passing.
-            mutation: "OutputLayout (not the carrier; see comment)",
+            mutation: "OutputLayout",
             keep_id: None,
             old_backing: None,
         },
@@ -1065,11 +1069,10 @@ fn set_root_width(f: &mut RecordingSceneFixture, width: u16) {
 }
 
 /// A position-only RANDR CRTC move of output `idx` to x = `x`: the same
-/// 800x600 mode at 60 Hz as the fixture's outputs.
+/// 800x600 mode at 60 Hz as the fixture's outputs. The caller attaches the
+/// outputs to one render route first (the output layout row's setup).
 fn move_output_origin(f: &mut RecordingSceneFixture, idx: usize, x: i32) {
     let backend = &mut f.events.backend;
-    // The per-CRTC tests attach the outputs to one render route first.
-    super::per_crtc_config::use_same_device_route(backend);
     let name = backend.platform.outputs[idx].key.connector_name.clone();
     let output_id = Backend::randr_outputs_and_modes(backend)
         .0
@@ -1087,37 +1090,93 @@ fn move_output_origin(f: &mut RecordingSceneFixture, idx: usize, x: i32) {
         .expect("CRTC origin move");
 }
 
-/// Smoke check, no mutation. A position-only RANDR move of output 0 changes
-/// only output 0's layout (`apply_crtc_position` → `sync_output_layouts`, which
-/// resets only the outputs whose layout changed), so output 1 stays valid and
-/// its next paint is one valid tick, equal to a fresh walk. The rebuild path
-/// (`rebuild_outputs`, which drops every output's kept state) is reached only
-/// by a modeset. A same-footprint modeset on this fixture fails before it
-/// reaches the scene: without a scanout pool with ENOTTY from DRM, with one
-/// with "live output no longer needs scanout reallocation". So the drop on
-/// rebuild is not pinned here.
+/// Power executor that accepts every modeset and disable: the per-CRTC tests'
+/// `PowerLog` without the log.
+struct PowerAccept;
+
+impl crate::kms::render::platform::OutputPowerExecutor for PowerAccept {
+    fn disable(
+        &self,
+        _device: &crate::drm::Device,
+        _output: &crate::platform::drm::Output,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn enable(
+        &self,
+        _device: &crate::drm::Device,
+        _output: &crate::platform::drm::Output,
+        _framebuffer: ::drm::control::framebuffer::Handle,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn disable_device(&self, _device: &crate::drm::Device) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Review Focus 5 (rebuild): a same-size per-CRTC modeset of output 0 to
+/// 800x600 at 240 Hz, the path the per-CRTC tests drive on the two-output
+/// fixture. It rebuilds output 0 (`rebuild_output`), replacing its state, so
+/// output 0's next tick walks in full. Mutation: `rebuild_output` carries the
+/// old kept state across.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
-fn output_origin_move_keeps_the_other_output_valid() {
+fn output_rebuild_drops_kept_visibility() {
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
     settle(&mut f);
-    copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
-    let pre = ticked(&mut f, 1);
-    assert_eq!(pre, (0, 1), "output 1 is valid before the move");
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let pre = ticked(&mut f, 0);
+    assert_eq!(pre, (0, 1), "output 0 is valid before the modeset");
     settle(&mut f);
 
-    move_output_origin(&mut f, 0, 20);
+    let backend = &mut f.events.backend;
+    super::per_crtc_config::use_same_device_route(backend);
+    backend
+        .platform
+        .for_tests_set_output_power_executor(std::rc::Rc::new(PowerAccept));
+    let name = backend.platform.outputs[0].key.connector_name.clone();
+    let timing = crate::platform::drm::Mode {
+        name: "800x600".into(),
+        width: 800,
+        height: 600,
+        vrefresh: 240,
+        ..Default::default()
+    };
+    let mut discovered = super::randr::clone_test_drm_output(&backend.platform.outputs[0].output);
+    discovered.picked = timing.clone();
+    discovered.modes.push(timing);
+    backend.pstate.crtc_config_discovery_override = Some(discovered);
+    let output_id = Backend::randr_outputs_and_modes(backend)
+        .0
+        .into_iter()
+        .find(|o| o.name == name)
+        .expect("output 0 in the RandR projection")
+        .output_id;
+    let mode = yserver_core::backend::ModeSpec {
+        width: 800,
+        height: 600,
+        vrefresh: 240,
+        user_timing: None,
+    };
+    assert!(
+        Backend::apply_crtc_config(backend, output_id, &name, Some(mode), 0, 0)
+            .expect("same-size 240 Hz modeset"),
+        "the modeset applied"
+    );
 
-    copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
-    let post = ticked(&mut f, 1);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let post = ticked(&mut f, 0);
     assert_eq!(
         post,
-        (0, 1),
-        "output 1 keeps its kept visibility across output 0's move"
+        (1, 0),
+        "output 0's first tick after the rebuild walks in full"
     );
-    assert_valid_matches_fresh_on(&mut f, 1);
+    assert_valid_matches_fresh_on(&mut f, 0);
     settle(&mut f);
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
@@ -1157,8 +1216,12 @@ fn other_output_damage_on_a_valid_tick() {
     copy_area_at(&mut f, ids.pixmap, ids.r, ids.gc_r, 0, 0, 64, 64);
     tick(&mut f);
     assert!(
-        f.events.backend.scene.has_pending_page_flips(),
+        f.events.backend.scene.has_pending_page_flip(1),
         "output 1's flip is pending for this scenario"
+    );
+    assert!(
+        !f.events.backend.scene.has_pending_page_flip(0),
+        "output 0 has no flip pending before the damage tick"
     );
     // S's output-1 side: S is at x 700..900, so local x 100..200 is output 1.
     put_image(&mut f, ids.s, ids.gc_s, 50, 50, 100, 0);
@@ -1178,6 +1241,14 @@ fn other_output_damage_on_a_valid_tick() {
     assert!(
         observed.content_other_output > 0,
         "the damage classifies OtherOutput on output 0"
+    );
+    assert!(
+        !f.events.backend.scene.has_pending_page_flip(0),
+        "output 0 queued no flip on the damage tick"
+    );
+    assert_eq!(
+        observed.carried, 0,
+        "output 0 carried none of output 1's damage"
     );
     // Retire the flip: output 1 composes its damage.
     settle(&mut f);
