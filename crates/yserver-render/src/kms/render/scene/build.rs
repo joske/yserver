@@ -35,7 +35,7 @@ impl<'a> WalkSink<'a> {
             projected: RegionSet::new(),
             participants: Vec::new(),
             stats: WalkStats::default(),
-            pieces: Vec::new(),
+            piece_split: Vec::new(),
             presented_ids: Vec::new(),
             pieces_ids: Vec::new(),
         }
@@ -455,37 +455,36 @@ pub(super) fn build_scene_with(
     // emitter pushed it. Under `On` it gets what the top-levels left.
     if let Some(root) = root {
         sink.stats.nodes_visited += 1;
-        let out = emit_node(
+        if let Some(out) = emit_node(
             &mut sink,
             mode,
             &universe,
             &root.place,
             root.dx,
             root.dy,
-            root.denom_w,
-            root.denom_h,
-            root.view,
+            (root.denom_w, root.denom_h),
             false,
             root.source_id,
             store,
             layout_w,
             layout_h,
-        );
-        log::trace!(
-            "render scene_walk root output={output_idx}: place={} pieces={}",
-            root.place.len(),
-            out.emitted,
-        );
-        push_presence(
-            &mut sink,
-            root.place,
-            out,
-            ParticipantId {
-                role: SceneRole::Root,
-                xid: input.window_id,
-                generation: root.id.as_u64(),
-            },
-        );
+        ) {
+            log::trace!(
+                "render scene_walk root output={output_idx}: place={} pieces={}",
+                root.place.len(),
+                out.emitted,
+            );
+            push_presence(
+                &mut sink,
+                root.place,
+                out,
+                ParticipantId {
+                    role: SceneRole::Root,
+                    xid: input.window_id,
+                    generation: root.id.as_u64(),
+                },
+            );
+        }
     }
     sink.reverse();
     let WalkSink {
@@ -499,7 +498,7 @@ pub(super) fn build_scene_with(
         projected,
         participants,
         stats,
-        pieces: _,
+        piece_split: _,
         mut presented_ids,
         mut pieces_ids,
     } = sink;
@@ -663,11 +662,6 @@ fn root_node(
     Some(RootNode {
         id,
         source_id,
-        // Root scene draw — sample-side view carries the
-        // format/depth-aware swizzle (depth-24 → α=ONE).
-        // See `Storage::sample_view` for why scene draws
-        // MUST NOT bind `image_view` directly.
-        view: source.storage.sample_view,
         place,
         dx,
         dy,
@@ -733,79 +727,95 @@ fn union_bbox(a: vk::Rect2D, b: vk::Rect2D) -> vk::Rect2D {
     }
 }
 
-/// Emit one node that passed every gate: its draws (clipped to `mine` under
-/// `On`), its sampled id, its presence and its damage snapshot. Returns the
-/// number of draws pushed — zero for a node something above covers entirely,
-/// which is **still a participant** (see `ScenePresence`).
+/// The geometry half of a node's emission: its visible pieces per place rect,
+/// in the order [`emit_with_pieces`] emits them. Place is walked in reverse, so
+/// the sink's final reversal restores place order, which is what makes `Off`
+/// byte-identical to the old emitter. Under `On` a piece is `mine ∩ r`, taken
+/// per place rect, so a piece never leaves its own shape rect even when `mine`
+/// is a capped superset. Under `Off` each place rect yields itself.
 ///
-/// Draws for the node's place rects are pushed in reverse so that the sink's
-/// final reversal restores place order, which is what makes `Off` byte-identical
-/// to the old emitter.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_node(
-    sink: &mut WalkSink<'_>,
+/// `out` is caller-owned scratch: its entries are reused from node to node.
+pub(super) fn node_pieces(
     mode: Visibility,
     mine: &Region,
     place: &[vk::Rect2D],
+    out: &mut Vec<Vec<vk::Rect2D>>,
+) {
+    let mut n = 0;
+    for r in place.iter().rev() {
+        if out.len() == n {
+            out.push(Vec::new());
+        }
+        let slot = &mut out[n];
+        slot.clear();
+        match mode {
+            Visibility::Off => slot.push(*r),
+            Visibility::On => slot.extend(mine.clip_to_rect(*r).rects()),
+        }
+        n += 1;
+    }
+    out.truncate(n);
+}
+
+/// The per-tick half of a node's emission, on the pieces from [`node_pieces`]:
+/// its draws, sampled and pieces ids, signature, damage snapshot and the
+/// `Emitted` its presence is built from. The source is read live from `store`:
+/// its sample view, and under `On` its storage extent as the `src` denominator.
+/// Under `Off` the caller's `off_denom` is the denominator, as the old emitter
+/// used it. Returns `None` when the source does not resolve or its image view
+/// is null; the caller then pushes no presence.
+///
+/// Returns the number of draws pushed in [`Emitted::emitted`]. Zero draws for a
+/// node something above covers entirely is still a participant (see
+/// `ScenePresence`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_with_pieces(
+    sink: &mut WalkSink<'_>,
+    mode: Visibility,
+    pieces: &[Vec<vk::Rect2D>],
+    place: &[vk::Rect2D],
     dx: i32,
     dy: i32,
-    denom_w: i32,
-    denom_h: i32,
-    view: vk::ImageView,
+    off_denom: (i32, i32),
     alpha_passthrough: bool,
     source_id: crate::kms::render::store::DrawableId,
     store: &DrawableStore,
     layout_w: u32,
     layout_h: u32,
-) -> Emitted {
+) -> Option<Emitted> {
+    let source = store.get(source_id)?;
+    if source.storage.image_view == vk::ImageView::null() {
+        return None;
+    }
+    let view = source.storage.sample_view;
+    let (denom_w, denom_h) = match mode {
+        Visibility::Off => off_denom,
+        Visibility::On => (
+            i32::try_from(source.storage.extent.width).unwrap_or(i32::MAX),
+            i32::try_from(source.storage.extent.height).unwrap_or(i32::MAX),
+        ),
+    };
     let mut emitted = 0u64;
     let mut visible_bbox: Option<vk::Rect2D> = None;
-    // The exact visible pieces this node emits, for clipping its content
-    // damage below. Disjoint (each is `mine ∩ r` for a distinct place rect, and
-    // the place rects are disjoint), so per-piece intersection sums exactly.
-    sink.pieces.clear();
-    for r in place.iter().rev() {
-        match mode {
-            Visibility::Off => {
-                sink.draws.push(piece_draw(
-                    *r,
-                    dx,
-                    dy,
-                    denom_w,
-                    denom_h,
-                    view,
-                    alpha_passthrough,
-                ));
-                emitted += 1;
-            }
-            Visibility::On => {
-                // Per place rect, so a piece never leaves its own shape rect
-                // even when `mine` is a capped superset.
-                let vis = mine.clip_to_rect(*r);
-                for piece in vis.rects() {
-                    sink.draws.push(piece_draw(
-                        piece,
-                        dx,
-                        dy,
-                        denom_w,
-                        denom_h,
-                        view,
-                        alpha_passthrough,
-                    ));
-                    emitted += 1;
-                    sink.pieces.push(piece);
-                    // `visible` on the presence is a damage-side summary where
-                    // a superset is safe — the bounding box of the pieces, not
-                    // their union, which would cost a `combine` per piece on
-                    // the hot path. Content damage is clipped to the exact
-                    // `pieces` instead.
-                    visible_bbox = Some(match visible_bbox {
-                        None => piece,
-                        Some(acc) => union_bbox(acc, piece),
-                    });
-                }
-            }
-        }
+    for piece in pieces.iter().flatten() {
+        sink.draws.push(piece_draw(
+            *piece,
+            dx,
+            dy,
+            denom_w,
+            denom_h,
+            view,
+            alpha_passthrough,
+        ));
+        emitted += 1;
+        // `visible` on the presence is a damage-side summary where a superset
+        // is safe — the bounding box of the pieces, not their union, which would
+        // cost a `combine` per piece on the hot path. Content damage is clipped
+        // to the exact `pieces` instead.
+        visible_bbox = Some(match visible_bbox {
+            None => *piece,
+            Some(acc) => union_bbox(acc, *piece),
+        });
     }
     let visible = match mode {
         Visibility::Off => Region::from_rects(place.iter().copied()),
@@ -851,7 +861,7 @@ pub(super) fn emit_node(
                     added = true;
                 }
                 Visibility::On => {
-                    for piece in &sink.pieces {
+                    for piece in pieces.iter().flatten() {
                         if let Some(hit) = intersect_rects(proj, *piece) {
                             sink.projected.add(hit);
                             added = true;
@@ -948,11 +958,48 @@ pub(super) fn emit_node(
         // Nothing pending to present; parity with the old "sampled ⇒ drawn".
         sink.presented_ids.push(source_id);
     }
-    Emitted {
+    Some(Emitted {
         emitted,
         visible,
         signature,
-    }
+    })
+}
+
+/// Emit one node: [`node_pieces`] into the sink's scratch, then
+/// [`emit_with_pieces`]. `None` exactly when `emit_with_pieces` returns `None`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_node(
+    sink: &mut WalkSink<'_>,
+    mode: Visibility,
+    mine: &Region,
+    place: &[vk::Rect2D],
+    dx: i32,
+    dy: i32,
+    off_denom: (i32, i32),
+    alpha_passthrough: bool,
+    source_id: crate::kms::render::store::DrawableId,
+    store: &DrawableStore,
+    layout_w: u32,
+    layout_h: u32,
+) -> Option<Emitted> {
+    let mut pieces = std::mem::take(&mut sink.piece_split);
+    node_pieces(mode, mine, place, &mut pieces);
+    let out = emit_with_pieces(
+        sink,
+        mode,
+        &pieces,
+        place,
+        dx,
+        dy,
+        off_denom,
+        alpha_passthrough,
+        source_id,
+        store,
+        layout_w,
+        layout_h,
+    );
+    sink.piece_split = pieces;
+    out
 }
 
 /// Push the node's presence, consuming the decision's `place`. Called after the

@@ -828,10 +828,11 @@ struct WalkSink<'a> {
     projected: RegionSet,
     participants: Vec<ScenePresence>,
     stats: WalkStats,
-    /// Stage C — the visible pieces of the node being emitted, for clipping
-    /// its content damage. A scratch buffer on the sink, cleared per node, so
-    /// the hot path allocates once per walk rather than once per node.
-    pieces: Vec<vk::Rect2D>,
+    /// Stage C — the visible pieces of the node being emitted, per place rect
+    /// in emission order, for clipping its content damage. Scratch owned by
+    /// the sink, so the hot path reuses its entries from node to node (see
+    /// `node_pieces`).
+    piece_split: Vec<Vec<vk::Rect2D>>,
     /// The sampled sources whose pending content damage this output PRESENTED
     /// (projected `Visible`, or off-output — which forces a compose that acks
     /// it — or carrying no damage at all). This, not `sampled_ids`, is what
@@ -1053,7 +1054,6 @@ impl ComposeSubmit {
 struct RootNode {
     id: crate::kms::render::store::DrawableId,
     source_id: crate::kms::render::store::DrawableId,
-    view: vk::ImageView,
     /// Output-local rect(s) the root occupies — under `On` clipped to the
     /// output, under `Off` the storage rect as the old emitter drew it.
     place: Vec<vk::Rect2D>,
@@ -1099,12 +1099,6 @@ struct NodeStoreInfo {
     d_view_null: bool,
     source_id: crate::kms::render::store::DrawableId,
     source_view_null: bool,
-    /// The sample-side view of the source (null when `source_view_null`).
-    source_view: vk::ImageView,
-    /// Storage extent of the SAMPLED source — the `src` denominator under
-    /// `Visibility::On`. Differs from the host geometry only for a redirected
-    /// window whose backing outgrew it.
-    source_extent: vk::Extent2D,
     has_own_redirected_target: bool,
     paint_target_is_self: bool,
     /// First failing gate in the production cascade, `None` when the node

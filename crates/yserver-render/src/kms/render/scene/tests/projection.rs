@@ -1031,3 +1031,53 @@ fn walk_bench() {
         eprintln!("walk_bench: {mode:?}: best of 5 runs = {best:.1} µs/walk");
     }
 }
+
+/// FNV-1a over the Debug text of everything one full walk produced: draws,
+/// participants, the id lists, the walk's counters, the damage snapshots and
+/// the projected damage. A stable fingerprint of the walk's output.
+fn walk_digest(built: &SceneBuild) -> u64 {
+    let text = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        built.scene.draws,
+        built.participants,
+        built.sampled_ids,
+        built.presented_ids,
+        built.pieces_ids,
+        built.stats,
+        built.snapshots,
+        projected_sorted(built),
+    );
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Recorded from the code before `emit_node` was split (#388 plan 2, Task 2):
+/// the e16-like walk, both modes. The split must reproduce them exactly.
+const PRE_SPLIT_DIGEST_ON: u64 = 0x33e3_adb1_86f2_d498;
+const PRE_SPLIT_DIGEST_OFF: u64 = 0xa915_9209_b197_1955;
+
+#[test]
+fn split_emit_matches_full_walk_bit_for_bit() {
+    let (core, mut store, windows) = e16_like_fixture();
+    let outputs = [layout_at((0, 0, 2560u32, 1440u32))];
+    let sink = TestSink::new();
+    let mut digest = |mode: Visibility| {
+        walk_digest(&build_scene(
+            &core.input(&windows, &outputs),
+            &mut store,
+            0,
+            &sink,
+            None,
+            None,
+            None,
+            false,
+            mode,
+        ))
+    };
+    let on = digest(Visibility::On);
+    let off = digest(Visibility::Off);
+    eprintln!("split digest on={on:#018x} off={off:#018x}");
+    assert_eq!(on, PRE_SPLIT_DIGEST_ON);
+    assert_eq!(off, PRE_SPLIT_DIGEST_OFF);
+}
