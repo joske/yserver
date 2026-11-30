@@ -130,25 +130,6 @@ fn slave_switch(fixture: &mut NotifyFixture) {
     );
 }
 
-pub(super) fn select_hierarchy_on_root_and_child(fixture: &mut NotifyFixture, client: ClientId) {
-    xi_hotplug_select_hierarchy(
-        &mut fixture.state,
-        &mut fixture.backend,
-        client.0,
-        3,
-        ROOT_WINDOW,
-        true,
-    );
-    xi_hotplug_select_hierarchy(
-        &mut fixture.state,
-        &mut fixture.backend,
-        client.0,
-        4,
-        CHILD_WINDOW,
-        true,
-    );
-}
-
 fn select_presence(
     fixture: &mut NotifyFixture,
     client: ClientId,
@@ -508,7 +489,8 @@ fn issue_mapping_request(fixture: &mut NotifyFixture, issuer: ClientId, request:
 }
 
 /// Mapping event fields the site sets. DeviceMappingNotify carries the device
-/// in byte 1, the request in byte 4 and the first key code in byte 5; DeviceChangeNotify
+/// in byte 1, the request in byte 4, the first key code in byte 5 and the count in byte 6
+/// (ChangeDeviceKeyMapping only); DeviceChangeNotify
 /// carries the device in byte 1 and the request in byte 8 (after its time).
 fn mapping_fields(request: XiMappingRequest) -> FieldPins {
     let event = mapping_event(request);
@@ -516,7 +498,12 @@ fn mapping_fields(request: XiMappingRequest) -> FieldPins {
     match request {
         XiMappingRequest::ChangeKeyboardDevice => vec![device, (event, 8, vec![1])],
         XiMappingRequest::ChangeDeviceKeyMapping => {
-            vec![device, (event, 4, vec![1]), (event, 5, vec![8])]
+            vec![
+                device,
+                (event, 4, vec![1]),
+                (event, 5, vec![8]),
+                (event, 6, vec![1]),
+            ]
         }
         XiMappingRequest::SetDeviceModifierMapping => vec![device, (event, 4, vec![0])],
         XiMappingRequest::SetDeviceButtonMapping => vec![device, (event, 4, vec![2])],
@@ -654,7 +641,11 @@ const X2_HIERARCHY: Row = hotplug_row!(
     |_, order| {
         vec![
             (hierarchy_event(), 16, enc32(order, 128)),
+            (hierarchy_event(), 20, enc16(order, 5)),
             (hierarchy_event(), 80, enc16(order, POINTER_ID)),
+            (hierarchy_event(), 82, enc16(order, MASTER_POINTER)),
+            (hierarchy_event(), 84, vec![3]),
+            (hierarchy_event(), 85, vec![0]),
             (hierarchy_event(), 88, enc32(order, 128)),
         ]
     }
@@ -1211,46 +1202,3 @@ fn receive_xtest_device_changed_checks_root_selectors() {
 }
 
 // ---- literal hierarchy frame, pinned for the support runner's self-tests ----
-
-pub(super) fn literal_hierarchy_disabled(sequence: u16) -> Vec<u8> {
-    literal_hierarchy_disabled_with_order(sequence, ClientByteOrder::LittleEndian)
-}
-
-fn literal_hierarchy_disabled_with_order(sequence: u16, order: ClientByteOrder) -> Vec<u8> {
-    let mut bytes = vec![35, XI_MAJOR];
-    append_event_u16(&mut bytes, order, sequence);
-    append_event_u32(&mut bytes, order, 15); // five 12-byte device records
-    append_event_u16(&mut bytes, order, 11); // XI_HierarchyChanged
-    append_event_u16(&mut bytes, order, 0); // XIAllDevices
-    append_event_u32(&mut bytes, order, 0); // zero timestamp
-    append_event_u32(&mut bytes, order, 128); // XI_DeviceDisabled
-    append_event_u16(&mut bytes, order, 5);
-    bytes.extend_from_slice(&[0; 10]); // header padding
-    // Master pointer: attached to its paired master keyboard.
-    append_hierarchy_record(&mut bytes, order, 2, 3, 1, true, 0);
-    // Master keyboard: attached to its paired master pointer.
-    append_hierarchy_record(&mut bytes, order, 3, 2, 2, true, 0);
-    // Virtual XTEST pointer.
-    append_hierarchy_record(&mut bytes, order, 4, 2, 3, true, 0);
-    // Virtual XTEST keyboard.
-    append_hierarchy_record(&mut bytes, order, 5, 3, 4, true, 0);
-    // Disabled physical pointer facet (the changed device).
-    append_hierarchy_record(&mut bytes, order, 6, 2, 3, false, 128);
-    bytes
-}
-
-fn append_hierarchy_record(
-    bytes: &mut Vec<u8>,
-    order: ClientByteOrder,
-    device_id: u16,
-    attachment: u16,
-    use_: u8,
-    enabled: bool,
-    flags: u32,
-) {
-    append_event_u16(bytes, order, device_id);
-    append_event_u16(bytes, order, attachment);
-    bytes.extend_from_slice(&[use_, u8::from(enabled)]);
-    bytes.extend_from_slice(&[0; 2]);
-    append_event_u32(bytes, order, flags);
-}
