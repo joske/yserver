@@ -68,9 +68,36 @@ pub enum GetImageSite {
 /// `get_image_by_site` attribution array.
 pub(crate) const GET_IMAGE_SITE_COUNT: usize = 13;
 
+/// Why a scene output was built: the first true input of
+/// `scene::tick::walk_needed`, in the predicate's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkCause {
+    /// `structure_dirty`: any wake that raised the global dirty flag.
+    Structure,
+    /// `pending_presentation`: an armed, damaged drawable lands on this output.
+    Presentation,
+    /// The output has never presented a frame.
+    FirstFrame,
+    /// The per-BO damage model still owes a repaint.
+    Owed,
+    /// This output holds rect-precise structure damage or a failed-submit repaint.
+    PendingStructure,
+    /// The damage audit forces every output to walk.
+    Audit,
+}
+
+/// Number of [`WalkCause`] variants: width of each per-output row.
+pub const WALK_CAUSE_COUNT: usize = 6;
+
+/// Outputs with their own walk-cause row. An output index at or above this
+/// is not counted.
+pub const TELEMETRY_OUTPUTS: usize = 8;
+
 /// Single-second accumulator. Reset on every emission tick.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Bucket {
+    /// Builds per output, per [`WalkCause`] (indexed by `cause as usize`).
+    pub walk_cause_counts: [[u64; WALK_CAUSE_COUNT]; TELEMETRY_OUTPUTS],
     pub paint_submits: u64,
     pub composite_submits: u64,
     pub one_shot_submits: u64,
@@ -447,6 +474,16 @@ pub struct Telemetry {
     last_avg_gpu_render_ns: u64,
 }
 
+impl Bucket {
+    /// Builds on `output_idx` admitted by `cause`. Zero past the output cap.
+    #[must_use]
+    pub fn walk_causes(&self, output_idx: usize, cause: WalkCause) -> u64 {
+        self.walk_cause_counts
+            .get(output_idx)
+            .map_or(0, |row| row[cause as usize])
+    }
+}
+
 impl Telemetry {
     /// Construct. Reads `YSERVER_LOOP_TELEMETRY` once at boot to
     /// decide whether the per-second emitter actually logs.
@@ -541,6 +578,36 @@ impl Telemetry {
         let avg_compose_cb_ns = b.compose_cb_record_ns / denom;
         let avg_gpu_render_ns = b.gpu_render_ns / denom;
         let avg_build_scene_ns = b.build_scene_ns / b.build_scene_calls.max(1);
+        // Per-output build counts by admitting `walk_needed` input, for the
+        // outputs that built at all. Empty when nothing was built.
+        let walk_causes = {
+            const NAMES: [&str; WALK_CAUSE_COUNT] = [
+                "structure",
+                "presentation",
+                "first_frame",
+                "owed",
+                "pending_structure",
+                "audit",
+            ];
+            let mut out = String::new();
+            for (idx, row) in b.walk_cause_counts.iter().enumerate() {
+                if row.iter().all(|&n| n == 0) {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&format!("out{idx}["));
+                for (i, n) in row.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!("{}={n}", NAMES[i]));
+                }
+                out.push(']');
+            }
+            out
+        };
         #[allow(clippy::cast_precision_loss)]
         let damage_region_fraction = if b.output_pixels > 0 {
             b.damage_region_pixels as f64 / b.output_pixels as f64
@@ -629,6 +696,7 @@ impl Telemetry {
              active_staging_bytes_high_water={} \
              active_scratch_bytes_high_water={} \
              cursor_move_ebusy/s={} cursor_move_ebusy(lifetime)={} \
+             walk_cause/s[{walk_causes}] \
              submitted_queue_depth={}",
             b.paint_submits,
             b.composite_submits,
@@ -984,6 +1052,17 @@ impl Telemetry {
             b.get_image_wait_ns = b.get_image_wait_ns.saturating_add(wait_ns);
             b.get_image_copyout_ns = b.get_image_copyout_ns.saturating_add(copyout_ns);
         }
+    }
+
+    /// Count one scene build on `output_idx`, admitted by `cause`. Call it
+    /// once per build, right before `build_scene_with`.
+    pub fn record_walk_cause(&mut self, output_idx: usize, cause: WalkCause) {
+        if output_idx >= TELEMETRY_OUTPUTS {
+            return;
+        }
+        let c = cause as usize;
+        self.bucket.walk_cause_counts[output_idx][c] += 1;
+        self.lifetime.walk_cause_counts[output_idx][c] += 1;
     }
 
     pub fn record_damage_pixels(&mut self, damaged: u64, output: u64) {

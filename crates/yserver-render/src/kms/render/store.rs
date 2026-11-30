@@ -1201,6 +1201,13 @@ impl DrawableStore {
         self.entries.get_mut(&id)
     }
 
+    /// `id`'s dormancy reason, if it is dormant. For tests that observe the
+    /// dormancy outcome of a paint or a structural change.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dormant_for_tests(&self, id: DrawableId) -> Option<DormantReason> {
+        self.entries.get(&id).and_then(|d| d.dormant)
+    }
+
     /// Set scanout-fenced `id`'s last-write fence directly.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests_set_scanout_write_fence(&mut self, id: DrawableId, fence: ScanoutWriteFence) {

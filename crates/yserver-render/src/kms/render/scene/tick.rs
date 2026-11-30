@@ -34,7 +34,7 @@ use crate::kms::{
         },
         scene_diff::structural_damage,
         store::{DamageSnapshot, DrawableStore},
-        telemetry::Telemetry,
+        telemetry::{Telemetry, WalkCause},
     },
     vk::{
         compositor::{CompositeScene, PresentError},
@@ -546,13 +546,22 @@ pub(super) fn walk_needed(
     owed: bool,
     pending_structure: bool,
     audit_armed: bool,
-) -> bool {
-    structure_dirty
-        || pending_presentation
-        || first_frame
-        || owed
-        || pending_structure
-        || audit_armed
+) -> Option<WalkCause> {
+    if structure_dirty {
+        Some(WalkCause::Structure)
+    } else if pending_presentation {
+        Some(WalkCause::Presentation)
+    } else if first_frame {
+        Some(WalkCause::FirstFrame)
+    } else if owed {
+        Some(WalkCause::Owed)
+    } else if pending_structure {
+        Some(WalkCause::PendingStructure)
+    } else if audit_armed {
+        Some(WalkCause::Audit)
+    } else {
+        None
+    }
 }
 
 /// The two sets `DrawableStore::reconcile_offscreen_no_draw` needs, computed so
@@ -676,6 +685,7 @@ fn tick_one_output(
     //    of the pipeline can fire at whatever cadence
     //    `maybe_composite` calls us — wasted cycles bounded
     //    here.
+    let walk_cause: WalkCause;
     {
         let vk = Arc::clone(&inner.vk);
         let s = inner.outputs.get_mut(output_idx).expect("range");
@@ -709,7 +719,7 @@ fn tick_one_output(
         // 0b. Pre-walk predicate. Everything `build_scene` could find is
         //     announced by one of these inputs; if none is set, walking would
         //     only end in the `EmptyDamage` skip below at the cost of the walk.
-        if !walk_needed(
+        match walk_needed(
             structure_dirty,
             pending_presentation,
             s.current_generation == 0,
@@ -718,9 +728,12 @@ fn tick_one_output(
                 || !s.pending_repaint_after_failed_submit.is_empty(),
             damage_audit_enabled(),
         ) {
-            record_tick_skip(s, output_idx, TickSkipReason::NothingPending, 0);
-            telemetry.record_tick_skip_nothing_pending();
-            return Ok(TickOutcome::Skipped(TickSkipReason::NothingPending));
+            None => {
+                record_tick_skip(s, output_idx, TickSkipReason::NothingPending, 0);
+                telemetry.record_tick_skip_nothing_pending();
+                return Ok(TickOutcome::Skipped(TickSkipReason::NothingPending));
+            }
+            Some(cause) => walk_cause = cause,
         }
     }
 
@@ -730,6 +743,8 @@ fn tick_one_output(
     if transform.is_some() && inner.outputs[output_idx].intermediate.is_none() {
         return Err(SceneError::NoIntermediate(output_idx));
     }
+    // One count per build: the build starts below.
+    telemetry.record_walk_cause(output_idx, walk_cause);
 
     // 1. Snapshot live output state so we can fold cleanly
     //    into pending_ack later (codex round 2 point 2 —

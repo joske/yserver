@@ -194,31 +194,53 @@ fn nothing_pending_skip_did_not_walk() {
 /// excludes dormant drawables, so it arrives here as `false`.
 #[test]
 fn walk_needed_for_each_input_alone_and_not_otherwise() {
-    assert!(!walk_needed(false, false, false, false, false, false));
+    assert!(walk_needed(false, false, false, false, false, false).is_none());
     assert!(
-        walk_needed(true, false, false, false, false, false),
+        walk_needed(true, false, false, false, false, false).is_some(),
         "structure dirty"
     );
     assert!(
-        walk_needed(false, true, false, false, false, false),
+        walk_needed(false, true, false, false, false, false).is_some(),
         "armed damage"
     );
     assert!(
-        walk_needed(false, false, true, false, false, false),
+        walk_needed(false, false, true, false, false, false).is_some(),
         "first frame"
     );
     assert!(
-        walk_needed(false, false, false, true, false, false),
+        walk_needed(false, false, false, true, false, false).is_some(),
         "owed repaint"
     );
     assert!(
-        walk_needed(false, false, false, false, true, false),
+        walk_needed(false, false, false, false, true, false).is_some(),
         "structure rects"
     );
     assert!(
-        walk_needed(false, false, false, false, false, true),
+        walk_needed(false, false, false, false, false, true).is_some(),
         "audit armed"
     );
+}
+
+/// Over all 64 input combinations the predicate reports the first true input
+/// in its order (structure, presentation, first frame, owed, pending
+/// structure, audit), or `None` when none is set.
+#[test]
+fn walk_needed_reports_the_first_true_input() {
+    use crate::kms::render::telemetry::WalkCause;
+    const ORDER: [WalkCause; 6] = [
+        WalkCause::Structure,
+        WalkCause::Presentation,
+        WalkCause::FirstFrame,
+        WalkCause::Owed,
+        WalkCause::PendingStructure,
+        WalkCause::Audit,
+    ];
+    for bits in 0usize..64 {
+        let input = |n: usize| bits & (1 << n) != 0;
+        let expected = (0..6).find(|&n| input(n)).map(|n| ORDER[n]);
+        let got = walk_needed(input(0), input(1), input(2), input(3), input(4), input(5));
+        assert_eq!(got, expected, "inputs {bits:06b}");
+    }
 }
 
 /// The per-output form of the presentation input: a damaged drawable that
@@ -249,7 +271,7 @@ fn pending_presentation_is_decided_per_output_from_retained_pieces() {
     assert!(pending_presentation_for_output(&[a], &both0, &all2));
     assert!(pending_presentation_for_output(&[a], &both1, &all2));
     // Structure dirty forces the walk regardless of the per-output answer.
-    assert!(walk_needed(true, false, false, false, false, false));
+    assert!(walk_needed(true, false, false, false, false, false).is_some());
 }
 
 /// The scheduler's view of a dormant drawable is exactly what the
@@ -281,25 +303,31 @@ fn dormant_only_damage_does_not_walk_until_a_paint_rearms_it() {
         Some(Some(DormantReason::HiddenDamage))
     );
     assert!(!store.has_pending_presentation_damage());
-    assert!(!walk_needed(
-        false,
-        store.has_pending_presentation_damage(),
-        false,
-        false,
-        false,
-        false
-    ));
+    assert!(
+        walk_needed(
+            false,
+            store.has_pending_presentation_damage(),
+            false,
+            false,
+            false,
+            false
+        )
+        .is_none()
+    );
     // A new paint re-arms it and the predicate walks again.
     store.damage(id, audit_rect(2, 2, 2, 2));
     assert!(store.has_pending_presentation_damage());
-    assert!(walk_needed(
-        false,
-        store.has_pending_presentation_damage(),
-        false,
-        false,
-        false,
-        false
-    ));
+    assert!(
+        walk_needed(
+            false,
+            store.has_pending_presentation_damage(),
+            false,
+            false,
+            false,
+            false
+        )
+        .is_some()
+    );
 }
 
 /// Regression guard for the idle free-run fix: the empty-projection

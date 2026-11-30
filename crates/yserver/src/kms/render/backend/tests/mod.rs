@@ -11,6 +11,7 @@ mod gc_draw;
 mod keyboard_source;
 mod misc;
 mod paint_target;
+mod paint_wake;
 mod per_crtc_config;
 mod pointer;
 mod present_scanout;
