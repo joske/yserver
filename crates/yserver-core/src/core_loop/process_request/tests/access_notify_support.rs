@@ -322,12 +322,26 @@ pub(super) fn split_frames(bytes: &[u8], order: ClientByteOrder) -> Vec<&[u8]> {
     frames
 }
 
-fn by_client(calls: &[ExpectedReceive]) -> BTreeMap<u32, Vec<ExpectedReceive>> {
+pub(super) fn by_client(calls: &[ExpectedReceive]) -> BTreeMap<u32, Vec<ExpectedReceive>> {
     let mut grouped: BTreeMap<u32, Vec<ExpectedReceive>> = BTreeMap::new();
     for call in calls {
         grouped.entry(call.client.0).or_default().push(call.clone());
     }
     grouped
+}
+
+/// Little-endian or big-endian encoding of one 16-bit field, for pinned frame bytes.
+pub(super) fn enc16(order: ClientByteOrder, value: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    append_event_u16(&mut bytes, order, value);
+    bytes
+}
+
+/// Encoding of one 32-bit field, in `order`, for pinned frame bytes.
+pub(super) fn enc32(order: ClientByteOrder, value: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    append_event_u32(&mut bytes, order, value);
+    bytes
 }
 
 fn assert_row_trace(

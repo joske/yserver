@@ -14,8 +14,7 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, FieldPins, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        append_event_u16, append_event_u32, check_row, receive_trace, request_opcodes,
-        split_frames,
+        check_row, enc16, enc32, receive_trace, request_opcodes, split_frames,
     },
     extensions::ExtensionHook,
     xi_hotplug::{
@@ -331,18 +330,6 @@ fn read_u16(bytes: &[u8], order: ClientByteOrder) -> u16 {
         ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
         ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
     }
-}
-
-fn enc16(order: ClientByteOrder, value: u16) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    append_event_u16(&mut bytes, order, value);
-    bytes
-}
-
-fn enc32(order: ClientByteOrder, value: u32) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    append_event_u32(&mut bytes, order, value);
-    bytes
 }
 
 /// Receive calls to both receivers for one subject and event.
