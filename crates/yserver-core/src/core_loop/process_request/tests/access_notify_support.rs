@@ -277,11 +277,11 @@ pub(super) enum Order {
     PerClient,
 }
 
-/// One site, driven through its production entry under three policy modes
-/// (no policy, allow-all, deny every Receive for `NOTIFY_RECEIVER_DENIED`).
 /// `(description, byte offset, bytes)` pins of a row's fields.
 pub(super) type FieldPins = Vec<(EventDescription, usize, Vec<u8>)>;
 
+/// One site, driven through its production entry under three policy modes
+/// (no policy, allow-all, deny every Receive for `NOTIFY_RECEIVER_DENIED`).
 pub(super) struct Row {
     pub(super) name: &'static str,
     pub(super) setup: fn(&mut NotifyFixture),

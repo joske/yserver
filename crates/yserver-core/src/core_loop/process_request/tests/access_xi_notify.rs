@@ -1200,5 +1200,3 @@ fn receive_xtest_device_changed_checks_root_selectors() {
         1
     );
 }
-
-// ---- literal hierarchy frame, pinned for the support runner's self-tests ----

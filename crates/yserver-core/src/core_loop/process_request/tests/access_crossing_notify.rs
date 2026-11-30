@@ -4,9 +4,10 @@
 //! Each row drives one site through its production entry under the shared runner
 //! (`access_notify_support::check_row`): the Receive trace, the frames, the pinned
 //! fields, the sequence and the denial's effect. Focused tests cover what a row
-//! cannot express: grab chains and their denied links, XI2-over-core dedup, a grab
-//! owner's denial, the XI1 focus and state batch, keyboard re-grab, grab-mask input
-//! and cooked pointer events.
+//! cannot express: grab chains (core and XI2, grab and ungrab legs) with a denied
+//! link, the grab owner's denial, XI2-over-core dedup, the XI1 focus and state
+//! batch, keyboard re-grab, grab-mask input, cooked pointer events, the per-copy
+//! window and detail fields.
 
 use super::{
     access_notify_support::{
@@ -15,19 +16,40 @@ use super::{
         append_event_u16, append_event_u32, check_row, receive_trace, request_opcodes,
         split_frames,
     },
-    extensions::ExtensionHook,
+    extensions::{ExtensionHook, RecordedExtensionCheck},
     *,
 };
 use crate::{
-    access::{Decision, EventDescription, EventSubject},
+    access::{Decision, EventDescription, EventSubject, RequestOpcodes},
     backend::WindowHandle,
-    core_loop::{message::InputOrigin, process_request::RequestOutcome},
+    core_loop::{
+        client_io::write_or_buffer, message::InputOrigin, process_request::RequestOutcome,
+    },
     host_x11::{HostPointerEvent, HostXidMap, PointerEventKind},
     resources::{COMPOSITE_OVERLAY_WINDOW, ROOT_WINDOW},
     server::PresentEventSelection,
 };
-use std::{collections::BTreeMap, time::Duration};
-use yserver_protocol::x11::{ClientByteOrder, ClientId, CreateWindowRequest, ResourceId};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use yserver_protocol::x11::{
+    ClientByteOrder, ClientId, CreateWindowRequest, ResourceId, SequenceNumber,
+};
+
+use crate::{
+    core_loop::{client_io::failed_writers, xi1_focus::device_focus},
+    server::XI_FIRST_EVENT,
+    xinput::{
+        DEVICEID_MASTER_KEYBOARD as MASTER_KEYBOARD, DEVICEID_MASTER_POINTER as MASTER_POINTER,
+        DEVICEID_XTEST_KEYBOARD as XTEST_KEYBOARD, DEVICEID_XTEST_POINTER as XTEST_POINTER,
+        XI_DEVICE_FOCUS_IN_OFFSET, XI_DEVICE_FOCUS_OUT_OFFSET, XI_DEVICE_KEY_STATE_NOTIFY_OFFSET,
+        XI_DEVICE_STATE_NOTIFY_OFFSET,
+    },
+};
+
+type Calls = Arc<Mutex<Vec<RecordedExtensionCheck>>>;
 
 const STRUCTURE_NOTIFY: u32 = 0x0002_0000;
 const SUBSTRUCTURE_NOTIFY: u32 = 0x0008_0000;
@@ -49,6 +71,7 @@ const CROSS_START_Y: i16 = 20;
 const CROSS_X: i16 = 35;
 const CROSS_Y: i16 = 20;
 const GRAB_SEQUENCE: u16 = 0x0041;
+const UNGRAB_SEQUENCE: u16 = 0x0042;
 const XI_GRAB_SEQUENCE: u16 = 0x5789;
 const XI_REGRAB_SEQUENCE: u16 = 0x4b6d;
 const XI_UNGRAB_SEQUENCE: u16 = 0x689a;
@@ -62,7 +85,14 @@ const BARRIER_XID: u32 = 0x0051_0044;
 const BARRIER_WINDOW: ResourceId = ResourceId(0x0051_0045);
 const BARRIER_EVENT_MASK: u64 = (1 << 25) | (1 << 26);
 
-// ---- fixtures ----------------------------------------------------------------
+// ---- fixtures ------------------------------------------------------------------
+
+/// The receiver's client state, by id.
+macro_rules! rx {
+    ($f:expr, $c:expr) => {
+        $f.state.clients.get_mut(&$c.0).expect("fixture client")
+    };
+}
 
 fn new_fixture() -> NotifyFixture {
     let mut f = NotifyFixture::new();
@@ -77,11 +107,13 @@ fn set_byte_orders(f: &mut NotifyFixture) {
         (DENIED, ClientByteOrder::BigEndian),
         (ALLOWED, ClientByteOrder::LittleEndian),
     ] {
-        f.state
-            .clients
-            .get_mut(&client.0)
-            .expect("fixture client")
-            .byte_order = order;
+        rx!(f, client).byte_order = order;
+    }
+}
+
+fn drain_all(f: &mut NotifyFixture) {
+    for client in [SENDER, DENIED, ALLOWED] {
+        f.drain(client);
     }
 }
 
@@ -128,21 +160,19 @@ fn crossing_xid_map() -> HostXidMap {
 /// Core Enter/Leave: each receiver selects the mask on one window of the pair.
 fn select_core_crossings(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on: ResourceId) {
     crossing_windows(f);
-    for (client, window) in [(DENIED, denied_on), (ALLOWED, allowed_on)] {
-        f.state
-            .clients
-            .get_mut(&client.0)
-            .expect("receiver")
-            .event_masks
-            .insert(window, ENTER_LEAVE_MASK);
-    }
+    rx!(f, DENIED)
+        .event_masks
+        .insert(denied_on, ENTER_LEAVE_MASK);
+    rx!(f, ALLOWED)
+        .event_masks
+        .insert(allowed_on, ENTER_LEAVE_MASK);
 }
 
 /// Core Enter/Leave on both windows for both receivers (the focused grab tests).
 fn select_core_on_both(f: &mut NotifyFixture) {
     crossing_windows(f);
     for client in [DENIED, ALLOWED] {
-        let state = f.state.clients.get_mut(&client.0).expect("receiver");
+        let state = rx!(f, client);
         state.event_masks.insert(CROSS_PARENT, ENTER_LEAVE_MASK);
         state
             .event_masks
@@ -154,15 +184,9 @@ fn select_core_on_both(f: &mut NotifyFixture) {
 fn select_xi2_crossings(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on: ResourceId) {
     crossing_windows(f);
     for (client, window) in [(DENIED, denied_on), (ALLOWED, allowed_on)] {
-        f.state
-            .clients
-            .get_mut(&client.0)
-            .expect("receiver")
+        rx!(f, client)
             .xi2_masks
-            .insert(
-                (window, crate::xinput::DEVICEID_MASTER_POINTER),
-                XI2_ENTER_LEAVE_MASK,
-            );
+            .insert((window, MASTER_POINTER), XI2_ENTER_LEAVE_MASK);
     }
 }
 
@@ -171,20 +195,133 @@ fn select_xi2_crossings(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on
 fn grab_setup(f: &mut NotifyFixture) {
     crossing_windows(f);
     for client in [DENIED, ALLOWED] {
-        let state = f.state.clients.get_mut(&client.0).expect("receiver");
-        state.event_masks.clear();
-        state.xi2_masks.clear();
+        rx!(f, client).event_masks.clear();
+        rx!(f, client).xi2_masks.clear();
     }
 }
 
 fn assert_no_writer_failures(fixture: &NotifyFixture) {
     assert!(
-        crate::core_loop::client_io::failed_writers(&fixture.state.clients).is_empty(),
+        failed_writers(&fixture.state.clients).is_empty(),
         "Receive denial is not a transport failure"
     );
 }
 
-// ---- requests and server work ------------------------------------------------
+// ---- requests and server work ----------------------------------------------------
+
+/// Sends one request from `client` and asserts it completed without disconnecting it.
+fn send(f: &mut NotifyFixture, client: ClientId, sequence: u16, opcode: u8, data: u8, body: &[u8]) {
+    let outcome = f
+        .request(
+            client,
+            SequenceNumber(sequence),
+            RequestHeader {
+                opcode,
+                data,
+                length_units: u32::try_from((4 + body.len()) / 4).expect("request length"),
+            },
+            body,
+        )
+        .expect("request through process_request");
+    assert!(matches!(outcome, RequestOutcome::Handled));
+    assert_no_writer_failures(f);
+}
+
+fn grab_pointer(
+    f: &mut NotifyFixture,
+    owner: ClientId,
+    owner_events: bool,
+    window: ResourceId,
+    event_mask: u16,
+    sequence: u16,
+) {
+    let mut body = Vec::with_capacity(20);
+    body.extend_from_slice(&window.0.to_le_bytes());
+    body.extend_from_slice(&event_mask.to_le_bytes());
+    body.extend_from_slice(&[1, 1]); // async pointer and keyboard modes
+    body.extend_from_slice(&0_u32.to_le_bytes()); // no confinement
+    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    send(f, owner, sequence, 26, u8::from(owner_events), &body);
+}
+
+fn ungrab_pointer(f: &mut NotifyFixture, sequence: u16) {
+    send(f, SENDER, sequence, 27, 0, &0_u32.to_le_bytes());
+}
+
+/// XIGrabDevice by `owner` on `window` with `event_mask` (0 = no mask). Its reply must be
+/// a success: the owner's stream ends with a reply whose status byte is 0. The stream is
+/// restored afterwards, so the rows see the synthetic frames too.
+fn xi_grab_device(
+    f: &mut NotifyFixture,
+    owner: ClientId,
+    deviceid: u16,
+    window: ResourceId,
+    sequence: u16,
+    event_mask: u32,
+) {
+    let mut body = Vec::with_capacity(28);
+    body.extend_from_slice(&window.0.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
+    body.extend_from_slice(&deviceid.to_le_bytes());
+    body.extend_from_slice(&[1, 1, 0, 0]); // async modes, owner_events false, pad
+    body.extend_from_slice(&u16::from(event_mask != 0).to_le_bytes()); // mask_len in 4-byte units
+    if event_mask != 0 {
+        body.extend_from_slice(&event_mask.to_le_bytes());
+    }
+    send(f, owner, sequence, XI_MAJOR, 51, &body);
+    let bytes = f.drain(owner);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[8]), (1, 0), "XIGrabDevice replies success");
+    write_or_buffer(rx!(f, owner), &bytes).expect("restore the owner's stream");
+}
+
+fn xi_ungrab_device(f: &mut NotifyFixture, deviceid: u16, sequence: u16) {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&deviceid.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    send(f, DENIED, sequence, XI_MAJOR, 52, &body);
+}
+
+fn xi_grab_event_mask(deviceid: u16) -> u32 {
+    if deviceid == MASTER_POINTER {
+        1 << 4 // XI_ButtonPress
+    } else {
+        1 << 2 // XI_KeyPress
+    }
+}
+
+fn set_input_focus(f: &mut NotifyFixture, window: ResourceId, sequence: u16) {
+    send(
+        f,
+        SENDER,
+        sequence,
+        42,
+        0,
+        &[window.0.to_le_bytes(), 0u32.to_le_bytes()].concat(),
+    );
+}
+
+fn set_device_focus(f: &mut NotifyFixture, window: ResourceId, device: u16, sequence: u16) {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.0.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+    body.push(0); // RevertToNone
+    body.push(u8::try_from(device).expect("XI1 device id fits CARD8"));
+    body.extend_from_slice(&[0, 0]);
+    send(f, SENDER, sequence, XI_MAJOR, 21, &body); // XI1 SetDeviceFocus
+}
+
+/// One core pointer event at the crossing's root position.
+fn feed(f: &mut NotifyFixture, kind: PointerEventKind, xid: u32, detail: u8, time: u32) {
+    feed_event(
+        f,
+        &crossing_xid_map(),
+        core_pointer_event(kind, xid, detail, time, CROSS_X, CROSS_Y),
+    );
+}
 
 fn core_pointer_event(
     kind: PointerEventKind,
@@ -221,12 +358,8 @@ fn core_pointer_event(
     }
 }
 
-fn feed_core_pointer_event(
-    fixture: &mut NotifyFixture,
-    xid_map: &HostXidMap,
-    event: HostPointerEvent,
-) {
-    let dropped = crate::core_loop::pointer_fanout::pointer_event_fanout_to_state(
+fn feed_event(fixture: &mut NotifyFixture, xid_map: &HostXidMap, event: HostPointerEvent) {
+    let dropped = pointer_event_fanout_to_state(
         &mut fixture.state,
         &mut fixture.backend,
         xid_map,
@@ -243,180 +376,23 @@ fn feed_core_pointer_event(
 
 /// Leave of the parent (detail 2, NotifyInferior) and Enter of the child (detail 0),
 /// then a cooked MotionNotify that no receiver selects.
-fn run_explicit_parent_child_crossings(fixture: &mut NotifyFixture) {
-    let xid_map = crossing_xid_map();
-    feed_core_pointer_event(
-        fixture,
-        &xid_map,
-        core_pointer_event(
-            PointerEventKind::LeaveNotify,
-            CROSS_PARENT_XID,
-            2,
-            0x1357,
-            CROSS_X,
-            CROSS_Y,
-        ),
+fn run_explicit_parent_child_crossings(f: &mut NotifyFixture) {
+    feed(
+        f,
+        PointerEventKind::LeaveNotify,
+        CROSS_PARENT_XID,
+        2,
+        0x1357,
     );
-    feed_core_pointer_event(
-        fixture,
-        &xid_map,
-        core_pointer_event(
-            PointerEventKind::EnterNotify,
-            CROSS_CHILD_XID,
-            0,
-            0x1357,
-            CROSS_X,
-            CROSS_Y,
-        ),
+    feed(f, PointerEventKind::EnterNotify, CROSS_CHILD_XID, 0, 0x1357);
+    feed(
+        f,
+        PointerEventKind::MotionNotify,
+        CROSS_CHILD_XID,
+        0,
+        0x1358,
     );
-    feed_core_pointer_event(
-        fixture,
-        &xid_map,
-        core_pointer_event(
-            PointerEventKind::MotionNotify,
-            CROSS_CHILD_XID,
-            0,
-            0x1358,
-            CROSS_X,
-            CROSS_Y,
-        ),
-    );
-    assert_eq!(fixture.state.pointer_root, (CROSS_X, CROSS_Y));
-}
-
-fn grab_pointer(
-    fixture: &mut NotifyFixture,
-    owner: ClientId,
-    owner_events: bool,
-    window: ResourceId,
-    event_mask: u16,
-    sequence: u16,
-) {
-    let mut body = Vec::with_capacity(20);
-    body.extend_from_slice(&window.0.to_le_bytes());
-    body.extend_from_slice(&event_mask.to_le_bytes());
-    body.extend_from_slice(&[1, 1]); // async pointer and keyboard modes
-    body.extend_from_slice(&0_u32.to_le_bytes()); // no confinement
-    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
-    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
-    let outcome = fixture
-        .request(
-            owner,
-            yserver_protocol::x11::SequenceNumber(sequence),
-            RequestHeader {
-                opcode: 26,
-                data: u8::from(owner_events),
-                length_units: 6,
-            },
-            &body,
-        )
-        .expect("GrabPointer through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_no_writer_failures(fixture);
-}
-
-/// XIGrabDevice by `owner` on `window` with `event_mask` (0 = no mask).
-fn xi_grab_device(
-    fixture: &mut NotifyFixture,
-    owner: ClientId,
-    deviceid: u16,
-    window: ResourceId,
-    sequence: u16,
-    event_mask: u32,
-) {
-    let mut body = Vec::with_capacity(28);
-    body.extend_from_slice(&window.0.to_le_bytes());
-    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
-    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
-    body.extend_from_slice(&deviceid.to_le_bytes());
-    body.extend_from_slice(&[1, 1, 0, 0]); // async modes, owner_events false, pad
-    body.extend_from_slice(&u16::from(event_mask != 0).to_le_bytes()); // mask_len in 4-byte units
-    if event_mask != 0 {
-        body.extend_from_slice(&event_mask.to_le_bytes());
-    }
-    let outcome = fixture
-        .request(
-            owner,
-            yserver_protocol::x11::SequenceNumber(sequence),
-            RequestHeader {
-                opcode: XI_MAJOR,
-                data: 51,
-                length_units: if event_mask == 0 { 6 } else { 7 },
-            },
-            &body,
-        )
-        .expect("XIGrabDevice through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_no_writer_failures(fixture);
-}
-
-fn xi_ungrab_device(fixture: &mut NotifyFixture, owner: ClientId, deviceid: u16, sequence: u16) {
-    let mut body = Vec::with_capacity(8);
-    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
-    body.extend_from_slice(&deviceid.to_le_bytes());
-    body.extend_from_slice(&0_u16.to_le_bytes());
-    let outcome = fixture
-        .request(
-            owner,
-            yserver_protocol::x11::SequenceNumber(sequence),
-            RequestHeader {
-                opcode: XI_MAJOR,
-                data: 52,
-                length_units: 3,
-            },
-            &body,
-        )
-        .expect("XIUngrabDevice through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_no_writer_failures(fixture);
-}
-
-fn xi_grab_event_mask(deviceid: u16) -> u32 {
-    if deviceid == crate::xinput::DEVICEID_MASTER_POINTER {
-        1 << 4 // XI_ButtonPress
-    } else {
-        1 << 2 // XI_KeyPress
-    }
-}
-
-fn set_input_focus(fixture: &mut NotifyFixture, window: ResourceId, sequence: u16) {
-    let outcome = fixture
-        .request(
-            SENDER,
-            yserver_protocol::x11::SequenceNumber(sequence),
-            RequestHeader {
-                opcode: 42,
-                data: 0,
-                length_units: 3,
-            },
-            &[window.0.to_le_bytes(), 0u32.to_le_bytes()].concat(),
-        )
-        .expect("SetInputFocus through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_no_writer_failures(fixture);
-}
-
-fn set_device_focus(fixture: &mut NotifyFixture, window: ResourceId, device: u16, sequence: u16) {
-    let mut body = Vec::with_capacity(12);
-    body.extend_from_slice(&window.0.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
-    body.push(0); // RevertToNone
-    body.push(u8::try_from(device).expect("XI1 device id fits CARD8"));
-    body.extend_from_slice(&[0, 0]);
-    let outcome = fixture
-        .request(
-            SENDER,
-            yserver_protocol::x11::SequenceNumber(sequence),
-            RequestHeader {
-                opcode: XI_MAJOR,
-                data: 21, // XI1 SetDeviceFocus
-                length_units: 4,
-            },
-            &body,
-        )
-        .expect("SetDeviceFocus through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_no_writer_failures(fixture);
+    assert_eq!(f.state.pointer_root, (CROSS_X, CROSS_Y));
 }
 
 fn feed_barrier_motion(fixture: &mut NotifyFixture, time: u32, x: i16, y: i16) {
@@ -426,10 +402,104 @@ fn feed_barrier_motion(fixture: &mut NotifyFixture, time: u32, x: i16, y: i16) {
     event.event_y = y;
     event.raw_dx = i32::from(x - old_x);
     event.raw_dy = i32::from(y - old_y);
-    feed_core_pointer_event(fixture, &HostXidMap::new(), event);
+    feed_event(fixture, &HostXidMap::new(), event);
 }
 
-// ---- descriptions, fields and effects ---------------------------------------
+// ---- policies and traces ---------------------------------------------------------
+
+fn allow_all(f: &mut NotifyFixture) -> Calls {
+    f.install_policy(|_, _| Decision::Allow)
+}
+
+/// Denies the Receive calls to `client` that `when` selects, and allows the rest.
+fn deny_receive(
+    f: &mut NotifyFixture,
+    client: ClientId,
+    when: impl Fn(&RecordedExtensionCheck) -> bool + Send + Sync + 'static,
+) -> Calls {
+    f.install_policy(move |_, call| {
+        if call.hook == ExtensionHook::Receive && call.client == client && when(call) {
+            DENY
+        } else {
+            Decision::Allow
+        }
+    })
+}
+
+fn trace(name: &str, calls: &Calls) -> Vec<ExpectedReceive> {
+    receive_trace(name, "policy", &calls.lock().unwrap())
+}
+
+fn per_client(calls: &[ExpectedReceive]) -> BTreeMap<u32, Vec<ExpectedReceive>> {
+    let mut grouped: BTreeMap<u32, Vec<ExpectedReceive>> = BTreeMap::new();
+    for call in calls {
+        grouped.entry(call.client.0).or_default().push(call.clone());
+    }
+    grouped
+}
+
+/// One expected Receive call.
+fn call(
+    client: ClientId,
+    request: Option<RequestOpcodes>,
+    window: ResourceId,
+    event: EventDescription,
+) -> ExpectedReceive {
+    ExpectedReceive {
+        client,
+        request,
+        subject: EventSubject::Window(window),
+        events: vec![event],
+    }
+}
+
+/// Two calls for a pair of windows, `denied` first: each names its window's event.
+fn pair(
+    request: Option<RequestOpcodes>,
+    event: fn(ResourceId) -> EventDescription,
+    denied: (ClientId, ResourceId),
+    allowed: (ClientId, ResourceId),
+) -> Vec<ExpectedReceive> {
+    vec![
+        call(denied.0, request, denied.1, event(denied.1)),
+        call(allowed.0, request, allowed.1, event(allowed.1)),
+    ]
+}
+
+fn core_event(window: ResourceId) -> EventDescription {
+    EventDescription::core(if window == CROSS_PARENT { 8 } else { 7 })
+}
+
+fn xi2_crossing_event(window: ResourceId) -> EventDescription {
+    xi2_event(if window == CROSS_PARENT { 8 } else { 7 })
+}
+
+fn focus_out_in(window: ResourceId) -> EventDescription {
+    xi2_event(if window == FOCUS_WINDOW {
+        XI_FOCUS_OUT
+    } else {
+        XI_FOCUS_IN
+    })
+}
+
+fn xi1_focus_out_in(window: ResourceId) -> EventDescription {
+    xi1_focus_event(window != FOCUS_WINDOW)
+}
+
+fn xi2_event(evtype: u16) -> EventDescription {
+    EventDescription::extension(35, XI_MAJOR, evtype)
+}
+
+fn xi1_focus_event(focus_in: bool) -> EventDescription {
+    let offset = if focus_in {
+        XI_DEVICE_FOCUS_IN_OFFSET
+    } else {
+        XI_DEVICE_FOCUS_OUT_OFFSET
+    };
+    EventDescription::extension(XI_FIRST_EVENT + offset, XI_MAJOR, u16::from(offset))
+}
+
+// ---- descriptions, fields and effects ----------------------------------------------
 
 /// Core ConfigureNotify (type 22); every other frame is unchecked here.
 fn configure_describe(
@@ -457,37 +527,19 @@ fn xi2_describe(
 ) -> Option<EventDescription> {
     (frame[0] == 35 && frame[1] == XI_MAJOR).then(|| {
         let bytes: [u8; 2] = frame[8..10].try_into().expect("evtype bytes");
-        let evtype = match order {
+        xi2_event(match order {
             ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
             ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
-        };
-        xi2_event(evtype)
+        })
     })
 }
 
 /// XI1 events (the XI1 event range); the focus rows select no DeviceStateNotify.
 fn xi1_describe(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<EventDescription> {
-    let first = crate::server::XI_FIRST_EVENT;
+    let first = XI_FIRST_EVENT;
     (first..first + 20)
         .contains(&frame[0])
         .then(|| EventDescription::extension(frame[0], XI_MAJOR, u16::from(frame[0] - first)))
-}
-
-fn xi2_event(evtype: u16) -> EventDescription {
-    EventDescription::extension(35, XI_MAJOR, evtype)
-}
-
-fn xi1_focus_event(focus_in: bool) -> EventDescription {
-    let offset = if focus_in {
-        crate::xinput::XI_DEVICE_FOCUS_IN_OFFSET
-    } else {
-        crate::xinput::XI_DEVICE_FOCUS_OUT_OFFSET
-    };
-    EventDescription::extension(
-        crate::server::XI_FIRST_EVENT + offset,
-        XI_MAJOR,
-        u16::from(offset),
-    )
 }
 
 fn enc16(order: ClientByteOrder, value: u16) -> Vec<u8> {
@@ -502,15 +554,16 @@ fn enc32(order: ClientByteOrder, value: u32) -> Vec<u8> {
     bytes
 }
 
-fn resize_fields(order: ClientByteOrder) -> FieldPins {
+/// Root copies of R1–R4 carry the root's width and height.
+fn size_fields(order: ClientByteOrder, width: u16, height: u16) -> FieldPins {
     vec![
-        (EventDescription::core(22), 20, enc16(order, SCREEN_WIDTH)),
-        (EventDescription::core(22), 22, enc16(order, SCREEN_HEIGHT)),
+        (EventDescription::core(22), 20, enc16(order, width)),
+        (EventDescription::core(22), 22, enc16(order, height)),
     ]
 }
 
-/// Leave: detail NotifyInferior (2); Enter: detail NotifyAncestor (0). Mode is 0 and
-/// the focus flag of Enter is set.
+/// Core Leave (detail NotifyInferior 2) and Enter (detail NotifyAncestor 0): mode 0 and
+/// the focus flag of Enter.
 fn core_crossing_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
     vec![
         (EventDescription::core(8), 1, vec![2]),
@@ -521,7 +574,7 @@ fn core_crossing_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
     ]
 }
 
-/// XI2 Enter (7) and Leave (8) on the master pointer: mode, detail and the focus flag.
+/// XI2 Enter (7) and Leave (8): mode, detail and the focus flag.
 fn xi2_crossing_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
     vec![
         (xi2_event(8), 18, vec![0]),
@@ -561,42 +614,95 @@ fn focus_effects(f: &NotifyFixture) -> String {
     format!(
         "core {} keyboard {}",
         f.state.core_focus.raw,
-        crate::core_loop::xi1_focus::device_focus(&f.state, crate::xinput::DEVICEID_XTEST_KEYBOARD)
-            .focus,
+        device_focus(&f.state, XTEST_KEYBOARD).focus,
     )
 }
 
-// ---- rows: R1–R4 ConfigureNotify -------------------------------------------------
+fn barrier_effects(f: &NotifyFixture) -> String {
+    let barrier = &f.state.pointer_barriers[&BARRIER_XID];
+    format!(
+        "{} hit {} event {} release {}",
+        pointer_effects(f),
+        barrier.hit,
+        barrier.event_id,
+        barrier.release_event_id,
+    )
+}
 
-/// RRSetScreenSize with only the root selected: DENIED Substructure on the root (the
-/// parent copy of the overlay), ALLOWED Structure on the root (R2).
-fn resize_root_setup(f: &mut NotifyFixture) {
+// ---- rows: R1–R4 ConfigureNotify ---------------------------------------------------
+
+/// RRSetMonitor's root ConfigureNotify (800x600) to both root selectors. Both copies are
+/// on the root, so the event and window fields are pinned too.
+const R1_MONITOR_ROOT: Row = Row {
+    name: "R1 root ConfigureNotify from RRSetMonitor",
+    setup: |f| {
+        set_byte_orders(f);
+        rx!(f, DENIED)
+            .event_masks
+            .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
+        rx!(f, ALLOWED)
+            .event_masks
+            .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
+    },
+    drive: |f| {
+        let name = f.state.atoms.intern("PR4C_CONFIGURE_NOTIFY", false).0;
+        let mut body = Vec::with_capacity(28);
+        body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
+        body.extend_from_slice(&name.to_le_bytes());
+        body.extend_from_slice(&[0, 0]); // primary=false, automatic=false
+        body.extend_from_slice(&0_u16.to_le_bytes()); // no output ids
+        body.extend_from_slice(&0_i16.to_le_bytes());
+        body.extend_from_slice(&0_i16.to_le_bytes());
+        body.extend_from_slice(&100_u16.to_le_bytes());
+        body.extend_from_slice(&100_u16.to_le_bytes());
+        body.extend_from_slice(&100_u32.to_le_bytes());
+        body.extend_from_slice(&50_u32.to_le_bytes());
+        send(
+            f,
+            SENDER,
+            52,
+            128,
+            yserver_protocol::x11::randr::RR_SET_MONITOR,
+            &body,
+        );
+        assert_eq!(f.state.randr_client_monitors.len(), 1);
+        assert_eq!(f.state.randr_client_monitors[0].name, name);
+        assert!(f.drain(SENDER).is_empty());
+    },
+    expect: |_| {
+        let request = request_opcodes(128, yserver_protocol::x11::randr::RR_SET_MONITOR);
+        vec![
+            call(DENIED, request, ROOT_WINDOW, EventDescription::core(22)),
+            call(ALLOWED, request, ROOT_WINDOW, EventDescription::core(22)),
+        ]
+    },
+    order: Order::PerClient,
+    describe: configure_describe,
+    fields: |_, order| {
+        let mut pins = size_fields(order, 800, 600);
+        pins.push((EventDescription::core(22), 4, enc32(order, ROOT_WINDOW.0)));
+        pins.push((EventDescription::core(22), 8, enc32(order, ROOT_WINDOW.0)));
+        pins
+    },
+    effects: |f| format!("monitors {}", f.state.randr_client_monitors.len()),
+};
+
+/// RRSetScreenSize. The root gets the StructureNotify copy (R2, to both root selectors
+/// because DENIED selects both root bits) and the parent SubstructureNotify copy (R4,
+/// for the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED
+/// receives three copies, in that emitter order; ALLOWED receives R2.
+fn resize_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     f.state
         .resources
         .materialize_cow_resource(WindowHandle::from_raw_for_test(COMPOSITE_OVERLAY_WINDOW.0));
-    f.state
-        .clients
-        .get_mut(&ALLOWED.0)
-        .expect("receiver")
+    rx!(f, ALLOWED)
         .event_masks
         .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
-    f.state
-        .clients
-        .get_mut(&DENIED.0)
-        .expect("receiver")
+    rx!(f, DENIED)
         .event_masks
-        .insert(ROOT_WINDOW, SUBSTRUCTURE_NOTIFY);
-}
-
-/// The full resize: DENIED also selects StructureNotify on the overlay (R3), and a
-/// RandR and a Present screen-change selection on it (frames that are not checked).
-fn resize_full_setup(f: &mut NotifyFixture) {
-    resize_root_setup(f);
-    f.state
-        .clients
-        .get_mut(&DENIED.0)
-        .expect("receiver")
+        .insert(ROOT_WINDOW, STRUCTURE_NOTIFY | SUBSTRUCTURE_NOTIFY);
+    rx!(f, DENIED)
         .event_masks
         .insert(COMPOSITE_OVERLAY_WINDOW, STRUCTURE_NOTIFY);
     f.state.randr_select_masks.insert(
@@ -614,25 +720,20 @@ fn resize_full_setup(f: &mut NotifyFixture) {
 }
 
 fn resize_drive(f: &mut NotifyFixture) {
-    let mut body = Vec::with_capacity(20);
+    let mut body = Vec::with_capacity(16);
     body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
     body.extend_from_slice(&SCREEN_WIDTH.to_le_bytes());
     body.extend_from_slice(&SCREEN_HEIGHT.to_le_bytes());
     body.extend_from_slice(&340_u32.to_le_bytes());
     body.extend_from_slice(&254_u32.to_le_bytes());
-    let outcome = f
-        .request(
-            SENDER,
-            yserver_protocol::x11::SequenceNumber(41),
-            RequestHeader {
-                opcode: 128,
-                data: yserver_protocol::x11::randr::RR_SET_SCREEN_SIZE,
-                length_units: 5,
-            },
-            &body,
-        )
-        .expect("RRSetScreenSize through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
+    send(
+        f,
+        SENDER,
+        41,
+        128,
+        yserver_protocol::x11::randr::RR_SET_SCREEN_SIZE,
+        &body,
+    );
     assert_eq!(
         (f.state.randr.screen_width, f.state.randr.screen_height),
         (SCREEN_WIDTH, SCREEN_HEIGHT),
@@ -641,160 +742,42 @@ fn resize_drive(f: &mut NotifyFixture) {
     assert!(f.drain(SENDER).is_empty());
 }
 
-fn resize_root_expect() -> Vec<ExpectedReceive> {
-    let request = request_opcodes(128, yserver_protocol::x11::randr::RR_SET_SCREEN_SIZE);
-    [DENIED, ALLOWED]
-        .into_iter()
-        .map(|client| ExpectedReceive {
-            client,
-            request,
-            subject: EventSubject::Window(ROOT_WINDOW),
-            events: vec![EventDescription::core(22)],
-        })
-        .collect()
-}
-
-fn resize_full_expect() -> Vec<ExpectedReceive> {
-    let request = request_opcodes(128, yserver_protocol::x11::randr::RR_SET_SCREEN_SIZE);
-    let mut expected = vec![ExpectedReceive {
-        client: DENIED,
-        request,
-        subject: EventSubject::Window(COMPOSITE_OVERLAY_WINDOW),
-        events: vec![EventDescription::core(22)],
-    }];
-    expected.extend(resize_root_expect());
-    expected
-}
-
-/// R2: the root copy to the root selector and the parent copy of the overlay.
-const R2_SCREEN_ROOT: Row = Row {
-    name: "R2 ConfigureNotify on the root from a screen resize",
-    setup: resize_root_setup,
+const R234_SCREEN_RESIZE: Row = Row {
+    name: "R2+R3+R4 ConfigureNotify from a screen resize",
+    setup: resize_setup,
     drive: resize_drive,
-    expect: |_| resize_root_expect(),
-    order: Order::PerClient,
-    describe: configure_describe,
-    fields: |_, order| resize_fields(order),
-    effects: resize_effects,
-};
-
-/// R3 (the overlay's StructureNotify) and R4 (the root's SubstructureNotify) for DENIED,
-/// emitted in that order, and R2 for ALLOWED.
-const R34_SCREEN_OVERLAY_AND_PARENT: Row = Row {
-    name: "R3+R4 ConfigureNotify on the overlay and its parent from a screen resize",
-    setup: resize_full_setup,
-    drive: resize_drive,
-    expect: |_| resize_full_expect(),
-    order: Order::PerClient,
-    describe: configure_describe,
-    fields: |_, order| resize_fields(order),
-    effects: resize_effects,
-};
-
-fn monitor_request(f: &mut NotifyFixture) {
-    let name = f.state.atoms.intern("PR4C_CONFIGURE_NOTIFY", false).0;
-    let mut body = Vec::with_capacity(28);
-    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&name.to_le_bytes());
-    body.extend_from_slice(&[0, 0]); // primary=false, automatic=false
-    body.extend_from_slice(&0_u16.to_le_bytes()); // no output ids
-    body.extend_from_slice(&0_i16.to_le_bytes());
-    body.extend_from_slice(&0_i16.to_le_bytes());
-    body.extend_from_slice(&100_u16.to_le_bytes());
-    body.extend_from_slice(&100_u16.to_le_bytes());
-    body.extend_from_slice(&100_u32.to_le_bytes());
-    body.extend_from_slice(&50_u32.to_le_bytes());
-    let outcome = f
-        .request(
-            SENDER,
-            yserver_protocol::x11::SequenceNumber(52),
-            RequestHeader {
-                opcode: 128,
-                data: yserver_protocol::x11::randr::RR_SET_MONITOR,
-                length_units: 8,
-            },
-            &body,
-        )
-        .expect("RRSetMonitor through process_request");
-    assert!(matches!(outcome, RequestOutcome::Handled));
-    assert_eq!(f.state.randr_client_monitors.len(), 1);
-    assert_eq!(f.state.randr_client_monitors[0].name, name);
-    assert!(f.drain(SENDER).is_empty());
-}
-
-/// R1: RRSetMonitor's root ConfigureNotify (800x600), to both root selectors.
-const R1_MONITOR_ROOT: Row = Row {
-    name: "R1 root ConfigureNotify from RRSetMonitor",
-    setup: |f| {
-        set_byte_orders(f);
-        for client in [DENIED, ALLOWED] {
-            f.state
-                .clients
-                .get_mut(&client.0)
-                .expect("receiver")
-                .event_masks
-                .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
-        }
-    },
-    drive: monitor_request,
     expect: |_| {
-        let request = request_opcodes(128, yserver_protocol::x11::randr::RR_SET_MONITOR);
-        [DENIED, ALLOWED]
-            .into_iter()
-            .map(|client| ExpectedReceive {
-                client,
-                request,
-                subject: EventSubject::Window(ROOT_WINDOW),
-                events: vec![EventDescription::core(22)],
-            })
-            .collect()
-    },
-    order: Order::PerClient,
-    describe: configure_describe,
-    fields: |_, order| {
+        let request = request_opcodes(128, yserver_protocol::x11::randr::RR_SET_SCREEN_SIZE);
         vec![
-            (EventDescription::core(22), 20, enc16(order, 800)),
-            (EventDescription::core(22), 22, enc16(order, 600)),
+            call(DENIED, request, ROOT_WINDOW, EventDescription::core(22)),
+            call(
+                DENIED,
+                request,
+                COMPOSITE_OVERLAY_WINDOW,
+                EventDescription::core(22),
+            ),
+            call(DENIED, request, ROOT_WINDOW, EventDescription::core(22)),
+            call(ALLOWED, request, ROOT_WINDOW, EventDescription::core(22)),
         ]
     },
-    effects: |f| format!("monitors {}", f.state.randr_client_monitors.len()),
+    order: Order::PerClient,
+    describe: configure_describe,
+    fields: |_, order| size_fields(order, SCREEN_WIDTH, SCREEN_HEIGHT),
+    effects: resize_effects,
 };
 
-// ---- rows: C1 and C3 Enter/Leave, one window per receiver -------------------------
+// ---- rows: C1 and C3 Enter/Leave, one window per receiver -----------------------------
 
-/// The expected copies for a pair: each receiver gets the copy of the window it selects.
-fn crossing_expect(
-    entries: &[(ClientId, ResourceId)],
-    event: fn(ResourceId) -> EventDescription,
-) -> Vec<ExpectedReceive> {
-    entries
-        .iter()
-        .map(|&(client, window)| ExpectedReceive {
-            client,
-            request: None,
-            subject: EventSubject::Window(window),
-            events: vec![event(window)],
-        })
-        .collect()
-}
-
-fn core_event(window: ResourceId) -> EventDescription {
-    EventDescription::core(if window == CROSS_PARENT { 8 } else { 7 })
-}
-
-fn xi2_crossing_event(window: ResourceId) -> EventDescription {
-    xi2_event(if window == CROSS_PARENT { 8 } else { 7 })
-}
-
-/// C1: the Leave of the parent to DENIED and the Enter of the child to ALLOWED.
 const C1_CORE_OLD_WINDOW_DENIED: Row = Row {
     name: "C1 core Leave and Enter, DENIED selects the old window",
     setup: |f| select_core_crossings(f, CROSS_PARENT, CROSS_CHILD),
     drive: run_explicit_parent_child_crossings,
     expect: |_| {
-        crossing_expect(
-            &[(DENIED, CROSS_PARENT), (ALLOWED, CROSS_CHILD)],
+        pair(
+            None,
             core_event,
+            (DENIED, CROSS_PARENT),
+            (ALLOWED, CROSS_CHILD),
         )
     },
     order: Order::PerClient,
@@ -803,15 +786,16 @@ const C1_CORE_OLD_WINDOW_DENIED: Row = Row {
     effects: pointer_effects,
 };
 
-/// C1, the reverse: DENIED selects the new window, ALLOWED the old one.
 const C1_CORE_NEW_WINDOW_DENIED: Row = Row {
     name: "C1 core Enter and Leave, DENIED selects the new window",
     setup: |f| select_core_crossings(f, CROSS_CHILD, CROSS_PARENT),
     drive: run_explicit_parent_child_crossings,
     expect: |_| {
-        crossing_expect(
-            &[(ALLOWED, CROSS_PARENT), (DENIED, CROSS_CHILD)],
+        pair(
+            None,
             core_event,
+            (DENIED, CROSS_CHILD),
+            (ALLOWED, CROSS_PARENT),
         )
     },
     order: Order::PerClient,
@@ -820,15 +804,16 @@ const C1_CORE_NEW_WINDOW_DENIED: Row = Row {
     effects: pointer_effects,
 };
 
-/// C3: the same two directions, with XI2 Enter and Leave on the master pointer.
 const C3_XI2_OLD_WINDOW_DENIED: Row = Row {
     name: "C3 XI2 Leave and Enter, DENIED selects the old window",
     setup: |f| select_xi2_crossings(f, CROSS_PARENT, CROSS_CHILD),
     drive: run_explicit_parent_child_crossings,
     expect: |_| {
-        crossing_expect(
-            &[(DENIED, CROSS_PARENT), (ALLOWED, CROSS_CHILD)],
+        pair(
+            None,
             xi2_crossing_event,
+            (DENIED, CROSS_PARENT),
+            (ALLOWED, CROSS_CHILD),
         )
     },
     order: Order::PerClient,
@@ -842,9 +827,11 @@ const C3_XI2_NEW_WINDOW_DENIED: Row = Row {
     setup: |f| select_xi2_crossings(f, CROSS_CHILD, CROSS_PARENT),
     drive: run_explicit_parent_child_crossings,
     expect: |_| {
-        crossing_expect(
-            &[(ALLOWED, CROSS_PARENT), (DENIED, CROSS_CHILD)],
+        pair(
+            None,
             xi2_crossing_event,
+            (DENIED, CROSS_CHILD),
+            (ALLOWED, CROSS_PARENT),
         )
     },
     order: Order::PerClient,
@@ -853,10 +840,11 @@ const C3_XI2_NEW_WINDOW_DENIED: Row = Row {
     effects: pointer_effects,
 };
 
-// ---- rows: C5 XIGrabDevice and XIUngrabDevice -------------------------------------
+// ---- rows: C5 XIGrabDevice and XIUngrabDevice -----------------------------------------
 
-/// Pointer activation by DENIED's grab on the child: ROOT Leave-equivalent (8), the
-/// parent (7) and the child (7), NotifyGrab (mode 1).
+/// Pointer activation by DENIED's grab on the child: the root (8), the parent (7) and the
+/// child (7), all NotifyGrab (mode 1). The per-window details are in
+/// `receive_xi_pointer_grab_chain_details`.
 const C5_GRAB_POINTER: Row = Row {
     name: "C5 XIGrabDevice synthetic pointer notifications",
     setup: grab_setup,
@@ -864,23 +852,19 @@ const C5_GRAB_POINTER: Row = Row {
         xi_grab_device(
             f,
             DENIED,
-            crate::xinput::DEVICEID_MASTER_POINTER,
+            MASTER_POINTER,
             CROSS_CHILD,
             XI_GRAB_SEQUENCE,
-            xi_grab_event_mask(crate::xinput::DEVICEID_MASTER_POINTER),
+            xi_grab_event_mask(MASTER_POINTER),
         );
     },
     expect: |_| {
         let request = request_opcodes(XI_MAJOR, 51);
-        [(ROOT_WINDOW, 8), (CROSS_PARENT, 7), (CROSS_CHILD, 7)]
-            .into_iter()
-            .map(|(window, evtype)| ExpectedReceive {
-                client: DENIED,
-                request,
-                subject: EventSubject::Window(window),
-                events: vec![xi2_event(evtype)],
-            })
-            .collect()
+        vec![
+            call(DENIED, request, ROOT_WINDOW, xi2_event(8)),
+            call(DENIED, request, CROSS_PARENT, xi2_event(7)),
+            call(DENIED, request, CROSS_CHILD, xi2_event(7)),
+        ]
     },
     order: Order::PerClient,
     describe: xi2_describe,
@@ -896,31 +880,20 @@ const C5_UNGRAB_POINTER: Row = Row {
         xi_grab_device(
             f,
             DENIED,
-            crate::xinput::DEVICEID_MASTER_POINTER,
+            MASTER_POINTER,
             CROSS_CHILD,
             XI_GRAB_SEQUENCE,
-            xi_grab_event_mask(crate::xinput::DEVICEID_MASTER_POINTER),
+            xi_grab_event_mask(MASTER_POINTER),
         );
     },
-    drive: |f| {
-        xi_ungrab_device(
-            f,
-            DENIED,
-            crate::xinput::DEVICEID_MASTER_POINTER,
-            XI_UNGRAB_SEQUENCE,
-        );
-    },
+    drive: |f| xi_ungrab_device(f, MASTER_POINTER, XI_UNGRAB_SEQUENCE),
     expect: |_| {
         let request = request_opcodes(XI_MAJOR, 52);
-        [(CROSS_CHILD, 8), (CROSS_PARENT, 8), (ROOT_WINDOW, 7)]
-            .into_iter()
-            .map(|(window, evtype)| ExpectedReceive {
-                client: DENIED,
-                request,
-                subject: EventSubject::Window(window),
-                events: vec![xi2_event(evtype)],
-            })
-            .collect()
+        vec![
+            call(DENIED, request, CROSS_CHILD, xi2_event(8)),
+            call(DENIED, request, CROSS_PARENT, xi2_event(8)),
+            call(DENIED, request, ROOT_WINDOW, xi2_event(7)),
+        ]
     },
     order: Order::PerClient,
     describe: xi2_describe,
@@ -928,7 +901,7 @@ const C5_UNGRAB_POINTER: Row = Row {
     effects: pointer_effects,
 };
 
-// ---- rows: F1 and F2 focus, one window per receiver -------------------------------
+// ---- rows: F1 and F2 focus, one window per receiver ------------------------------------
 
 fn focus_windows(f: &mut NotifyFixture) {
     set_byte_orders(f);
@@ -942,38 +915,16 @@ fn xi2_focus_setup(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on: Res
     focus_windows(f);
     set_input_focus(f, FOCUS_WINDOW, 50);
     for (client, window) in [(DENIED, denied_on), (ALLOWED, allowed_on)] {
-        f.state
-            .clients
-            .get_mut(&client.0)
-            .expect("receiver")
-            .xi2_masks
-            .insert(
-                (window, crate::xinput::DEVICEID_MASTER_KEYBOARD),
-                (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT),
-            );
+        rx!(f, client).xi2_masks.insert(
+            (window, MASTER_KEYBOARD),
+            (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT),
+        );
     }
 }
 
 fn xi2_focus_drive(f: &mut NotifyFixture) {
     set_input_focus(f, FOCUS_OTHER, 51);
     assert_eq!(f.state.core_focus.raw, FOCUS_OTHER.0);
-}
-
-fn xi2_focus_expect(denied_on: ResourceId, allowed_on: ResourceId) -> Vec<ExpectedReceive> {
-    let request = request_opcodes(42, 0);
-    [(DENIED, denied_on), (ALLOWED, allowed_on)]
-        .into_iter()
-        .map(|(client, window)| ExpectedReceive {
-            client,
-            request,
-            subject: EventSubject::Window(window),
-            events: vec![xi2_event(if window == FOCUS_WINDOW {
-                XI_FOCUS_OUT
-            } else {
-                XI_FOCUS_IN
-            })],
-        })
-        .collect()
 }
 
 fn xi2_focus_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
@@ -985,12 +936,18 @@ fn xi2_focus_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
     ]
 }
 
-/// F1: DeviceFocusOut-equivalent (FocusOut on the old window) to DENIED.
 const F1_XI2_OLD_WINDOW_DENIED: Row = Row {
     name: "F1 XI2 FocusOut and FocusIn, DENIED selects the old window",
     setup: |f| xi2_focus_setup(f, FOCUS_WINDOW, FOCUS_OTHER),
     drive: xi2_focus_drive,
-    expect: |_| xi2_focus_expect(FOCUS_WINDOW, FOCUS_OTHER),
+    expect: |_| {
+        pair(
+            request_opcodes(42, 0),
+            focus_out_in,
+            (DENIED, FOCUS_WINDOW),
+            (ALLOWED, FOCUS_OTHER),
+        )
+    },
     order: Order::PerClient,
     describe: xi2_describe,
     fields: xi2_focus_fields,
@@ -1001,28 +958,32 @@ const F1_XI2_NEW_WINDOW_DENIED: Row = Row {
     name: "F1 XI2 FocusIn and FocusOut, DENIED selects the new window",
     setup: |f| xi2_focus_setup(f, FOCUS_OTHER, FOCUS_WINDOW),
     drive: xi2_focus_drive,
-    expect: |_| xi2_focus_expect(FOCUS_OTHER, FOCUS_WINDOW),
+    expect: |_| {
+        pair(
+            request_opcodes(42, 0),
+            focus_out_in,
+            (DENIED, FOCUS_OTHER),
+            (ALLOWED, FOCUS_WINDOW),
+        )
+    },
     order: Order::PerClient,
     describe: xi2_describe,
     fields: xi2_focus_fields,
     effects: focus_effects,
 };
 
-/// F2: XI1 keyboard focus moves (SetDeviceFocus). The receivers select only the focus
+/// XI1 keyboard focus move (SetDeviceFocus). The receivers select only the focus
 /// classes, not DeviceStateNotify, so the state batch stays out of these rows.
 fn xi1_focus_setup(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on: ResourceId) {
     focus_windows(f);
-    let keyboard = crate::xinput::DEVICEID_XTEST_KEYBOARD;
+    let keyboard = XTEST_KEYBOARD;
     set_device_focus(f, FOCUS_WINDOW, keyboard, 60);
-    let focus_in = (u32::from(keyboard) << 8)
-        | u32::from(crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_FOCUS_IN_OFFSET);
-    let focus_out = (u32::from(keyboard) << 8)
-        | u32::from(crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_FOCUS_OUT_OFFSET);
+    let focus_in =
+        (u32::from(keyboard) << 8) | u32::from(XI_FIRST_EVENT + XI_DEVICE_FOCUS_IN_OFFSET);
+    let focus_out =
+        (u32::from(keyboard) << 8) | u32::from(XI_FIRST_EVENT + XI_DEVICE_FOCUS_OUT_OFFSET);
     for (client, window) in [(DENIED, denied_on), (ALLOWED, allowed_on)] {
-        f.state
-            .clients
-            .get_mut(&client.0)
-            .expect("receiver")
+        rx!(f, client)
             .xi1_window_event_classes
             .entry(window)
             .or_default()
@@ -1031,32 +992,18 @@ fn xi1_focus_setup(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on: Res
 }
 
 fn xi1_focus_drive(f: &mut NotifyFixture) {
-    let keyboard = crate::xinput::DEVICEID_XTEST_KEYBOARD;
+    let keyboard = XTEST_KEYBOARD;
     set_device_focus(f, FOCUS_OTHER, keyboard, 61);
-    assert_eq!(
-        crate::core_loop::xi1_focus::device_focus(&f.state, keyboard).focus,
-        FOCUS_OTHER.0
-    );
-}
-
-fn xi1_focus_expect(denied_on: ResourceId, allowed_on: ResourceId) -> Vec<ExpectedReceive> {
-    let request = request_opcodes(XI_MAJOR, 21);
-    [(DENIED, denied_on), (ALLOWED, allowed_on)]
-        .into_iter()
-        .map(|(client, window)| ExpectedReceive {
-            client,
-            request,
-            subject: EventSubject::Window(window),
-            events: vec![xi1_focus_event(window != FOCUS_WINDOW)],
-        })
-        .collect()
+    assert_eq!(device_focus(&f.state, keyboard).focus, FOCUS_OTHER.0);
 }
 
 fn xi1_focus_fields(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
-    let keyboard = crate::xinput::DEVICEID_XTEST_KEYBOARD as u8;
+    let keyboard = XTEST_KEYBOARD as u8;
     vec![
         (xi1_focus_event(false), 1, vec![3]),
         (xi1_focus_event(true), 1, vec![3]),
+        (xi1_focus_event(false), 12, vec![0]),
+        (xi1_focus_event(true), 12, vec![0]),
         (xi1_focus_event(false), 13, vec![keyboard]),
         (xi1_focus_event(true), 13, vec![keyboard]),
     ]
@@ -1066,7 +1013,14 @@ const F2_XI1_OLD_WINDOW_DENIED: Row = Row {
     name: "F2 XI1 DeviceFocusOut and DeviceFocusIn, DENIED selects the old window",
     setup: |f| xi1_focus_setup(f, FOCUS_WINDOW, FOCUS_OTHER),
     drive: xi1_focus_drive,
-    expect: |_| xi1_focus_expect(FOCUS_WINDOW, FOCUS_OTHER),
+    expect: |_| {
+        pair(
+            request_opcodes(XI_MAJOR, 21),
+            xi1_focus_out_in,
+            (DENIED, FOCUS_WINDOW),
+            (ALLOWED, FOCUS_OTHER),
+        )
+    },
     order: Order::PerClient,
     describe: xi1_describe,
     fields: xi1_focus_fields,
@@ -1077,25 +1031,31 @@ const F2_XI1_NEW_WINDOW_DENIED: Row = Row {
     name: "F2 XI1 DeviceFocusIn and DeviceFocusOut, DENIED selects the new window",
     setup: |f| xi1_focus_setup(f, FOCUS_OTHER, FOCUS_WINDOW),
     drive: xi1_focus_drive,
-    expect: |_| xi1_focus_expect(FOCUS_OTHER, FOCUS_WINDOW),
+    expect: |_| {
+        pair(
+            request_opcodes(XI_MAJOR, 21),
+            xi1_focus_out_in,
+            (DENIED, FOCUS_OTHER),
+            (ALLOWED, FOCUS_WINDOW),
+        )
+    },
     order: Order::PerClient,
     describe: xi1_describe,
     fields: xi1_focus_fields,
     effects: focus_effects,
 };
 
-// ---- rows: B1 barrier selectors ----------------------------------------------------
+// ---- rows: B1 barrier selectors ---------------------------------------------------------
 
 fn barrier_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     create_window(f, BARRIER_WINDOW, ROOT_WINDOW, (0, 0, 10, 10));
     for client in [DENIED, ALLOWED] {
-        let state = f.state.clients.get_mut(&client.0).expect("receiver");
+        let state = rx!(f, client);
         state.event_masks.insert(ROOT_WINDOW, POINTER_MOTION_MASK);
-        state.xi2_masks.insert(
-            (BARRIER_WINDOW, crate::xinput::DEVICEID_MASTER_POINTER),
-            BARRIER_EVENT_MASK,
-        );
+        state
+            .xi2_masks
+            .insert((BARRIER_WINDOW, MASTER_POINTER), BARRIER_EVENT_MASK);
     }
     f.state.pointer_barriers.insert(
         BARRIER_XID,
@@ -1128,17 +1088,6 @@ fn barrier_drive(f: &mut NotifyFixture) {
     assert!(!f.state.pointer_barriers[&BARRIER_XID].hit);
 }
 
-fn barrier_effects(f: &NotifyFixture) -> String {
-    let barrier = &f.state.pointer_barriers[&BARRIER_XID];
-    format!(
-        "{} hit {} event {} release {}",
-        pointer_effects(f),
-        barrier.hit,
-        barrier.event_id,
-        barrier.release_event_id,
-    )
-}
-
 const B1_BARRIER_SELECTORS: Row = Row {
     name: "B1 BarrierHit and BarrierLeave to the barrier selectors",
     setup: barrier_setup,
@@ -1147,12 +1096,7 @@ const B1_BARRIER_SELECTORS: Row = Row {
         [DENIED, ALLOWED]
             .into_iter()
             .flat_map(|client| {
-                [25, 26].map(|evtype| ExpectedReceive {
-                    client,
-                    request: None,
-                    subject: EventSubject::Window(BARRIER_WINDOW),
-                    events: vec![xi2_event(evtype)],
-                })
+                [25, 26].map(|evtype| call(client, None, BARRIER_WINDOW, xi2_event(evtype)))
             })
             .collect()
     },
@@ -1173,12 +1117,11 @@ const B1_BARRIER_SELECTORS: Row = Row {
     effects: barrier_effects,
 };
 
-// ---- the rows -----------------------------------------------------------------------
+// ---- the rows ---------------------------------------------------------------------------
 
 const ROWS: &[Row] = &[
     R1_MONITOR_ROOT,
-    R2_SCREEN_ROOT,
-    R34_SCREEN_OVERLAY_AND_PARENT,
+    R234_SCREEN_RESIZE,
     C1_CORE_OLD_WINDOW_DENIED,
     C1_CORE_NEW_WINDOW_DENIED,
     C3_XI2_OLD_WINDOW_DENIED,
@@ -1199,210 +1142,200 @@ fn receive_crossing_sites() {
     }
 }
 
-// ---- focused -----------------------------------------------------------------------
+// ---- focused ----------------------------------------------------------------------------
 
-/// Calls grouped by client, in call order within each client.
-fn per_client(calls: &[ExpectedReceive]) -> BTreeMap<u32, Vec<ExpectedReceive>> {
-    let mut grouped: BTreeMap<u32, Vec<ExpectedReceive>> = BTreeMap::new();
-    for call in calls {
-        grouped.entry(call.client.0).or_default().push(call.clone());
-    }
-    grouped
-}
-
-/// The window an XI2 or core crossing frame reports (the event window).
-fn event_window(frame: &[u8], order: ClientByteOrder) -> u32 {
-    let bytes: [u8; 4] = if frame[0] == 35 {
-        frame[24..28].try_into().expect("window bytes")
-    } else {
-        frame[4..8].try_into().expect("window bytes")
-    };
+/// The window a frame reports: a core crossing's event window (offset 12), or an XI2
+/// event's (offset 24), in the receiver's byte order.
+fn frame_window(frame: &[u8], order: ClientByteOrder) -> u32 {
+    let at = if frame[0] == 35 { 24 } else { 12 };
+    let bytes: [u8; 4] = frame[at..at + 4].try_into().expect("window bytes");
     match order {
         ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
         ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
     }
 }
 
-/// Core GrabPointer on the parent. The chain is the child's Leave then the parent's
-/// Enter, per receiver. Denying the child Leave drops only that frame, and the grab stays.
+/// (type, window, detail, mode) of every core crossing frame of `bytes`.
+fn core_details(bytes: &[u8], order: ClientByteOrder) -> Vec<(u8, u32, u8, u8)> {
+    split_frames(bytes, order)
+        .into_iter()
+        .filter(|frame| matches!(frame[0], 7 | 8))
+        .map(|frame| (frame[0], frame_window(frame, order), frame[1], frame[30]))
+        .collect()
+}
+
+/// Core and XI2 GrabPointer on the parent, then UngrabPointer, with the grab's child
+/// link denied. Each phase's trace is checked per client; the denied link drops only its
+/// own frame; the mode is 1 for the grab and 2 for the ungrab; the grab state follows.
 #[test]
-fn receive_core_grab_chain_drops_only_the_denied_leave() {
-    let run = |deny_child_leave: bool| {
-        let mut f = new_fixture();
-        select_core_on_both(&mut f);
-        f.state.pointer_root = (CROSS_X, CROSS_Y);
-        f.state.master_sprite_root = (CROSS_X, CROSS_Y);
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
-        let calls = f.install_policy(move |_, call| {
-            if deny_child_leave
-                && call.hook == ExtensionHook::Receive
-                && call.client == DENIED
-                && call.receive == Some(EventSubject::Window(CROSS_CHILD))
-            {
-                DENY
+fn receive_pointer_grab_chains_drop_only_the_denied_link() {
+    for xi2 in [false, true] {
+        let run = |deny: bool| {
+            let mut f = new_fixture();
+            if xi2 {
+                grab_setup(&mut f);
+                f.state.pointer_root = (CROSS_X, CROSS_Y);
+                f.state.master_sprite_root = (CROSS_X, CROSS_Y);
+                for client in [DENIED, ALLOWED] {
+                    for window in [CROSS_PARENT, CROSS_CHILD] {
+                        rx!(f, client)
+                            .xi2_masks
+                            .insert((window, MASTER_POINTER), XI2_ENTER_LEAVE_MASK);
+                    }
+                }
             } else {
-                Decision::Allow
+                select_core_on_both(&mut f);
+                f.state.pointer_root = (CROSS_X, CROSS_Y);
+                f.state.master_sprite_root = (CROSS_X, CROSS_Y);
             }
-        });
-        grab_pointer(&mut f, SENDER, false, CROSS_PARENT, 0, GRAB_SEQUENCE);
+            drain_all(&mut f);
+            let grab_request = request_opcodes(26, 0);
+            let calls = if deny {
+                deny_receive(&mut f, DENIED, move |c| {
+                    c.receive == Some(EventSubject::Window(CROSS_CHILD))
+                        && c.request == grab_request
+                })
+            } else {
+                allow_all(&mut f)
+            };
+            grab_pointer(&mut f, SENDER, false, CROSS_PARENT, 0, GRAB_SEQUENCE);
+            assert_eq!(
+                f.state.active_pointer_grab.map(|grab| grab.grab_window),
+                Some(CROSS_PARENT)
+            );
+            let grab_trace = trace("grab chain", &calls);
+            let grab_streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+            ungrab_pointer(&mut f, UNGRAB_SEQUENCE);
+            assert!(
+                f.state.active_pointer_grab.is_none(),
+                "UngrabPointer releases the grab"
+            );
+            let all = trace("ungrab chain", &calls);
+            let ungrab_trace = all[grab_trace.len()..].to_vec();
+            let ungrab_streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+            (f, grab_trace, grab_streams, ungrab_trace, ungrab_streams)
+        };
+        let (_, allow_grab_trace, allow_grab, allow_ungrab_trace, allow_ungrab) = run(false);
+        let (denied_f, denied_grab_trace, denied_grab, denied_ungrab_trace, denied_ungrab) =
+            run(true);
+
+        let event = |evtype: u16| {
+            if xi2 {
+                xi2_event(evtype)
+            } else {
+                EventDescription::core(evtype as u8)
+            }
+        };
+        let grab_req = request_opcodes(26, 0);
+        let ungrab_req = request_opcodes(27, 0);
+        let grab_want: Vec<ExpectedReceive> = [DENIED, ALLOWED]
+            .into_iter()
+            .flat_map(|client| {
+                [
+                    call(client, grab_req, CROSS_CHILD, event(8)),
+                    call(client, grab_req, CROSS_PARENT, event(7)),
+                ]
+            })
+            .collect();
+        let ungrab_want: Vec<ExpectedReceive> = [DENIED, ALLOWED]
+            .into_iter()
+            .flat_map(|client| {
+                [
+                    call(client, ungrab_req, CROSS_PARENT, event(8)),
+                    call(client, ungrab_req, CROSS_CHILD, event(7)),
+                ]
+            })
+            .collect();
         assert_eq!(
-            f.state.active_pointer_grab.map(|grab| grab.grab_window),
-            Some(CROSS_PARENT),
-            "the grab is active after its denied link"
+            per_client(&allow_grab_trace),
+            per_client(&grab_want),
+            "xi2={xi2}: grab chain order"
         );
-        let trace = receive_trace("core grab chain", "policy", &calls.lock().unwrap());
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
-    };
-    let (_, allow_trace, allow_streams) = run(false);
-    let (denied_f, denied_trace, denied_streams) = run(true);
+        assert_eq!(
+            per_client(&denied_grab_trace),
+            per_client(&grab_want),
+            "xi2={xi2}: every grab link is checked"
+        );
+        assert_eq!(
+            per_client(&allow_ungrab_trace),
+            per_client(&ungrab_want),
+            "xi2={xi2}: ungrab chain order"
+        );
+        assert_eq!(
+            per_client(&denied_ungrab_trace),
+            per_client(&ungrab_want),
+            "xi2={xi2}: ungrab links are not denied"
+        );
 
-    let request = request_opcodes(26, 0);
-    let expected: Vec<ExpectedReceive> = [DENIED, ALLOWED]
-        .into_iter()
-        .flat_map(|client| {
-            [(CROSS_CHILD, 8), (CROSS_PARENT, 7)].map(|(window, evtype)| ExpectedReceive {
-                client,
-                request,
-                subject: EventSubject::Window(window),
-                events: vec![EventDescription::core(evtype)],
-            })
-        })
-        .collect();
-    assert_eq!(
-        per_client(&allow_trace),
-        per_client(&expected),
-        "chain order per client"
-    );
-    assert_eq!(
-        per_client(&denied_trace),
-        per_client(&expected),
-        "every link is checked"
-    );
-
-    let order = denied_f.state.clients[&DENIED.0].byte_order;
-    let (_, allow_denied_bytes) = &allow_streams[0];
-    let want: Vec<u8> = split_frames(allow_denied_bytes, order)
-        .into_iter()
-        .filter(|frame| frame[0] != 8)
-        .flatten()
-        .copied()
-        .collect();
-    assert_eq!(
-        denied_streams[0].1, want,
-        "DENIED loses only the child Leave"
-    );
-    assert_eq!(
-        denied_streams[1].1, allow_streams[1].1,
-        "ALLOWED keeps its whole chain"
-    );
-}
-
-/// XI2 pointer grab chain (GrabPointer on the parent, XI2 selections): denying the
-/// child's frames drops those frames and nothing else.
-#[test]
-fn receive_xi2_grab_chain_drops_only_the_denied_child_frames() {
-    let run = |deny_child: bool| {
-        let mut f = new_fixture();
-        grab_setup(&mut f);
-        f.state.pointer_root = (CROSS_X, CROSS_Y);
-        f.state.master_sprite_root = (CROSS_X, CROSS_Y);
-        for client in [DENIED, ALLOWED] {
-            let state = f.state.clients.get_mut(&client.0).expect("receiver");
-            for window in [CROSS_PARENT, CROSS_CHILD] {
-                state.xi2_masks.insert(
-                    (window, crate::xinput::DEVICEID_MASTER_POINTER),
-                    XI2_ENTER_LEAVE_MASK,
-                );
-            }
-        }
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
-        let calls = f.install_policy(move |_, call| {
-            if deny_child
-                && call.hook == ExtensionHook::Receive
-                && call.client == DENIED
-                && call.receive == Some(EventSubject::Window(CROSS_CHILD))
+        // The mode of every frame: NotifyGrab (1) for the grab, NotifyUngrab (2) for the ungrab.
+        let order = ClientByteOrder::BigEndian;
+        for stream in [&allow_grab[0], &denied_grab[0]] {
+            for frame in split_frames(stream, order)
+                .into_iter()
+                .filter(|f| matches!(f[0], 7 | 8) || f[0] == 35)
             {
-                DENY
-            } else {
-                Decision::Allow
+                let mode = if frame[0] == 35 { frame[18] } else { frame[30] };
+                assert_eq!(mode, 1, "xi2={xi2}: NotifyGrab mode");
             }
-        });
-        grab_pointer(&mut f, SENDER, false, CROSS_PARENT, 0, GRAB_SEQUENCE);
-        let trace = receive_trace("xi2 grab chain", "policy", &calls.lock().unwrap());
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
-    };
-    let (_, allow_trace, allow_streams) = run(false);
-    let (denied_f, denied_trace, denied_streams) = run(true);
+        }
+        for stream in [&allow_ungrab[0], &denied_ungrab[0]] {
+            for frame in split_frames(stream, order)
+                .into_iter()
+                .filter(|f| matches!(f[0], 7 | 8) || f[0] == 35)
+            {
+                let mode = if frame[0] == 35 { frame[18] } else { frame[30] };
+                assert_eq!(mode, 2, "xi2={xi2}: NotifyUngrab mode");
+            }
+        }
 
-    let request = request_opcodes(26, 0);
-    let expected: Vec<ExpectedReceive> = [DENIED, ALLOWED]
-        .into_iter()
-        .flat_map(|client| {
-            [(CROSS_CHILD, 8), (CROSS_PARENT, 7)].map(|(window, evtype)| ExpectedReceive {
-                client,
-                request,
-                subject: EventSubject::Window(window),
-                events: vec![xi2_event(evtype)],
-            })
-        })
-        .collect();
-    assert_eq!(
-        per_client(&allow_trace),
-        per_client(&expected),
-        "XI2 chain order per client"
-    );
-    assert_eq!(
-        per_client(&denied_trace),
-        per_client(&expected),
-        "every link is checked"
-    );
+        // The denied link (the child's Leave of the grab) is the only frame DENIED loses.
+        let want: Vec<u8> = split_frames(&allow_grab[0], order)
+            .into_iter()
+            .filter(|frame| frame_window(frame, order) != CROSS_CHILD.0)
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(
+            denied_grab[0], want,
+            "xi2={xi2}: DENIED loses only its child frame of the grab"
+        );
+        assert_eq!(
+            denied_grab[1], allow_grab[1],
+            "xi2={xi2}: ALLOWED keeps its whole grab chain"
+        );
+        assert_eq!(
+            denied_ungrab, allow_ungrab,
+            "xi2={xi2}: the ungrab reaches both clients unchanged"
+        );
+        assert!(denied_f.state.active_pointer_grab.is_none());
 
-    let order = denied_f.state.clients[&DENIED.0].byte_order;
-    let want: Vec<u8> = split_frames(&allow_streams[0].1, order)
-        .into_iter()
-        .filter(|frame| event_window(frame, order) != CROSS_CHILD.0)
-        .flatten()
-        .copied()
-        .collect();
-    assert!(
-        !want.is_empty(),
-        "the parent frame remains in the allow-all stream"
-    );
-    assert_eq!(
-        denied_streams[0].1, want,
-        "DENIED loses only its child frames"
-    );
-    assert_eq!(
-        denied_streams[1].1, allow_streams[1].1,
-        "ALLOWED keeps its whole chain"
-    );
+        if !xi2 {
+            // Core details: Leave of the child (detail 0), Enter of the parent (detail 2).
+            assert_eq!(
+                core_details(&allow_grab[0], order),
+                vec![(8, CROSS_CHILD.0, 0, 1), (7, CROSS_PARENT.0, 2, 1)],
+                "core grab frames: window, detail and mode"
+            );
+            assert_eq!(
+                core_details(&allow_ungrab[0], order),
+                vec![(8, CROSS_PARENT.0, 2, 2), (7, CROSS_CHILD.0, 0, 2)],
+                "core ungrab frames: window, detail and mode"
+            );
+        }
+    }
 }
 
-/// C1 grabbed leg: the grab owner is the only Receive call, and its denial leaves no frame
-/// for the owner and no fallback copy for the selectors; the grab stays active.
+/// C1 grabbed leg: the grab owner's copy is the only Receive call, and its denial leaves no
+/// frame for the owner and no fallback copy for the selectors; the grab stays active.
 #[test]
 fn receive_core_grabbed_crossing_owner_denied() {
     let run = |deny_owner: bool| {
         let mut f = new_fixture();
         select_core_on_both(&mut f);
-        *f.state
-            .clients
-            .get_mut(&DENIED.0)
-            .expect("owner")
-            .event_masks
-            .entry(CROSS_CHILD)
-            .or_default() |= BUTTON_PRESS_MASK;
+        *rx!(f, DENIED).event_masks.entry(CROSS_CHILD).or_default() |= BUTTON_PRESS_MASK;
         f.state.pointer_root = (CROSS_X, CROSS_Y);
         f.state.master_sprite_root = (CROSS_X, CROSS_Y);
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
+        drain_all(&mut f);
         grab_pointer(
             &mut f,
             DENIED,
@@ -1411,45 +1344,29 @@ fn receive_core_grabbed_crossing_owner_denied() {
             BUTTON_PRESS_MASK as u16,
             GRAB_SEQUENCE,
         );
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
-        let calls = f.install_policy(move |_, call| {
-            if deny_owner
-                && call.hook == ExtensionHook::Receive
-                && call.client == DENIED
-                && call.receive == Some(EventSubject::Window(CROSS_CHILD))
-            {
-                DENY
-            } else {
-                Decision::Allow
-            }
-        });
-        feed_core_pointer_event(
+        drain_all(&mut f);
+        let calls = if deny_owner {
+            deny_receive(&mut f, DENIED, |c| {
+                c.receive == Some(EventSubject::Window(CROSS_CHILD))
+            })
+        } else {
+            allow_all(&mut f)
+        };
+        feed(
             &mut f,
-            &crossing_xid_map(),
-            core_pointer_event(
-                PointerEventKind::EnterNotify,
-                CROSS_CHILD_XID,
-                0,
-                0x2468,
-                CROSS_X,
-                CROSS_Y,
-            ),
+            PointerEventKind::EnterNotify,
+            CROSS_CHILD_XID,
+            0,
+            0x2468,
         );
-        let trace = receive_trace("grabbed crossing", "policy", &calls.lock().unwrap());
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
+        let calls_seen = trace("grabbed crossing", &calls);
+        let streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+        (f, calls_seen, streams)
     };
     let (allow_f, allow_trace, allow_streams) = run(false);
     let (denied_f, denied_trace, denied_streams) = run(true);
 
-    let owner_copy = ExpectedReceive {
-        client: DENIED,
-        request: None,
-        subject: EventSubject::Window(CROSS_CHILD),
-        events: vec![EventDescription::core(7)],
-    };
+    let owner_copy = call(DENIED, None, CROSS_CHILD, EventDescription::core(7));
     assert_eq!(
         allow_trace,
         vec![owner_copy.clone()],
@@ -1461,22 +1378,19 @@ fn receive_core_grabbed_crossing_owner_denied() {
         "the denial is on that check"
     );
     assert_eq!(
-        allow_streams[0].1.len(),
+        allow_streams[0].len(),
         32,
         "allow-all delivers the Enter to the owner"
     );
     assert!(
-        allow_streams[1].1.is_empty(),
+        allow_streams[1].is_empty(),
         "the selector gets no copy with allow-all"
     );
     assert!(
-        denied_streams[0].1.is_empty(),
+        denied_streams[0].is_empty(),
         "the denied owner gets no frame"
     );
-    assert!(
-        denied_streams[1].1.is_empty(),
-        "no fallback to the selector"
-    );
+    assert!(denied_streams[1].is_empty(), "no fallback to the selector");
     assert_eq!(
         denied_f
             .state
@@ -1490,71 +1404,58 @@ fn receive_core_grabbed_crossing_owner_denied() {
     );
 }
 
-/// XI2 copy denied while the same client selects core Enter on the window: no form
-/// reaches it, and a second XI2-only client still gets its frame.
+/// XI2 copy denied while the same client selects core Enter on the window: no form reaches
+/// it, and a second XI2-only client still gets its frame.
 #[test]
 fn receive_xi2_crossing_denial_keeps_core_dedup() {
     let run = |deny_xi2: bool| {
         let mut f = new_fixture();
         crossing_windows(&mut f);
-        {
-            let denied = f.state.clients.get_mut(&DENIED.0).expect("receiver");
-            denied.event_masks.insert(CROSS_CHILD, ENTER_LEAVE_MASK);
-            denied.xi2_masks.insert(
-                (CROSS_CHILD, crate::xinput::DEVICEID_MASTER_POINTER),
-                XI2_ENTER_LEAVE_MASK,
-            );
-        }
-        f.state
-            .clients
-            .get_mut(&ALLOWED.0)
-            .expect("receiver")
+        rx!(f, DENIED)
+            .event_masks
+            .insert(CROSS_CHILD, ENTER_LEAVE_MASK);
+        rx!(f, DENIED)
             .xi2_masks
-            .insert(
-                (CROSS_CHILD, crate::xinput::DEVICEID_MASTER_POINTER),
-                XI2_ENTER_LEAVE_MASK,
-            );
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
+            .insert((CROSS_CHILD, MASTER_POINTER), XI2_ENTER_LEAVE_MASK);
+        rx!(f, ALLOWED)
+            .xi2_masks
+            .insert((CROSS_CHILD, MASTER_POINTER), XI2_ENTER_LEAVE_MASK);
+        drain_all(&mut f);
         let xi2_enter = vec![xi2_event(7)];
-        let calls = f.install_policy(move |_, call| {
-            if deny_xi2
-                && call.hook == ExtensionHook::Receive
-                && call.client == DENIED
-                && call.events.as_ref() == Some(&xi2_enter)
-            {
-                DENY
-            } else {
-                Decision::Allow
-            }
-        });
-        feed_core_pointer_event(
+        let calls = if deny_xi2 {
+            f.install_policy(move |_, call| {
+                if call.hook == ExtensionHook::Receive
+                    && call.client == DENIED
+                    && call.events.as_ref() == Some(&xi2_enter)
+                {
+                    DENY
+                } else {
+                    Decision::Allow
+                }
+            })
+        } else {
+            allow_all(&mut f)
+        };
+        feed(
             &mut f,
-            &crossing_xid_map(),
-            core_pointer_event(
-                PointerEventKind::EnterNotify,
-                CROSS_CHILD_XID,
-                0,
-                0x2468,
-                CROSS_X,
-                CROSS_Y,
-            ),
+            PointerEventKind::EnterNotify,
+            CROSS_CHILD_XID,
+            0,
+            0x2468,
         );
-        let trace = receive_trace("xi2 dedup", "policy", &calls.lock().unwrap());
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
+        let seen = trace("xi2 dedup", &calls);
+        let streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+        (f, seen, streams)
     };
     let (_, allow_trace, allow_streams) = run(false);
     let (denied_f, denied_trace, denied_streams) = run(true);
 
-    let copy = |client| ExpectedReceive {
-        client,
-        request: None,
-        subject: EventSubject::Window(CROSS_CHILD),
-        events: vec![xi2_event(7)],
-    };
-    let both = [copy(DENIED), copy(ALLOWED)];
+    let both = pair(
+        None,
+        |_| xi2_event(7),
+        (DENIED, CROSS_CHILD),
+        (ALLOWED, CROSS_CHILD),
+    );
     assert_eq!(
         per_client(&allow_trace),
         per_client(&both),
@@ -1562,16 +1463,16 @@ fn receive_xi2_crossing_denial_keeps_core_dedup() {
     );
     assert_eq!(per_client(&denied_trace), per_client(&both));
     assert_eq!(
-        allow_streams[0].1.len(),
+        allow_streams[0].len(),
         76,
         "DENIED gets one XI2 Enter and no core form"
     );
     assert!(
-        denied_streams[0].1.is_empty(),
+        denied_streams[0].is_empty(),
         "the denied XI2 copy leaves neither form"
     );
     assert_eq!(
-        denied_streams[1].1, allow_streams[1].1,
+        denied_streams[1], allow_streams[1],
         "the XI2-only client keeps its frame"
     );
     assert_eq!(denied_f.state.pointer_root, (CROSS_X, CROSS_Y));
@@ -1584,9 +1485,7 @@ fn receive_barrier_grab_owner_denial() {
     let run = |deny_owner: bool| {
         let mut f = new_fixture();
         barrier_setup(&mut f);
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
+        drain_all(&mut f);
         grab_pointer(
             &mut f,
             SENDER,
@@ -1596,34 +1495,24 @@ fn receive_barrier_grab_owner_denial() {
             GRAB_SEQUENCE,
         );
         f.drain(SENDER);
-        let hit = vec![xi2_event(25)];
-        let calls = f.install_policy(move |_, call| {
-            if deny_owner
-                && call.hook == ExtensionHook::Receive
-                && call.client == SENDER
-                && call.events.as_ref() == Some(&hit)
-            {
-                DENY
-            } else {
-                Decision::Allow
-            }
-        });
+        let calls = if deny_owner {
+            deny_receive(&mut f, SENDER, |c| {
+                c.events.as_deref() == Some(&[xi2_event(25)][..])
+            })
+        } else {
+            allow_all(&mut f)
+        };
         feed_barrier_motion(&mut f, 190, 95, 50);
         feed_barrier_motion(&mut f, 200, 110, 50);
         assert!(f.state.pointer_barriers[&BARRIER_XID].hit);
-        let trace = receive_trace("barrier owner", "policy", &calls.lock().unwrap());
-        let streams = [SENDER, DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
+        let seen = trace("barrier owner", &calls);
+        let streams = [SENDER, DENIED, ALLOWED].map(|client| f.drain(client));
+        (f, seen, streams)
     };
     let (allow_f, allow_trace, allow_streams) = run(false);
     let (denied_f, denied_trace, denied_streams) = run(true);
 
-    let owner_hit = ExpectedReceive {
-        client: SENDER,
-        request: None,
-        subject: EventSubject::Window(BARRIER_WINDOW),
-        events: vec![xi2_event(25)],
-    };
+    let owner_hit = call(SENDER, None, BARRIER_WINDOW, xi2_event(25));
     assert_eq!(allow_trace, vec![owner_hit.clone()]);
     assert_eq!(denied_trace, vec![owner_hit]);
     let has_hit = |bytes: &[u8], order| {
@@ -1633,16 +1522,20 @@ fn receive_barrier_grab_owner_denial() {
     };
     let order_of = |client: ClientId| denied_f.state.clients[&client.0].byte_order;
     assert!(
-        !has_hit(&denied_streams[1].1, order_of(DENIED)),
+        has_hit(&allow_streams[0], order_of(SENDER)),
+        "allow-all delivers it to the owner"
+    );
+    assert!(
+        !has_hit(&denied_streams[0], order_of(SENDER)),
+        "the owner loses its BarrierHit"
+    );
+    assert!(
+        !has_hit(&denied_streams[1], order_of(DENIED)),
         "DENIED gets no BarrierHit"
     );
     assert!(
-        !has_hit(&denied_streams[2].1, order_of(ALLOWED)),
+        !has_hit(&denied_streams[2], order_of(ALLOWED)),
         "ALLOWED gets no BarrierHit"
-    );
-    assert!(
-        has_hit(&allow_streams[0].1, order_of(SENDER)),
-        "allow-all delivers it to the owner"
     );
     assert_eq!(denied_f.state.pointer_root, allow_f.state.pointer_root);
     assert_eq!(
@@ -1662,70 +1555,64 @@ fn receive_barrier_grab_owner_denial() {
 }
 
 /// XI1 keyboard focus with DeviceStateNotify selected. DeviceFocusIn precedes the state
-/// batch, the batch is one check of every encoded description in order, and each part
-/// can be denied alone without touching the other.
+/// batch, the batch is one check of every encoded description in order, and each part can
+/// be denied alone without touching the other.
 #[test]
 fn receive_xi1_focus_and_state_batches_independent() {
-    let keyboard = crate::xinput::DEVICEID_XTEST_KEYBOARD;
+    let keyboard = XTEST_KEYBOARD;
     let focus = xi1_focus_event(true);
     let batch = vec![
         EventDescription::extension(
-            crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_STATE_NOTIFY_OFFSET,
+            XI_FIRST_EVENT + XI_DEVICE_STATE_NOTIFY_OFFSET,
             XI_MAJOR,
-            u16::from(crate::xinput::XI_DEVICE_STATE_NOTIFY_OFFSET),
+            u16::from(XI_DEVICE_STATE_NOTIFY_OFFSET),
         ),
         EventDescription::extension(
-            crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_STATE_NOTIFY_OFFSET,
+            XI_FIRST_EVENT + XI_DEVICE_KEY_STATE_NOTIFY_OFFSET,
             XI_MAJOR,
-            u16::from(crate::xinput::XI_DEVICE_KEY_STATE_NOTIFY_OFFSET),
+            u16::from(XI_DEVICE_KEY_STATE_NOTIFY_OFFSET),
         ),
     ];
     let run = |deny: Option<Vec<EventDescription>>| {
         let mut f = new_fixture();
         set_byte_orders(&mut f);
         create_window(&mut f, FOCUS_WINDOW, ROOT_WINDOW, (0, 0, 80, 60));
-        let focus_class = (u32::from(keyboard) << 8)
-            | u32::from(crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_FOCUS_IN_OFFSET);
-        let state_class = (u32::from(keyboard) << 8)
-            | u32::from(
-                crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_STATE_NOTIFY_OFFSET,
-            );
+        let focus_class =
+            (u32::from(keyboard) << 8) | u32::from(XI_FIRST_EVENT + XI_DEVICE_FOCUS_IN_OFFSET);
+        let state_class =
+            (u32::from(keyboard) << 8) | u32::from(XI_FIRST_EVENT + XI_DEVICE_STATE_NOTIFY_OFFSET);
         for client in [DENIED, ALLOWED] {
-            f.state
-                .clients
-                .get_mut(&client.0)
-                .expect("receiver")
+            rx!(f, client)
                 .xi1_window_event_classes
                 .entry(FOCUS_WINDOW)
                 .or_default()
                 .extend([focus_class, state_class]);
         }
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
-        let calls = f.install_policy(move |_, call| match &deny {
-            Some(events)
-                if call.hook == ExtensionHook::Receive
-                    && call.client == DENIED
-                    && call.events.as_ref() == Some(events) =>
-            {
-                DENY
+        drain_all(&mut f);
+        let calls = match &deny {
+            Some(events) => {
+                let events = events.clone();
+                f.install_policy(move |_, call| {
+                    if call.hook == ExtensionHook::Receive
+                        && call.client == DENIED
+                        && call.events.as_ref() == Some(&events)
+                    {
+                        DENY
+                    } else {
+                        Decision::Allow
+                    }
+                })
             }
-            _ => Decision::Allow,
-        });
+            None => allow_all(&mut f),
+        };
         set_device_focus(&mut f, FOCUS_WINDOW, keyboard, 61);
-        let trace = receive_trace("xi1 batches", "policy", &calls.lock().unwrap());
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        (f, trace, streams)
+        let seen = trace("xi1 batches", &calls);
+        let streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+        (f, seen, streams)
     };
     let expected = |client| {
         [
-            ExpectedReceive {
-                client,
-                request: request_opcodes(XI_MAJOR, 21),
-                subject: EventSubject::Window(FOCUS_WINDOW),
-                events: vec![focus],
-            },
+            call(client, request_opcodes(XI_MAJOR, 21), FOCUS_WINDOW, focus),
             ExpectedReceive {
                 client,
                 request: request_opcodes(XI_MAJOR, 21),
@@ -1744,42 +1631,33 @@ fn receive_xi1_focus_and_state_batches_independent() {
 
     for deny in [vec![focus], batch.clone()] {
         let deny_focus = deny.len() == 1;
-        let (f, trace, streams) = run(Some(deny));
-        assert_eq!(per_client(&trace), per_client(&both), "every check is made");
+        let (f, seen, streams) = run(Some(deny));
+        assert_eq!(per_client(&seen), per_client(&both), "every check is made");
         let order = f.state.clients[&DENIED.0].byte_order;
-        let kept: Vec<u8> = split_frames(&allow_streams[0].1, order)
+        let kept: Vec<u8> = split_frames(&allow_streams[0], order)
             .into_iter()
             .enumerate()
             .filter(|(index, _)| (*index == 0) != deny_focus)
             .flat_map(|(_, frame)| frame.iter().copied())
             .collect();
         assert_eq!(
-            streams[0].1, kept,
+            streams[0], kept,
             "only the denied part is missing from DENIED"
         );
-        assert_eq!(streams[1].1, allow_streams[1].1, "ALLOWED keeps both parts");
+        assert_eq!(streams[1], allow_streams[1], "ALLOWED keeps both parts");
     }
 }
 
-/// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client.
-/// The old window's FocusOut precedes the new window's FocusIn.
+/// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client. The
+/// old window's FocusOut precedes the new window's FocusIn.
 #[test]
 fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     let mut f = new_fixture();
     grab_setup(&mut f);
-    let keyboard = crate::xinput::DEVICEID_MASTER_KEYBOARD;
-    for client in [DENIED, ALLOWED] {
-        let state = f.state.clients.get_mut(&client.0).expect("receiver");
-        for window in [CROSS_CHILD, CROSS_PARENT] {
-            state
-                .xi2_masks
-                .insert((window, keyboard), (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT));
-        }
-    }
-    for client in [SENDER, DENIED, ALLOWED] {
-        f.drain(client);
-    }
-    let calls = f.install_policy(|_, _| Decision::Allow);
+    let keyboard = MASTER_KEYBOARD;
+    // No selections: the synthetic notifications go to the grab owner only.
+    drain_all(&mut f);
+    let calls = allow_all(&mut f);
     let mask = xi_grab_event_mask(keyboard);
     xi_grab_device(
         &mut f,
@@ -1802,27 +1680,27 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
         "the re-grab is active"
     );
 
-    let trace = receive_trace("keyboard regrab", "allow-all", &calls.lock().unwrap());
     let request = request_opcodes(XI_MAJOR, 51);
-    let focus = |window, evtype| ExpectedReceive {
-        client: DENIED,
-        request,
-        subject: EventSubject::Window(window),
-        events: vec![xi2_event(evtype)],
-    };
-    let denied: Vec<ExpectedReceive> = trace
+    let denied: Vec<ExpectedReceive> = trace("keyboard regrab", &calls)
         .into_iter()
-        .filter(|call| call.client == DENIED)
+        .filter(|seen| seen.client == DENIED)
         .collect();
     assert_eq!(
         denied,
         vec![
-            focus(CROSS_CHILD, XI_FOCUS_IN),
-            focus(CROSS_CHILD, XI_FOCUS_OUT),
-            focus(CROSS_PARENT, XI_FOCUS_IN),
+            call(DENIED, request, CROSS_CHILD, xi2_event(XI_FOCUS_IN)),
+            call(DENIED, request, CROSS_CHILD, xi2_event(XI_FOCUS_OUT)),
+            call(DENIED, request, CROSS_PARENT, xi2_event(XI_FOCUS_IN)),
         ],
         "activation, then the old window's FocusOut before the new window's FocusIn"
     );
+    assert!(
+        trace("keyboard regrab", &calls)
+            .iter()
+            .all(|seen| seen.client == DENIED),
+        "the grab's notifications reach only the owner"
+    );
+    assert_no_writer_failures(&f);
 }
 
 /// A ButtonPress delivered through the XIGrabDevice mask (not XISelectEvents) arrives
@@ -1832,48 +1710,35 @@ fn receive_xi_pointer_grab_event_is_unchecked() {
     let run = |deny_activation: bool| {
         let mut f = new_fixture();
         grab_setup(&mut f);
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
+        drain_all(&mut f);
         let activation = request_opcodes(XI_MAJOR, 51);
-        let calls = f.install_policy(move |_, call| {
-            if deny_activation
-                && call.hook == ExtensionHook::Receive
-                && call.client == DENIED
-                && call.request == activation
-            {
-                DENY
-            } else {
-                Decision::Allow
-            }
-        });
+        let calls = if deny_activation {
+            deny_receive(&mut f, DENIED, move |c| c.request == activation)
+        } else {
+            allow_all(&mut f)
+        };
         xi_grab_device(
             &mut f,
             DENIED,
-            crate::xinput::DEVICEID_MASTER_POINTER,
+            MASTER_POINTER,
             CROSS_CHILD,
             XI_GRAB_SEQUENCE,
-            xi_grab_event_mask(crate::xinput::DEVICEID_MASTER_POINTER),
+            xi_grab_event_mask(MASTER_POINTER),
         );
         f.drain(DENIED);
-        feed_core_pointer_event(
+        feed(
             &mut f,
-            &crossing_xid_map(),
-            core_pointer_event(
-                PointerEventKind::ButtonPress,
-                CROSS_CHILD_XID,
-                1,
-                0x3579,
-                CROSS_X,
-                CROSS_Y,
-            ),
+            PointerEventKind::ButtonPress,
+            CROSS_CHILD_XID,
+            1,
+            0x3579,
         );
         let stream = f.drain(DENIED);
-        let trace = receive_trace("pointer grab mask", "policy", &calls.lock().unwrap());
-        (f, stream, trace)
+        let seen = trace("pointer grab mask", &calls);
+        (f, stream, seen)
     };
     let (_, allow_stream, _) = run(false);
-    let (denied_f, denied_stream, trace) = run(true);
+    let (denied_f, denied_stream, seen) = run(true);
     assert_eq!(
         denied_stream, allow_stream,
         "the grab-mask ButtonPress arrives unchanged"
@@ -1882,7 +1747,7 @@ fn receive_xi_pointer_grab_event_is_unchecked() {
     assert_eq!(frames.len(), 1, "one XI2 ButtonPress");
     assert_eq!(frames[0][8..10], [0, 4], "evtype 4 (ButtonPress)");
     assert!(
-        trace.iter().all(|call| call.events != vec![xi2_event(4)]),
+        seen.iter().all(|call| call.events != vec![xi2_event(4)]),
         "no Receive call for the ButtonPress"
     );
     assert!(
@@ -1891,71 +1756,155 @@ fn receive_xi_pointer_grab_event_is_unchecked() {
     );
 }
 
-/// Cooked pointer events are not checked: motion and ButtonPress, in core and XI2 form,
-/// arrive unchanged under a deny-all policy, and no Receive call is recorded for them.
+/// XIGrabDevice on the child: the activation chain is ROOT (evtype 8, detail 2), the parent
+/// (evtype 7, detail 1) and the child (evtype 7, detail 0), all NotifyGrab (mode 1). The
+/// ungrab is the reverse chain with mode 2. Each frame's window, detail and mode are
+/// checked in the receiver's byte order.
+#[test]
+fn receive_xi_pointer_grab_chain_details() {
+    let mut f = new_fixture();
+    grab_setup(&mut f);
+    drain_all(&mut f);
+    xi_grab_device(
+        &mut f,
+        DENIED,
+        MASTER_POINTER,
+        CROSS_CHILD,
+        XI_GRAB_SEQUENCE,
+        xi_grab_event_mask(MASTER_POINTER),
+    );
+    let activation = f.drain(DENIED);
+    xi_ungrab_device(&mut f, MASTER_POINTER, XI_UNGRAB_SEQUENCE);
+    let ungrab = f.drain(DENIED);
+
+    let order = ClientByteOrder::BigEndian;
+    let details = |bytes: &[u8]| -> Vec<(u16, u32, u8, u8)> {
+        split_frames(bytes, order)
+            .into_iter()
+            .filter(|frame| frame[0] == 35)
+            .map(|frame| {
+                let evtype = u16::from_be_bytes([frame[8], frame[9]]);
+                (evtype, frame_window(frame, order), frame[19], frame[18])
+            })
+            .collect()
+    };
+    assert_eq!(
+        details(&activation),
+        vec![
+            (8, ROOT_WINDOW.0, 2, 1),
+            (7, CROSS_PARENT.0, 1, 1),
+            (7, CROSS_CHILD.0, 0, 1)
+        ],
+        "activation: evtype, window, detail and mode"
+    );
+    assert_eq!(
+        details(&ungrab),
+        vec![
+            (8, CROSS_CHILD.0, 0, 2),
+            (8, CROSS_PARENT.0, 1, 2),
+            (7, ROOT_WINDOW.0, 2, 2)
+        ],
+        "ungrab: evtype, window, detail and mode"
+    );
+    assert!(f.state.active_pointer_grab.is_none());
+}
+
+/// Cooked pointer events are not checked: motion and ButtonPress, in core and XI2 form
+/// (the XI2 ButtonPress and motion are selected on the XTEST pointer), arrive unchanged
+/// under a deny-all policy, and no Receive call is recorded for them.
 #[test]
 fn receive_core_cooked_pointer_unchecked() {
     let run = |deny_all: bool| {
         let mut f = new_fixture();
         crossing_windows(&mut f);
-        f.state
-            .clients
-            .get_mut(&ALLOWED.0)
-            .expect("receiver")
+        rx!(f, ALLOWED)
             .event_masks
             .insert(CROSS_CHILD, BUTTON_PRESS_MASK | POINTER_MOTION_MASK);
-        {
-            let denied = f.state.clients.get_mut(&DENIED.0).expect("receiver");
-            denied.event_masks.insert(CROSS_CHILD, POINTER_MOTION_MASK);
-            denied
-                .xi2_masks
-                .insert((CROSS_CHILD, crate::xinput::DEVICEID_XTEST_POINTER), 1 << 4);
-        }
-        for client in [SENDER, DENIED, ALLOWED] {
-            f.drain(client);
-        }
-        let calls = f.install_policy(move |_, _| if deny_all { DENY } else { Decision::Allow });
-        let xid_map = crossing_xid_map();
-        feed_core_pointer_event(
+        rx!(f, DENIED)
+            .event_masks
+            .insert(CROSS_CHILD, POINTER_MOTION_MASK);
+        rx!(f, DENIED)
+            .xi2_masks
+            .insert((CROSS_CHILD, XTEST_POINTER), 1 << 4);
+        rx!(f, DENIED)
+            .xi2_masks
+            .insert((CROSS_CHILD, MASTER_POINTER), 1 << 6);
+        drain_all(&mut f);
+        let calls = if deny_all {
+            f.install_policy(|_, _| DENY)
+        } else {
+            allow_all(&mut f)
+        };
+        feed(
             &mut f,
-            &xid_map,
-            core_pointer_event(
-                PointerEventKind::MotionNotify,
-                CROSS_CHILD_XID,
-                0,
-                0x3578,
-                CROSS_X,
-                CROSS_Y,
-            ),
+            PointerEventKind::MotionNotify,
+            CROSS_CHILD_XID,
+            0,
+            0x3578,
         );
-        feed_core_pointer_event(
+        feed(
             &mut f,
-            &xid_map,
-            core_pointer_event(
-                PointerEventKind::ButtonPress,
-                CROSS_CHILD_XID,
-                1,
-                0x3579,
-                CROSS_X,
-                CROSS_Y,
-            ),
+            PointerEventKind::ButtonPress,
+            CROSS_CHILD_XID,
+            1,
+            0x3579,
         );
-        let streams = [DENIED, ALLOWED].map(|client| (client, f.drain(client)));
-        let trace = receive_trace("cooked pointer", "policy", &calls.lock().unwrap());
-        (streams, trace)
+        let streams = [DENIED, ALLOWED].map(|client| f.drain(client));
+        (streams, trace("cooked pointer", &calls))
     };
     let (plain, _) = run(false);
-    let (denied, trace) = run(true);
+    let (denied, seen) = run(true);
     assert_eq!(
         denied, plain,
         "cooked motion and ButtonPress arrive unchanged"
     );
-    assert!(
-        !plain[0].1.is_empty() && !plain[1].1.is_empty(),
-        "both receivers got events"
+    let order = ClientByteOrder::BigEndian;
+    let xi2_types: Vec<u16> = split_frames(&plain[0], order)
+        .into_iter()
+        .filter(|frame| frame[0] == 35)
+        .map(|frame| u16::from_be_bytes([frame[8], frame[9]]))
+        .collect();
+    assert_eq!(
+        xi2_types,
+        vec![6, 4],
+        "DENIED gets the XI2 motion and ButtonPress"
     );
-    assert!(
-        trace.is_empty(),
-        "no Receive call for cooked pointer events"
+    assert!(!plain[1].is_empty(), "ALLOWED got the core events");
+    assert!(seen.is_empty(), "no Receive call for cooked pointer events");
+}
+
+/// A RRSetScreenSize copy carries its own window: DENIED's three copies (root, overlay,
+/// root again) name the root, the overlay and the root's child as event and window. A
+/// subject-only check cannot see a copy whose window field is wrong.
+#[test]
+fn receive_resize_copies_carry_their_windows() {
+    let mut f = new_fixture();
+    resize_setup(&mut f);
+    drain_all(&mut f);
+    resize_drive(&mut f);
+    let order = f.state.clients[&DENIED.0].byte_order;
+    let copies: Vec<(u32, u32)> = split_frames(&f.drain(DENIED), order)
+        .into_iter()
+        .filter(|frame| frame[0] == 22)
+        .map(|frame| {
+            // ConfigureNotify: event window at 4, window at 8, in the receiver's byte order.
+            let at = |offset: usize| {
+                let bytes: [u8; 4] = frame[offset..offset + 4].try_into().expect("window bytes");
+                match order {
+                    ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+                    ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
+                }
+            };
+            (at(4), at(8))
+        })
+        .collect();
+    assert_eq!(
+        copies,
+        vec![
+            (ROOT_WINDOW.0, ROOT_WINDOW.0),
+            (COMPOSITE_OVERLAY_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+            (ROOT_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+        ],
+        "R2 root, R3 overlay, R4 parent (the overlay as window)"
     );
 }
