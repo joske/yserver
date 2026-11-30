@@ -117,7 +117,7 @@ impl<P: Platform> XBackend<P> {
         if any {
             self.telemetry.record_paint_submit();
             self.trace_simple(SubmitKind::CopyArea, dst_target.backing_id(), 1);
-            self.scene.wake_for_damage();
+            self.scene.wake_for_paint();
         }
         Ok(true)
     }

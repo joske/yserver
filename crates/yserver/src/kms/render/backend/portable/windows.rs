@@ -1161,7 +1161,7 @@ impl<P: Platform> XBackend<P> {
                 tile_origin,
             )
         {
-            self.scene.wake_for_damage();
+            self.scene.wake_for_paint();
             return Ok(());
         }
         let pixel = self.border_solid_pixel(geom, target.backing_id());
@@ -1187,7 +1187,7 @@ impl<P: Platform> XBackend<P> {
             return Ok(());
         }
         self.telemetry.record_paint_submit();
-        self.scene.wake_for_damage();
+        self.scene.wake_for_paint();
         Ok(())
     }
 
@@ -2597,7 +2597,7 @@ impl<P: Platform> XBackend<P> {
                 self.trace_simple(SubmitKind::FillOne, target.backing_id(), 1);
             }
         }
-        self.scene.wake_for_damage();
+        self.scene.wake_for_paint();
         Ok(())
     }
 
@@ -2609,7 +2609,7 @@ impl<P: Platform> XBackend<P> {
         self.core.bg_pixmap = PixmapHandle::from_raw(host_pixmap_xid);
         self.core.bg_pixel = None;
         self.tile_root_background_pixmap(host_pixmap_xid);
-        self.scene.wake_for_damage();
+        self.scene.wake_for_paint();
         Ok(())
     }
 
