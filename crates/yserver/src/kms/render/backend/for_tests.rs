@@ -171,6 +171,7 @@ impl KmsBackend {
         .collect()
     }
 
+    #[cfg(test)]
     /// Test-only (#388 plan 2): the valid-path and fresh `On` builds of
     /// `output_idx` over the live state, through the tick's own build function.
     /// `None` when the output has no kept visibility matching the state.
@@ -202,6 +203,7 @@ impl KmsBackend {
         )
     }
 
+    #[cfg(test)]
     /// Test-only (#388 plan 2): what `output_idx`'s last tick built.
     pub fn last_tick_build_for_tests(
         &self,

@@ -21,13 +21,12 @@ use crate::kms::{
                 audit_has_unretired_event, audit_idle_recompare_due, audit_overlay_pipeline,
                 audit_reference_scene, audit_sampled_pairs, damage_audit_armed,
                 damage_audit_enabled, emit_damage_audit_heartbeat, note_validation_mismatch,
-                run_damage_audit,
+                run_damage_audit, scene_build_diff,
             },
             flip::{
                 drain_pending_pool_releases, handle_scanout_render_completion_inner,
                 retire_failed_submit_bos,
             },
-            for_tests::scene_build_diff,
             output_transform,
             repaint::{
                 cull_scene_to_region, draw_dst_rect_inward, opaque_cover_exists, plan_repaint,

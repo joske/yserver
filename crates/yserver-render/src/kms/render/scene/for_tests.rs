@@ -463,54 +463,8 @@ impl SceneBuildProbe {
     /// two builds agree on every field.
     #[must_use]
     pub fn diff(&self, other: &SceneBuildProbe) -> Option<String> {
-        scene_build_diff(&self.0, &other.0)
+        super::damage_audit::scene_build_diff(&self.0, &other.0)
     }
-}
-
-/// The first differing field of two builds, by name, cursor results first.
-/// Covers the complete pre-repaint build: the audit check (#388 plan 2) uses the
-/// same comparison.
-pub(super) fn scene_build_diff(a: &SceneBuild, b: &SceneBuild) -> Option<String> {
-    if a.cursor_assignment != b.cursor_assignment {
-        return Some("cursor_assignment".to_string());
-    }
-    if a.new_cursor_rect != b.new_cursor_rect {
-        return Some("new_cursor_rect".to_string());
-    }
-    if a.cursor_record_version != b.cursor_record_version {
-        return Some("cursor_record_version".to_string());
-    }
-    if a.software_cursor_tail != b.software_cursor_tail {
-        return Some("software_cursor_tail".to_string());
-    }
-    if format!("{:?}", a.scene.draws) != format!("{:?}", b.scene.draws) {
-        return Some("draws".to_string());
-    }
-    if a.participants != b.participants {
-        return Some("participants".to_string());
-    }
-    if a.sampled_ids != b.sampled_ids {
-        return Some("sampled_ids".to_string());
-    }
-    if a.pieces_ids != b.pieces_ids {
-        return Some("pieces_ids".to_string());
-    }
-    if a.presented_ids != b.presented_ids {
-        return Some("presented_ids".to_string());
-    }
-    if format!("{:?}", a.snapshots) != format!("{:?}", b.snapshots) {
-        return Some("snapshots".to_string());
-    }
-    if format!("{:?}", a.carried) != format!("{:?}", b.carried) {
-        return Some("carried".to_string());
-    }
-    if format!("{:?}", a.projected_damage) != format!("{:?}", b.projected_damage) {
-        return Some("projected_damage".to_string());
-    }
-    if a.stats != b.stats {
-        return Some("stats".to_string());
-    }
-    None
 }
 
 /// Test-only (#388 plan 2): how to damage an output's kept visibility, so a test
