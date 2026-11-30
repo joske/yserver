@@ -434,8 +434,9 @@ const ROWS: &[Row] = &[
             ]
             .concat()
         },
-        // The wire cause stays (0, 0); changed = Keycodes.
-        fields: &[(NEW_KEYBOARD, 14, &[0, 0, 1, 0])],
+        // The wire cause stays (0, 0); changed = Keycodes. The site chooses
+        // nTypes = 4 for its whole-keymap MapNotify (xkb_layout.rs apply_rules_names_change).
+        fields: &[(NEW_KEYBOARD, 14, &[0, 0, 1, 0]), (MAP, 15, &[4])],
     },
     Row {
         name: "K2 NewKeyboardNotify from XkbGetKbdByName reaches every client",
