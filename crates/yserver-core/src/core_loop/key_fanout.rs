@@ -12,7 +12,7 @@
 //! mirrors it across clients), so the helper picks the first non-ROOT
 //! focus it sees. When every client is rooted, the event is dropped.
 
-use yserver_protocol::x11::{self, ClientId, ResourceId};
+use yserver_protocol::x11::{self, ClientByteOrder, ClientId, ResourceId, SequenceNumber};
 
 use crate::{
     access::{EventBatch, EventDescription, EventSubject},
@@ -549,6 +549,7 @@ fn deliver_routed_key_with_master_status(
                 grab.via_xi2,
                 device_id,
                 synthetic_repeat,
+                true,
             );
             merge_dropped(
                 &mut dropped,
@@ -610,10 +611,12 @@ fn deliver_routed_key_with_master_status(
             // The activating press skips the walk: ActivatePassiveGrab
             // sends it to the grab window (GH #277).
             let natural = if owner_events && !activating {
-                key_grabbed_natural_target(state, &event, owner)
+                key_grabbed_natural_target(state, &event, owner, via_xi2, synthetic_repeat)
             } else {
                 None
             };
+            // A natural target was already decided by `key_grabbed_natural_target`
+            // (unchecked write). The grab-window copy is a fresh check.
             let mut dropped = if let Some(target) = natural {
                 deliver_key_to_grab_owner(
                     state,
@@ -623,6 +626,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
+                    false,
                 )
             } else {
                 deliver_key_to_grab_owner(
@@ -633,6 +637,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
+                    true,
                 )
             };
             // XI1 leg runs under grabs too — the router handles its
@@ -935,6 +940,7 @@ fn write_key_copies(
 ///   state — observed as "can't type in the Cinnamon keyring dialog"
 ///   (x11trace: keycode delivered as both core KeyPress and XI2
 ///   XI_KeyPress to the same window).
+#[allow(clippy::too_many_arguments)]
 fn deliver_key_to_grab_owner(
     state: &mut ServerState,
     event: &HostKeyEvent,
@@ -943,54 +949,140 @@ fn deliver_key_to_grab_owner(
     via_xi2: bool,
     device_id: u16,
     synthetic_repeat: bool,
+    checked: bool,
 ) -> Vec<ClientId> {
+    if grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat) {
+        return Vec::new();
+    }
     let fields = key_window_fields(state, event, grab_window);
+    let subject = EventSubject::Window(grab_window);
+    let description = grab_owner_description(event, via_xi2);
+    // `checked` is false only for a natural target whose owner copy
+    // `key_grabbed_natural_target` already decided: the write then skips Receive.
     if via_xi2 {
-        if synthetic_repeat && !event.pressed {
-            return Vec::new();
-        }
-        let description = crate::xinput::xi2_event_description(xi2_evtype_for(event));
         let source_id =
             resolve_key_xi_source(state, event.origin).map_or(device_id, |source| source.sourceid);
-        fanout_event_to_clients_with_receive(
-            state,
-            &[owner],
-            EventSubject::Window(grab_window),
-            &EventBatch::new(&[description]),
-            |buf, seq, order| {
-                encode_key_xi2_for_device(
-                    buf,
-                    order,
-                    seq,
-                    event,
-                    fields,
-                    device_id,
-                    source_id,
-                    synthetic_repeat,
-                );
-            },
-        )
-    } else {
-        if synthetic_repeat
-            && !event.pressed
-            && state
-                .xkb_clients
-                .get(&owner.0)
-                .is_some_and(|flags| flags.wants_detectable_auto_repeat())
-        {
-            return Vec::new();
+        let encode = |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+            encode_key_xi2_for_device(
+                buf,
+                order,
+                seq,
+                event,
+                fields,
+                device_id,
+                source_id,
+                synthetic_repeat,
+            );
+        };
+        if checked {
+            fanout_event_to_clients_with_receive(
+                state,
+                &[owner],
+                subject,
+                &EventBatch::new(&[description]),
+                encode,
+            )
+        } else {
+            fanout_event_to_clients(state, &[owner], encode)
         }
-        let description = EventDescription::core(if event.pressed { 2 } else { 3 });
-        fanout_event_to_clients_with_receive(
-            state,
-            &[owner],
-            EventSubject::Window(grab_window),
-            &EventBatch::new(&[description]),
-            |buf, seq, order| {
-                x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
-            },
-        )
+    } else {
+        let encode = |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+            x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
+        };
+        if checked {
+            fanout_event_to_clients_with_receive(
+                state,
+                &[owner],
+                subject,
+                &EventBatch::new(&[description]),
+                encode,
+            )
+        } else {
+            fanout_event_to_clients(state, &[owner], encode)
+        }
     }
+}
+
+/// The grab owner's copy is not written: a synthetic XI2 release, or a
+/// synthetic core release to a detectable-repeat owner (Xorg suppresses the
+/// same copies, dix/events.c). The suppressed copy is never asked of Receive.
+fn grab_owner_copy_suppressed(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    owner: ClientId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
+) -> bool {
+    if !synthetic_repeat || event.pressed {
+        return false;
+    }
+    via_xi2
+        || state
+            .xkb_clients
+            .get(&owner.0)
+            .is_some_and(|flags| flags.wants_detectable_auto_repeat())
+}
+
+/// The description of the owner's copy in the grab's protocol.
+fn grab_owner_description(event: &HostKeyEvent, via_xi2: bool) -> EventDescription {
+    if via_xi2 {
+        crate::xinput::xi2_event_description(xi2_evtype_for(event))
+    } else {
+        EventDescription::core(if event.pressed { 2 } else { 3 })
+    }
+}
+
+/// Whether the grab owner qualifies for the key at `window`: its copy in the
+/// grab's protocol is suppressed, or Receive allows it. It is asked once here,
+/// and the natural write reuses the answer.
+fn grab_owner_qualifies(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    owner: ClientId,
+    window: ResourceId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
+) -> bool {
+    grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat)
+        || receive_allows(
+            state,
+            owner,
+            EventSubject::Window(window),
+            &EventBatch::new(&[grab_owner_description(event, via_xi2)]),
+        )
+}
+
+/// Whether a client other than `owner` rejects the grabbed walk at `window`:
+/// one of its selections there stops under the per-selection predicate, with
+/// both form classes included. A denied copy does not reject.
+fn foreign_selection_rejects(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    owner: ClientId,
+    window: ResourceId,
+    synthetic_repeat: bool,
+) -> bool {
+    let subject = EventSubject::Window(window);
+    state
+        .clients
+        .keys()
+        .map(|id| ClientId(*id))
+        .filter(|client| *client != owner)
+        .any(|client| {
+            client_key_plan(
+                state,
+                event,
+                window,
+                client,
+                true,
+                true,
+                synthetic_repeat,
+                &|description| {
+                    receive_allows(state, client, subject, &EventBatch::new(&[description]))
+                },
+            )
+            .stops
+        })
 }
 
 fn xi2_evtype_for(event: &HostKeyEvent) -> u16 {
@@ -1692,16 +1784,20 @@ fn key_selectors(
     clients
 }
 
-/// Natural-delivery probe for an `owner_events` keyboard grab — the
-/// keyboard analogue of `pointer_fanout::grabbed_natural_target`
-/// (Xorg `DeliverDeviceEvents` with the grab as client filter): walk
-/// from the pointer window (if inside the focus subtree) or the focus
-/// up; at the FIRST window with any subscriber, deliver there if the
-/// grab owner is among them, else abort (grab-window fallback).
+/// Natural-delivery probe for an `owner_events` keyboard grab, Xorg
+/// `DeliverDeviceEvents` with the grab as client filter. It walks from the
+/// pointer window (if inside the focus subtree) or the focus up. At each window:
+/// the owner qualifies when it selects the key there and its copy in the grab's
+/// protocol is allowed or suppressed, and the walk delivers there. Otherwise a
+/// foreign selector whose copy stops the walk rejects it, and the grab window
+/// gets the key (`None`). Otherwise the walk continues to today's stop.
+/// Foreign clients are checked only when the owner does not qualify.
 fn key_grabbed_natural_target(
     state: &ServerState,
     event: &HostKeyEvent,
     owner: ClientId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
 ) -> Option<ResourceId> {
     let mask_bit = if event.pressed {
         KEY_PRESS_MASK
@@ -1735,9 +1831,14 @@ fn key_grabbed_natural_target(
     };
     let mut cur = start;
     for _ in 0..256 {
-        let subs = key_selectors(state, event, cur, mask_bit);
-        if !subs.is_empty() {
-            return subs.contains(&owner).then_some(cur);
+        let owner_selects = key_selectors(state, event, cur, mask_bit).contains(&owner);
+        if owner_selects
+            && grab_owner_qualifies(state, event, owner, cur, via_xi2, synthetic_repeat)
+        {
+            return Some(cur);
+        }
+        if foreign_selection_rejects(state, event, owner, cur, synthetic_repeat) {
+            return None;
         }
         if cur == stop {
             return None;

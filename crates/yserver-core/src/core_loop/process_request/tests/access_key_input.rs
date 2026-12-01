@@ -34,6 +34,7 @@ use crate::{
     host_x11::HostKeyEvent,
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
+    server::{QueuedInputEvent, Xi1SyncState},
     xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_XTEST_KEYBOARD},
 };
 use std::{collections::BTreeMap, sync::atomic::Ordering};
@@ -62,6 +63,8 @@ const KEY_RELEASE: u32 = 2;
 const XI_KEY_PRESS: u32 = 1 << 2;
 const XI_KEY_RELEASE: u32 = 1 << 3;
 const XI_KEY_PRESS_AND_RELEASE: u32 = XI_KEY_PRESS | XI_KEY_RELEASE;
+/// The grab window of the grab rows: the root is on no walk to FOCUS.
+const ROOT: u32 = ROOT_WINDOW.0;
 
 /// One frame the server writes: (client, what it is, event window).
 type Frame = (u32, Kind, u32);
@@ -297,6 +300,39 @@ fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
     assert_eq!((reply[0], reply[8]), (1, 0), "XIGrabDevice replies Success");
 }
 
+/// The core GrabKeyboard request by `owner` on `window`, asynchronous pointer
+/// mode, with `owner_events`. The reply must be Success.
+fn grab_keyboard(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool) {
+    const CORE_GRAB_KEYBOARD: u8 = 31;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&[0; 4]); // CurrentTime
+    body.extend_from_slice(&[1, 1, 0, 0]); // async pointer, async keyboard
+    let bytes = send_with_reply(f, owner, CORE_GRAB_KEYBOARD, u8::from(owner_events), &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[1]), (1, 0), "GrabKeyboard replies Success");
+}
+
+/// The core GrabKey request by `owner` on `window` for `KEYCODE` with no
+/// modifiers, asynchronous pointer mode and the given keyboard mode.
+fn grab_key(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    owner_events: bool,
+    keyboard_sync: bool,
+) {
+    const CORE_GRAB_KEY: u8 = 33;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes()); // modifiers
+    body.push(KEYCODE);
+    body.push(1); // pointer async
+    body.push(u8::from(!keyboard_sync)); // keyboard: 0 sync, 1 async
+    body.extend_from_slice(&[0; 3]);
+    send(f, owner, CORE_GRAB_KEY, u8::from(owner_events), &body);
+}
+
 // ---- run and decode ------------------------------------------------------
 
 fn key_event(origin: InputOrigin, pressed: bool) -> HostKeyEvent {
@@ -400,10 +436,19 @@ struct ClientBytes {
     bytes: Vec<u8>,
 }
 
+/// The keyboard grab and the master XI1 freeze after a run: whether an active
+/// keyboard grab exists, and the master freeze state with the stored press.
+#[derive(Debug, PartialEq, Eq)]
+struct GrabState {
+    active: bool,
+    freeze: Option<(Xi1SyncState, Option<(bool, u8)>)>,
+}
+
 struct Run {
     clients: Vec<ClientBytes>,
     calls: Vec<Call>,
     state: String,
+    grab: GrabState,
 }
 
 fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
@@ -463,10 +508,27 @@ fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
         })
         .unwrap_or_default();
     let state = format!("{:?}", (f.state.core_focus.raw, f.state.keys_down));
+    let grab = GrabState {
+        active: f.state.active_keyboard_grab.is_some(),
+        freeze: f
+            .state
+            .xi1_frozen
+            .get(&DEVICEID_MASTER_KEYBOARD)
+            .map(|freeze| {
+                let stored = match &freeze.stored {
+                    Some(QueuedInputEvent::HostKeyTransition(event, _, _)) => {
+                        Some((event.pressed, event.keycode))
+                    }
+                    _ => None,
+                };
+                (freeze.state, stored)
+            }),
+    };
     Run {
         clients,
         calls,
         state,
+        grab,
     }
 }
 
@@ -571,6 +633,10 @@ fn check_row(row: &Row) {
     let denied = run(row, Some(row.deny));
     check_run(row, &denied, &row.denied, "denial");
     assert_eq!(denied.state, allow.state, "{name}: denial changed state");
+    assert_eq!(
+        denied.grab, allow.grab,
+        "{name}: denial changed the grab and freeze state"
+    );
     let mut moved_seen = 0;
     for got in &denied.clients {
         let allowed = allow
@@ -1044,6 +1110,280 @@ const K6B_ATTEMPT_LANDS_ON_FOCUS: Row = Row {
     moved: &[],
 };
 
+// ---- grabbed rows: A is the grab owner (O), B is the foreign selector (F) ----
+
+/// A grabs the keyboard with owner_events on the root and selects core presses
+/// on CHILD (the pointer window) and FOCUS.
+fn setup_k7(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, A, FOCUS, KEY_PRESS);
+}
+
+const K7_OWNER_DENIED_ON_POINTER_WINDOW: Row = Row {
+    name: "k7_denied_owner_copy_continues_the_natural_walk",
+    setup: setup_k7,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, FOCUS)],
+        calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+    },
+    moved: &[Moved {
+        client: A,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
+};
+
+/// A grabs with owner_events on the root and selects core on CHILD; B selects
+/// core on CHILD too. A is denied at CHILD, so B's allowed copy is the
+/// foreign rejection and the grab window gets the key.
+fn setup_k8(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, B, CHILD, KEY_PRESS);
+}
+
+const K8_ALLOWED_FOREIGN_FALLS_BACK: Row = Row {
+    name: "k8_denied_owner_with_allowed_foreign_falls_back",
+    setup: setup_k8,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[
+            (A, CallKind::Core, CHILD),
+            (B, CallKind::Core, CHILD),
+            (A, CallKind::Core, ROOT),
+        ],
+    },
+    moved: &[Moved {
+        client: A,
+        window: ROOT,
+        child: FOCUS,
+        event: (120, 120),
+    }],
+};
+
+/// B alone selects core on CHILD and is denied there, so it does not reject;
+/// A selects core on FOCUS, which is allowed.
+fn setup_k9(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, B, CHILD, KEY_PRESS);
+    select_core(f, A, FOCUS, KEY_PRESS);
+}
+
+const K9_DENIED_FOREIGN_DOES_NOT_REJECT: Row = Row {
+    name: "k9_denied_foreign_selector_does_not_reject",
+    setup: setup_k9,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(B, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, FOCUS)],
+        calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+    },
+    moved: &[Moved {
+        client: A,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
+};
+
+/// A and B both select core on CHILD and B is denied. A qualifies first, so the
+/// walk stops at CHILD and no check is made for B.
+fn setup_k9_same_window(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, B, CHILD, KEY_PRESS);
+}
+
+const K9_OWNER_QUALIFIES_FIRST: Row = Row {
+    name: "k9_owner_on_the_same_window_qualifies_first",
+    setup: setup_k9_same_window,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(B, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    moved: &[],
+};
+
+/// A selects core release on FOCUS and grabs with owner_events on the root. B
+/// selects XI2 release on CHILD: the synthetic release of that form is
+/// suppressed, so B stops the walk with no copy and no Receive call.
+fn setup_k10(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, FOCUS, KEY_RELEASE);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_KEYBOARD, XI_KEY_RELEASE);
+}
+
+const K10_SUPPRESSED_FOREIGN_STILL_REJECTS: Row = Row {
+    name: "k10_suppressed_foreign_selector_still_rejects",
+    setup: setup_k10,
+    drive: Drive::After {
+        origin: InputOrigin::NestedHost,
+        pressed: false,
+        master: true,
+        synthetic: true,
+    },
+    deny: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    moved: &[],
+};
+
+/// A grabs with owner_events false on the root; B selects core press on FOCUS.
+/// The grab-window copy is denied: no bytes, and B gets nothing.
+fn setup_k11(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, false);
+    select_core(f, B, FOCUS, KEY_PRESS);
+}
+
+const K11_GRAB_WINDOW_DENIAL_DELIVERS: Row = Row {
+    name: "k11_denied_grab_window_copy_is_delivered",
+    setup: setup_k11,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Core, ROOT)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    moved: &[],
+};
+
+/// A holds a synchronous passive GrabKey on the root (owner_events false) and
+/// B selects core press on FOCUS. The activating press is denied to A: the
+/// grab still activates and freezes with the press stored.
+fn setup_k12(f: &mut NotifyFixture) {
+    tree(f);
+    grab_key(f, A, ROOT, false, true);
+    select_core(f, B, FOCUS, KEY_PRESS);
+}
+
+const K12_ACTIVATING_DENIAL_ACTIVATES: Row = Row {
+    name: "k12_denied_activating_press_still_activates_and_freezes",
+    setup: setup_k12,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Core, ROOT)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    moved: &[],
+};
+
+/// A holds the slave keyboard's exact XI2 grab on FOCUS (owner_events false).
+/// The synthetic XI2 release is suppressed in the grab's protocol: no bytes and
+/// no Receive call.
+const K13_SYNTHETIC_XI2_RELEASE_SUPPRESSED: Row = Row {
+    name: "k13_synthetic_xi2_release_to_a_grab_owner_is_suppressed",
+    setup: setup_k5c_grab,
+    drive: Drive::After {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: false,
+        master: false,
+        synthetic: true,
+    },
+    deny: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    moved: &[],
+};
+
+/// A holds a core keyboard grab on the root (owner_events false) and has
+/// detectable repeat. The synthetic core release is suppressed for A: no bytes,
+/// no Receive call.
+fn setup_k13_detectable(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, false);
+    set_detectable_repeat(f, A);
+}
+
+const K13_DETECTABLE_CORE_RELEASE_SUPPRESSED: Row = Row {
+    name: "k13_synthetic_detectable_core_release_to_a_grab_owner_is_suppressed",
+    setup: setup_k13_detectable,
+    drive: Drive::After {
+        origin: InputOrigin::NestedHost,
+        pressed: false,
+        master: true,
+        synthetic: true,
+    },
+    deny: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    moved: &[],
+};
+
 #[test]
 fn k1_denied_pointer_window_selector_advances_the_focus_walk() {
     check_row(&K1);
@@ -1112,4 +1452,61 @@ fn k6_all_denied_lands_on_focus_with_a_stopping_focus_selector() {
 #[test]
 fn k6_only_selector_denied_lands_on_focus_and_writes_nothing() {
     check_row(&K6B_ATTEMPT_LANDS_ON_FOCUS);
+}
+
+#[test]
+fn k7_denied_owner_copy_continues_the_natural_walk() {
+    check_row(&K7_OWNER_DENIED_ON_POINTER_WINDOW);
+}
+
+#[test]
+fn k8_denied_owner_with_allowed_foreign_falls_back() {
+    check_row(&K8_ALLOWED_FOREIGN_FALLS_BACK);
+}
+
+#[test]
+fn k9_denied_foreign_selector_does_not_reject() {
+    check_row(&K9_DENIED_FOREIGN_DOES_NOT_REJECT);
+}
+
+#[test]
+fn k9_owner_on_the_same_window_qualifies_first() {
+    check_row(&K9_OWNER_QUALIFIES_FIRST);
+}
+
+#[test]
+fn k10_suppressed_foreign_selector_still_rejects() {
+    check_row(&K10_SUPPRESSED_FOREIGN_STILL_REJECTS);
+}
+
+#[test]
+fn k11_denied_grab_window_copy_is_delivered() {
+    check_row(&K11_GRAB_WINDOW_DENIAL_DELIVERS);
+}
+
+#[test]
+fn k12_denied_activating_press_still_activates_and_freezes() {
+    check_row(&K12_ACTIVATING_DENIAL_ACTIVATES);
+    let denied = run(
+        &K12_ACTIVATING_DENIAL_ACTIVATES,
+        Some(K12_ACTIVATING_DENIAL_ACTIVATES.deny),
+    );
+    assert_eq!(
+        denied.grab,
+        GrabState {
+            active: true,
+            freeze: Some((Xi1SyncState::FrozenWithEvent, Some((true, KEYCODE)))),
+        },
+        "the denied activating press activates the grab and freezes with the press stored"
+    );
+}
+
+#[test]
+fn k13_synthetic_xi2_release_to_a_grab_owner_is_suppressed() {
+    check_row(&K13_SYNTHETIC_XI2_RELEASE_SUPPRESSED);
+}
+
+#[test]
+fn k13_synthetic_detectable_core_release_to_a_grab_owner_is_suppressed() {
+    check_row(&K13_DETECTABLE_CORE_RELEASE_SUPPRESSED);
 }
