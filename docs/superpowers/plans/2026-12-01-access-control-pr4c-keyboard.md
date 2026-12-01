@@ -116,10 +116,10 @@ Rules (spec l.414–429):
   - `k7_denied_owner_copy_continues_the_natural_walk`: owner_events grab by O; O selects on C and P; deny O at C → O gets it at P; trace for O exactly [O@C, O@P]. Kills: owner qualifying by selection; a second check on the natural write.
   - `k8_denied_owner_with_allowed_foreign_falls_back`: O on C denied, foreign F allowed on C → O gets it at the grab window (fresh check, trace shows O@C then O@grab window).
   - `k9_denied_foreign_selector_does_not_reject`: F alone on C, denied; O on P allowed → O at P. Review focus 3 variant: O and F both on C, F denied, O allowed → O at C, and the trace has no call for F (the owner qualified first).
-  - `k10_suppressed_foreign_selector_still_rejects`: a core grab whose owner O has no detectable repeat. O selects on P, the grab window is G ≠ P, and F selects XI2 KeyRelease on C. A synthetic release (F's XI2 copy is suppressed) → O gets the release with event window G, and there is no Receive call for F. Kills: the no-copy rule ignored for foreign selectors (under that mutation, O gets it at P).
+  - `k10_suppressed_foreign_selector_still_rejects` (today's behaviour kept): an explicit core `GrabKeyboard` with `owner_events = true` on grab window G. O has no detectable repeat. C lies inside P, on the walk to the focus. O selects on P, the grab window is G ≠ P, and F selects XI2 KeyRelease on C. A synthetic release (F's XI2 copy is suppressed) → O gets the release with event window G, and there is no Receive call for F. Kills: the no-copy rule ignored for foreign selectors (under that mutation, O gets it at P).
   - `k11_denied_grab_window_copy_is_delivered`: `owner_events` false, O denied at grab window → no bytes anywhere, focus selectors get nothing, grab still active.
   - `k12_denied_activating_press_still_activates_and_freezes`: sync passive GrabKey, O denied → no bytes; `active_keyboard_grab` set; `xi1_frozen[device].stored` holds the press and the state is `FrozenWithEvent`. Review focus 5.
-- [ ] **Step 2:** run; Expected: k7–k11 FAIL; k12 fails on the byte assertion only.
+- [ ] **Step 2:** run; Expected: k7, k8, k9 and k11 FAIL; k12 fails on the byte assertion only. k10 passes today: it guards today's behaviour against the change.
 - [ ] **Step 3: implement.**
 - [ ] **Step 4:** run filter + whole `--lib`; Expected PASS; existing grab tests (`sync_passive_key_grab_delivers_to_owner_and_freezes`, XTS-derived ones) unchanged.
 - [ ] **Step 5: commit** `feat(access): Receive decides grabbed key delivery`.
