@@ -36,7 +36,7 @@
 
 ## Review Focus
 
-1. **A real change followed by a no-op still bumps.** Move, then no-op CWA, then tick → a full walk. A snapshot refreshed per borrow (in `deref_mut`) would hide the move; test (b) pins this order.
+1. **A real change followed by a no-op still bumps.** Move, then no-op CWA, then tick → a full walk. A snapshot refreshed per borrow (in `deref_mut`) would hide an earlier change. Erratum (task review): (b) cannot witness it, because the move's dispatch already resolves the generation; the witness is `no_op_rewrite_does_not_hide_an_earlier_background_change` (real CWA, identical CWA, paint, tick → full).
 2. **A read between two mutations.** Already exercised: every `structural_families` row settles (reads) before its change (`scene_validation.rs:743-750`). No new test.
 3. **The clip cache.** `subwindow_mode_clip` must still miss after a real geometry change. Its existing tests in `render_clip.rs` and `clip.rs` must pass unchanged.
 4. **Real attribute change.** CWA with a *different* `CWBackPixel` → bump → full walk. This is accepted cost; the test pins it so a later narrowing to "geometry fields only" is a deliberate change.
@@ -102,7 +102,7 @@ Same command. Expected: both PASS, and no skip line.
 
 - [ ] **Step 5: Mutation checks** (restore after each; `touch` the file and confirm `Compiling yserver` in the next log):
   - M1: `generation()` bumps whenever dirty, skipping the compare (the old behaviour). Expect `unchanged_attribute_rewrite_keeps_visibility_valid` to FAIL with the Step 2 panic.
-  - M2: the snapshot is refreshed in `deref_mut` (a pre-borrow copy), not in `generation()`. Expect `changed_attribute_then_move_walks_in_full` (b) to FAIL with `(0, 1)`: the no-op borrow snapshots the moved map and hides the move.
+  - M2: the snapshot is refreshed in `deref_mut` (a pre-borrow copy), not in `generation()`. Expect `no_op_rewrite_does_not_hide_an_earlier_background_change` to FAIL with `(0, 1)` (erratum: (b) passes under M2, see Review Focus 1).
   - M3: `DerefMut` does not set dirty. Expect (a), (b) and `structural_families` to FAIL.
   - M4: `generation()` never refreshes the snapshot after a bump. Expect `unchanged_attribute_rewrite_keeps_visibility_valid` to FAIL (over-invalidation: every dirty read compares against the empty initial snapshot).
 

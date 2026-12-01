@@ -1426,8 +1426,11 @@ fn unchanged_attribute_rewrite_keeps_visibility_valid() {
     );
 }
 
-/// Plan 3: a real change walks in full, and a later no-op must not hide an
-/// earlier real change (a move) from the next read.
+/// Plan 3: a real change walks in full, and a move followed by a no-op
+/// rewrite still walks in full. This pins the outcome only: the move's own
+/// dispatch already resolves the generation before the no-op, so it is not the
+/// witness for a snapshot refreshed per borrow. That mutation is pinned by
+/// `no_op_rewrite_does_not_hide_an_earlier_background_change`.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
 fn changed_attribute_then_move_walks_in_full() {
