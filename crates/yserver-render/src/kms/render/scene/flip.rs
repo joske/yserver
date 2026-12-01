@@ -4,8 +4,8 @@ use crate::kms::render::{
         RenderCompletion, SceneCompositor, SceneCompositorInner,
         cursor::{
             apply_cursor_transition_on_retire, force_cursor_retry_repaint,
-            mark_cursor_transition_structure_dirty, resolve_retired_cursor_state,
-            update_force_show_retry_version,
+            resolve_retired_cursor_state, update_force_show_retry_version,
+            wake_output_for_cursor_retry,
         },
         tick::tick_skip_log_enabled,
     },
@@ -256,10 +256,7 @@ impl SceneCompositor {
             }
             if resolution.force_repaint {
                 force_cursor_retry_repaint(state);
-                mark_cursor_transition_structure_dirty(
-                    &mut self.scene_structure_dirty,
-                    cursor_result,
-                );
+                wake_output_for_cursor_retry(&mut self.scene_structure_dirty, state, cursor_result);
             }
             let actually_sw_composed =
                 matches!(ack.cursor_mode_after_retire, OutputCursorMode::Sw { .. });

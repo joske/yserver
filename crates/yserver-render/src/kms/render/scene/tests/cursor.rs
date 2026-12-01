@@ -139,20 +139,13 @@ fn legacy_cursor_retire_resolutions_do_not_dirty_scene_structure() {
         CursorTransitionResult::Visible,
         CursorTransitionResult::VisibleNeedsShowRetry,
     ] {
-        let mut scene_structure_dirty = false;
-        mark_cursor_transition_structure_dirty(&mut scene_structure_dirty, result);
         assert!(
-            !scene_structure_dirty,
+            !cursor_transition_wakes_scene(result),
             "Legacy result {result:?} must preserve master scene scheduling"
         );
     }
-    let mut scene_structure_dirty = false;
-    mark_cursor_transition_structure_dirty(
-        &mut scene_structure_dirty,
-        CursorTransitionResult::Deferred,
-    );
     assert!(
-        scene_structure_dirty,
+        cursor_transition_wakes_scene(CursorTransitionResult::Deferred),
         "Deferred must wake the scene retry path"
     );
 }

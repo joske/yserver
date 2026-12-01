@@ -250,9 +250,10 @@ impl SceneCompositor {
     }
 }
 
-/// Whether output `idx` holds a structure wake. A `scene_structure_dirty`
-/// written directly while no output holds a wake (tests, a deferred cursor
-/// transition) wakes every output, as the flag did before it was per output.
+/// Whether output `idx` holds a structure wake. Production code raises wakes
+/// per output; a `scene_structure_dirty` written directly while no output
+/// holds one (unit tests) wakes every output, as the flag did before it was
+/// per output.
 pub(super) fn structure_wake_for(dirty: bool, outputs: &[OutputSceneState], idx: usize) -> bool {
     dirty
         && outputs

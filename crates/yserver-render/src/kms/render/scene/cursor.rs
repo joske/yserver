@@ -131,7 +131,7 @@ impl SceneCompositor {
         }
         if resolution.force_repaint {
             force_cursor_retry_repaint(state);
-            mark_cursor_transition_structure_dirty(&mut self.scene_structure_dirty, result);
+            wake_output_for_cursor_retry(&mut self.scene_structure_dirty, state, result);
         }
         true
     }
@@ -541,12 +541,22 @@ pub(super) fn update_force_show_retry_version(
     }
 }
 
-pub(super) fn mark_cursor_transition_structure_dirty(
+/// Whether a retired cursor transition needs another scene pass: a deferred
+/// one retries on the next compose of its own output.
+pub(super) fn cursor_transition_wakes_scene(result: CursorTransitionResult) -> bool {
+    matches!(result, CursorTransitionResult::Deferred)
+}
+
+/// Wake only `state`'s output, so its retry is composed even while another
+/// output waits for a flip (#388).
+pub(super) fn wake_output_for_cursor_retry(
     scene_structure_dirty: &mut bool,
+    state: &mut OutputSceneState,
     result: CursorTransitionResult,
 ) {
-    if matches!(result, CursorTransitionResult::Deferred) {
+    if cursor_transition_wakes_scene(result) {
         *scene_structure_dirty = true;
+        state.structure_wake = true;
     }
 }
 
