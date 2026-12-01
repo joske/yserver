@@ -8,7 +8,7 @@
 
 use super::{
     access_input_support::*,
-    access_notify_support::{DENY, NotifyFixture},
+    access_notify_support::{DENY, NotifyFixture, split_frames},
     extensions::ExtensionHook,
 };
 use crate::{
@@ -23,6 +23,7 @@ use yserver_protocol::x11::{ClientId, ResourceId};
 /// Core ButtonPressMask and MotionNotify mask bits.
 const CORE_BUTTON_PRESS: u32 = 1 << 2;
 const CORE_MOTION: u32 = 1 << 6;
+const CORE_BUTTON_RELEASE: u32 = 1 << 3;
 /// XI2 mask bits, one per event type: ButtonPress (4) and Motion (6).
 const XI_BUTTON_PRESS: u32 = 1 << 4;
 const XI_MOTION: u32 = 1 << 6;
@@ -1463,4 +1464,364 @@ fn p14_deferred_master_part_asks_nothing_in_the_route() {
         before,
         "no call for the deferred master part"
     );
+}
+
+// ---- P15-P20: implicit grabs and the slave press protocol -----------------
+
+/// The XI1 class a client selects: `device << 8 | evcode`.
+const fn xi1_class(device: u16, offset: u8) -> u32 {
+    ((device as u32) << 8) | (crate::server::XI_FIRST_EVENT + offset) as u32
+}
+
+/// The class value of an XI1 `DeviceButtonGrab` selection, which the router
+/// reads as "this input client selected the button grab" (the low byte is the
+/// class code, not an event code).
+const fn xi1_grab_class(device: u16) -> u32 {
+    ((device as u32) << 8) | crate::xinput::XI1_DEVICE_BUTTON_GRAB_CLASS as u32
+}
+
+const XI1_SLAVE_PRESS: u32 = xi1_class(
+    DEVICEID_XTEST_POINTER,
+    crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+);
+
+/// The Receive batch of an XI1 `DeviceButtonPress` copy.
+const XI1_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Xi1(
+    crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET as u16,
+)]);
+
+/// The grab fact of a core implicit grab.
+const fn core_implicit(owner: u32, window: u32) -> Grab {
+    Grab::Pointer(PointerGrab {
+        owner,
+        window,
+        implicit: true,
+        passive: false,
+        via_xi2: false,
+    })
+}
+
+const fn xi1_implicit(owner: u32, window: u32) -> Grab {
+    Grab::Xi1 {
+        device: DEVICEID_XTEST_POINTER,
+        owner,
+        window,
+    }
+}
+
+fn setup_p15(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS | CORE_BUTTON_RELEASE);
+    select_core(f, B, FOCUS, CORE_BUTTON_PRESS | CORE_BUTTON_RELEASE);
+}
+
+const P15: Row = Row {
+    name: "p15_denied_candidate_is_not_the_implicit_owner",
+    setup: setup_p15,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: Some(&[core_implicit(B, FOCUS)]),
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Core, FOCUS)],
+        calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
+    },
+};
+
+/// A denied on C: B on P gets the press and owns the implicit grab; the release,
+/// with the pointer still over C, goes to B at P. Mutation (task 1's core
+/// candidate): the candidate is any walk recipient, denied or not, so A owns the
+/// grab and the release goes to A at C.
+#[test]
+fn p15_denied_candidate_is_not_the_implicit_owner() {
+    check_row(&P15);
+    let mut f = NotifyFixture::new();
+    setup_p15(&mut f);
+    for id in [SEND_CLIENT, A, B] {
+        f.drain(ClientId(id));
+    }
+    f.install_policy(|_, call| {
+        let denied = call.hook == ExtensionHook::Receive
+            && call.client.0 == A
+            && call.receive == Some(EventSubject::Window(ResourceId(CHILD)));
+        if denied { DENY } else { Decision::Allow }
+    });
+    drive(&mut f, press(XTEST_MASTER));
+    for id in [A, B] {
+        f.drain(ClientId(id));
+    }
+    drive(
+        &mut f,
+        Drive::Pointer {
+            origin: XTEST_MASTER,
+            kind: PointerEventKind::ButtonRelease,
+            button: 1,
+            to: POINTER,
+            delta: (0, 0),
+        },
+    );
+    let mut released = Vec::new();
+    for id in [A, B] {
+        let order = f.state.clients[&id].byte_order;
+        for frame in split_frames(&f.drain(ClientId(id)), order) {
+            released.extend(decode(frame, order).map(|seen| (id, seen)));
+        }
+    }
+    assert_eq!(released, vec![(B, (Kind::Core, FOCUS))], "release owner");
+}
+
+fn setup_p16(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+}
+
+const P16: Row = Row {
+    name: "p16_all_denied_no_implicit_grab",
+    setup: setup_p16,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: Some(&[]),
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+};
+
+/// A alone on C, denied: nobody receives the press and no pointer grab is
+/// active afterwards. Mutation (task 1's core candidate): the denied recipient
+/// still qualifies, so A owns an implicit grab it never received a press for.
+#[test]
+fn p16_all_denied_no_implicit_grab() {
+    check_row(&P16);
+}
+
+fn setup_p17(f: &mut NotifyFixture) {
+    tree(f);
+    // A owns C, so it is the implicit-grab owner among equal candidates there.
+    f.state
+        .resources
+        .window_mut(ResourceId(CHILD))
+        .expect("C")
+        .owner = ClientId(A);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+}
+
+const P17: Row = Row {
+    name: "p17_xi2_owner_preference_among_allowed",
+    setup: setup_p17,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: B,
+        window: CHILD,
+        implicit: true,
+        passive: false,
+        via_xi2: true,
+    })]),
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+            (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(A, CallKind::Xi2, CHILD), (B, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD), (B, CallKind::Xi2, CHILD)],
+    },
+};
+
+/// Both select the master pointer's XI2 press on C; A is the window's owner and
+/// wins with allow-all, and with A denied B owns the grab. Mutation (task 1's
+/// XI2 candidate): a denied copy still enters the owner preference.
+#[test]
+fn p17_xi2_owner_preference_among_allowed() {
+    check_row(&P17);
+    // The allow-all grab fact is A (the owner), not B.
+    let allow = run(&P17, Some(&[]));
+    assert_eq!(
+        allow.grab,
+        vec![Grab::Pointer(PointerGrab {
+            owner: A,
+            window: CHILD,
+            implicit: true,
+            passive: false,
+            via_xi2: true,
+        })]
+    );
+}
+
+fn setup_p18(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
+    select_xi1(f, B, CHILD, &[XI1_SLAVE_PRESS]);
+}
+
+const P18: Row = Row {
+    name: "p18_denied_slave_xi2_falls_to_xi1",
+    setup: setup_p18,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: Some(&[xi1_implicit(B, CHILD)]),
+    moved: &[Moved {
+        client: B,
+        window: CHILD,
+        child: 0,
+        event: C_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD), (B, XI1_PRESS_CALL, CHILD)],
+    },
+};
+
+/// Slave origin; A selects the slave's XI2 press on C, B its XI1 press on C. A
+/// denied: B gets the XI1 form at C and owns the XI1 implicit grab, with one
+/// call. Mutation: the protocol is chosen by selection (the XI2 selector wins
+/// though denied: B gets nothing); or the XI1 copy is checked a second time.
+#[test]
+fn p18_denied_slave_xi2_falls_to_xi1() {
+    check_row(&P18);
+}
+
+fn setup_p19(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
+    select_xi1(f, B, FOCUS, &[XI1_SLAVE_PRESS]);
+}
+
+const P19: Row = Row {
+    name: "p19_denied_xi1_press_continues",
+    setup: setup_p19,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, CHILD)],
+    denied_grab: Some(&[xi1_implicit(B, FOCUS)]),
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, FOCUS)],
+    },
+};
+
+/// A's XI1 press selector on C is denied, B's on P is not: the walk continues
+/// and B gets the press at P. Mutation: a denied XI1 selector stops the walk
+/// (selection decides the window), so B gets nothing.
+#[test]
+fn p19_denied_xi1_press_continues() {
+    check_row(&P19);
+}
+
+fn setup_p20(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
+    select_xi1(
+        f,
+        B,
+        CHILD,
+        &[XI1_SLAVE_PRESS, xi1_grab_class(DEVICEID_XTEST_POINTER)],
+    );
+}
+
+const P20: Row = Row {
+    name: "p20_xi1_implicit_owner_from_allowed",
+    setup: setup_p20,
+    drive: press(XTEST_SLAVE),
+    deny: &[(B, XI1_PRESS_CALL, CHILD)],
+    denied_grab: Some(&[xi1_implicit(A, CHILD)]),
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+            (B, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+        ],
+        calls: &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, CHILD)],
+    },
+};
+
+/// Two XI1 press selectors on C, the one that also selected the button grab
+/// class is denied: the other owns the XI1 implicit grab (allow-all: the grab
+/// class holder). Mutation: the owner is chosen among the selectors, not among
+/// the allowed recipients, so the denied B owns the grab.
+#[test]
+fn p20_xi1_implicit_owner_from_allowed() {
+    check_row(&P20);
+    let allow = run(&P20, Some(&[]));
+    assert_eq!(allow.grab, vec![xi1_implicit(B, CHILD)]);
+}
+
+fn setup_p20b(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
+    f.state
+        .xi1_passive_grabs
+        .push(crate::server::Xi1PassiveGrab {
+            owner: ClientId(B),
+            deviceid: DEVICEID_XTEST_POINTER,
+            grab_window: ResourceId(FOCUS),
+            detail: 0,
+            modifiers: 0x8000,
+            owner_events: false,
+            this_mode: 1,
+            other_mode: 1,
+            is_key: false,
+        });
+}
+
+const P20B: Row = Row {
+    name: "p20b_xi1_passive_activation_asks_no_selector",
+    setup: setup_p20b,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+        calls: &[],
+    },
+};
+
+/// An XI1 passive grab takes the slave press, so the router never reaches the
+/// selection walk: A's selector copy is not written and Receive is not asked
+/// (the activating write is Task 5's). Mutation: the route asks the XI1
+/// selectors although a passive grab matches (`xi1_routed` ignores it).
+#[test]
+fn p20b_xi1_passive_activation_asks_no_selector() {
+    check_row(&P20B);
 }

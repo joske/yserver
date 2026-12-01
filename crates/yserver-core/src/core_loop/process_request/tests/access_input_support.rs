@@ -66,6 +66,9 @@ type Call = (u32, CallKind, u32);
 pub(super) enum Kind {
     Core,
     Xi2(u16),
+    /// An XI1 `DeviceButtonPress`: its device. The frame carries the button in
+    /// its detail byte and the event window at byte 12, as a core frame does.
+    Xi1(u16),
     /// A raw key copy: its device, always on the root. A raw frame has no
     /// event window, so the grab-leg copy and the root-fanout copy decode the
     /// same; only the Receive trace tells them apart.
@@ -310,6 +313,18 @@ pub(super) fn select_core(f: &mut NotifyFixture, client: u32, window: u32, mask:
     ]
     .concat();
     send(f, client, CORE_CHANGE_WINDOW_ATTRIBUTES, 0, &body);
+}
+
+/// XI1 `SelectExtensionEvent` of `classes` (each `device << 8 | event code or
+/// class`) on `window` for `client`.
+pub(super) fn select_xi1(f: &mut NotifyFixture, client: u32, window: u32, classes: &[u32]) {
+    let mut body = window.to_le_bytes().to_vec();
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[0, 0]);
+    for class in classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
+    send(f, client, XI_MAJOR, 6, &body);
 }
 
 /// XI2 key selection of one device on `window` for `client`.
@@ -585,6 +600,14 @@ pub(super) fn decide(denied: &[Call], ev: u16, call: &RecordedExtensionCheck) ->
 pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
     match frame[0] & 0x7f {
         2..=6 => Some((Kind::Core, dec32(&frame[12..16], order))),
+        code if code
+            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET =>
+        {
+            Some((
+                Kind::Xi1(u16::from(frame[31] & 0x7f)),
+                dec32(&frame[12..16], order),
+            ))
+        }
         35 if frame[1] == XI2_MAJOR_OPCODE => match dec16(&frame[8..10], order) {
             2..=6 => Some((
                 Kind::Xi2(dec16(&frame[10..12], order)),
@@ -800,7 +823,7 @@ pub(super) fn delivered(name: &str, run: &Run, detail: u32) -> Vec<Frame> {
                     client.client
                 );
                 let keycode = match kind {
-                    Kind::Core => u32::from(frame[1]),
+                    Kind::Core | Kind::Xi1(_) => u32::from(frame[1]),
                     Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
                 assert_eq!(keycode, detail, "{name}: frame detail");

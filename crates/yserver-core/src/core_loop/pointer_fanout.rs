@@ -23,7 +23,7 @@ use buttons::{master_button_transition, pointer_button_transition};
 pub(in crate::core_loop) use owner_events::xtest_wire_valuators;
 use owner_events::{
     OwnerEventsRoute, OwnerProtocol, Xi1SelectionFilter, grab_for_form, owner_events_route,
-    xi1_device_mask_on_window, xi1_event_mask_bit, xi1_selection_filter_for_slave_grab,
+    xi1_batch, xi1_device_mask_on_window, xi1_event_mask_bit, xi1_selection_filter_for_slave_grab,
     xi1_window_selectors, xi1_window_selectors_with_grab_class, xi2_motion_targets_for_source,
 };
 
@@ -2130,8 +2130,22 @@ fn pointer_event_fanout_to_state_inner(
             && !state.xi1_active_grabs.contains_key(&deviceid)
             && !state.xi2_pointer_grabs.contains_key(&deviceid)
         {
+            // The slave press route asks Receive for the copies this dispatch
+            // writes: the XI2 slave form when it is routed here (no grab owns
+            // or redirects it), and the XI1 form when the router reaches the
+            // selection walk (not frozen, no passive grab takes the press).
+            let xi2_routed =
+                slave_form_emitted && owner_events_slave_route.is_none() && !xi2_grab_delivery;
+            let xi1_routed = xi2_routed
+                && !xi1_device_frozen(state, deviceid)
+                && xi1_matching_passive_grab(state, &q).is_none();
             slave_press_delivery = Some(resolve_slave_press_delivery(
-                state, target, deviceid, q.evcode,
+                state,
+                target,
+                deviceid,
+                q.evcode,
+                xi2_routed.then_some(&mut receive),
+                xi1_routed,
             ));
         }
         let extras = xi1_route_device_event(state, q, true, slave_press_delivery.as_ref());
@@ -2182,12 +2196,10 @@ fn pointer_event_fanout_to_state_inner(
     // Which forms this dispatch writes through a memo-decided route. A form
     // that is not written, or whose delivery a grab owns or redirects (its
     // owner's copy is a fixed recipient, checked at the write), routes its
-    // natural selectors by selection only. The slave press route is converted
-    // in a later task, so its copies are checked at the write as well.
-    let slave_form_checked = slave_form_emitted
-        && owner_events_slave_route.is_none()
-        && slave_press_delivery.is_none()
-        && !xi2_grab_delivery;
+    // natural selectors by selection only. The slave press route decides its
+    // XI2 recipients through the same memo, so they are written as they stand.
+    let slave_form_checked =
+        slave_form_emitted && owner_events_slave_route.is_none() && !xi2_grab_delivery;
     let master_grab_decided =
         master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let master_form_checked = master_form_emitted && !master_grab_decided;
@@ -3363,19 +3375,7 @@ pub(crate) fn xi1_route_device_event(
     // reprocessing pass skips grabs at or above the released grab's
     // window — "as though they were not present" (the replay floor).
     if is_press {
-        let matched = state
-            .xi1_passive_grabs
-            .iter()
-            .find(|g| {
-                g.deviceid == q.deviceid
-                    && (g.detail == 0 || g.detail == q.detail)
-                    && (g.modifiers == 0x8000 || g.modifiers == q.state_mask & 0x00ff)
-                    && xi1_window_in_chain(state, q.natural_target, g.grab_window)
-                    && !q
-                        .replay_floor
-                        .is_some_and(|floor| xi1_window_in_chain(state, floor, g.grab_window))
-            })
-            .copied();
+        let matched = xi1_matching_passive_grab(state, &q);
         if let Some(g) = matched {
             state.xi1_active_grabs.insert(
                 q.deviceid,
@@ -3530,12 +3530,52 @@ fn compute_xi1_route_targets(
     }
 }
 
+/// The XI1 passive grab an XI1 press activates, if any (the replay floor
+/// hides the grabs at or above the released one).
+fn xi1_matching_passive_grab(
+    state: &ServerState,
+    q: &crate::server::Xi1QueuedEvent,
+) -> Option<crate::server::Xi1PassiveGrab> {
+    state
+        .xi1_passive_grabs
+        .iter()
+        .find(|g| {
+            g.deviceid == q.deviceid
+                && (g.detail == 0 || g.detail == q.detail)
+                && (g.modifiers == 0x8000 || g.modifiers == q.state_mask & 0x00ff)
+                && xi1_window_in_chain(state, q.natural_target, g.grab_window)
+                && !q
+                    .replay_floor
+                    .is_some_and(|floor| xi1_window_in_chain(state, floor, g.grab_window))
+        })
+        .copied()
+}
+
+/// True when the router queues the device's XI1 events instead of delivering.
+fn xi1_device_frozen(state: &ServerState, deviceid: u16) -> bool {
+    state
+        .xi1_frozen
+        .get(&deviceid)
+        .is_some_and(crate::server::Xi1Freeze::frozen)
+}
+
+/// Chooses the protocol of a slave press: at each window from the target up,
+/// the slave XI2 selectors whose copy is allowed, else the XI1
+/// `DeviceButtonPress` selectors whose copy is allowed, else the parent. With a
+/// memo, an XI2 selection counts only if its copy is allowed (the same result
+/// the write reuses); `xi1_checked` says the router writes the XI1 form, so its
+/// selectors are asked too. The XI1 recipients returned are decided: the router
+/// writes them as they stand and picks the XI1 implicit owner among them.
 fn resolve_slave_press_delivery(
     state: &ServerState,
     target: ResourceId,
     deviceid: u16,
     xi1_evcode: u8,
+    mut receive: Option<&mut ReceiveMemo>,
+    xi1_checked: bool,
 ) -> SlavePressDelivery {
+    let xi1_description = xi1_batch(xi1_evcode);
+    let xi1_batch = EventBatch::new(&xi1_description);
     let mut window = target;
     for _ in 0..256 {
         let xi2_recipients = xi2_form_targets_for_source(
@@ -3544,7 +3584,7 @@ fn resolve_slave_press_delivery(
             Xi2PointerForm::Slave,
             xi2_evtype(PointerEventKind::ButtonPress),
             Some(deviceid),
-            None,
+            receive.as_deref_mut(),
         );
         if !xi2_recipients.is_empty() {
             return SlavePressDelivery::Xi2 {
@@ -3553,7 +3593,12 @@ fn resolve_slave_press_delivery(
             };
         }
 
-        let xi1_recipients = xi1_window_selectors(state, window, xi1_evcode, deviceid);
+        let mut xi1_recipients = xi1_window_selectors(state, window, xi1_evcode, deviceid);
+        if xi1_checked && let Some(memo) = receive.as_deref_mut() {
+            xi1_recipients.retain(|client| {
+                memo.allows(state, *client, EventSubject::Window(window), &xi1_batch)
+            });
+        }
         if !xi1_recipients.is_empty() {
             return SlavePressDelivery::Xi1 {
                 window,
