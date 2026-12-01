@@ -131,7 +131,12 @@ impl SceneCompositor {
         }
         if resolution.force_repaint {
             force_cursor_retry_repaint(state);
-            wake_output_for_cursor_retry(&mut self.scene_structure_dirty, state, result);
+            wake_output_for_cursor_retry(
+                &mut self.scene_structure_dirty,
+                &mut self.structure_raises,
+                state,
+                result,
+            );
         }
         true
     }
@@ -549,13 +554,15 @@ pub(super) fn cursor_transition_wakes_scene(result: CursorTransitionResult) -> b
 
 /// Wake only `state`'s output, so its retry is composed even while another
 /// output waits for a flip (#388).
+#[track_caller]
 pub(super) fn wake_output_for_cursor_retry(
     scene_structure_dirty: &mut bool,
+    raises: &mut crate::kms::render::telemetry::StructureRaises,
     state: &mut OutputSceneState,
     result: CursorTransitionResult,
 ) {
     if cursor_transition_wakes_scene(result) {
-        *scene_structure_dirty = true;
+        raises.raise(scene_structure_dirty);
         state.structure_wake = true;
     }
 }

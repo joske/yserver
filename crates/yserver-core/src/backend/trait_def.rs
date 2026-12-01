@@ -1132,6 +1132,7 @@ pub trait Backend {
     /// Not called per request: backend calls that change on-screen pixels
     /// or scene structure raise their own wake. Default is a no-op for
     /// backends (e.g. host-X11) that don't drive their own composite loop.
+    #[track_caller]
     fn mark_dirty(&mut self) {}
 
     /// Submit drawing before exposing its damage to an external compositor,

@@ -228,6 +228,7 @@ impl SceneCompositor {
             inner,
             root_overlay,
             scene_structure_dirty,
+            structure_raises,
             cursor_only_wake,
             ..
         } = self;
@@ -389,6 +390,7 @@ impl SceneCompositor {
         if carried_out {
             // Raise, not just keep: this tick may have run on presentation
             // damage alone, which the composing output's retire acks.
+            structure_raises.raise(scene_structure_dirty);
             for o in &mut inner.outputs {
                 o.structure_wake = true;
             }

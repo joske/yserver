@@ -146,6 +146,7 @@ impl SceneCompositor {
             inner: Some(inner),
             root_overlay: crate::kms::render::root_overlay::RootOverlay::default(),
             scene_structure_dirty: true,
+            structure_raises: crate::kms::render::telemetry::StructureRaises::from_env(),
             cursor_only_wake: false,
             structure_generation: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -353,6 +354,7 @@ impl SceneCompositor {
             inner: None,
             root_overlay: crate::kms::render::root_overlay::RootOverlay::default(),
             scene_structure_dirty: false,
+            structure_raises: crate::kms::render::telemetry::StructureRaises::from_env(),
             cursor_only_wake: false,
             structure_generation: 0,
             #[cfg(any(test, feature = "test-support"))]

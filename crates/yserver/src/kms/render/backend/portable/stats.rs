@@ -150,7 +150,10 @@ impl<P: Platform> XBackend<P> {
         // Phase B.1 Task 21: drain frame-builder close events into telemetry.
         self.drain_frame_builder_telemetry();
         // Per-second telemetry summary emission.
-        self.telemetry.maybe_emit(self.engine.pending_count());
+        self.telemetry.maybe_emit(
+            self.engine.pending_count(),
+            &mut self.scene.structure_raises,
+        );
     }
 
     /// Stage 5 Task 3 (render-composite generalization): drain

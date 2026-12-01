@@ -19,7 +19,117 @@
     reason = "Counter accessors are consumed by Stage 3+ perf gates + harness"
 )]
 
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+    panic::Location,
+    time::Instant,
+};
+
+fn loop_telemetry_enabled() -> bool {
+    matches!(
+        std::env::var_os("YSERVER_LOOP_TELEMETRY")
+            .as_deref()
+            .and_then(|s| s.to_str()),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Per-scene counters drained on the render telemetry interval.
+#[derive(Default)]
+pub struct StructureRaises {
+    sites: Option<BTreeMap<Option<usize>, RaiseSites>>,
+}
+
+type RaiseSites = HashMap<&'static Location<'static>, RaiseCounts>;
+
+#[derive(Default)]
+struct RaiseCounts {
+    total: u64,
+    first: u64,
+}
+
+impl StructureRaises {
+    pub(super) fn from_env() -> Self {
+        if loop_telemetry_enabled() {
+            Self::enabled()
+        } else {
+            Self::default()
+        }
+    }
+
+    fn enabled() -> Self {
+        Self {
+            sites: Some(BTreeMap::new()),
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn raise(&mut self, dirty: &mut bool) {
+        self.record(None, !*dirty);
+        *dirty = true;
+    }
+
+    #[track_caller]
+    pub(super) fn record(&mut self, output: Option<usize>, first: bool) {
+        if let Some(sites) = &mut self.sites {
+            let counts = sites
+                .entry(output)
+                .or_default()
+                .entry(Location::caller())
+                .or_default();
+            counts.total += 1;
+            counts.first += u64::from(first);
+        }
+    }
+
+    fn take_summary(&mut self) -> String {
+        let mut summary = String::new();
+        let mut sites = self
+            .sites
+            .as_mut()
+            .map_or_else(BTreeMap::new, std::mem::take);
+        summary.push_str("structure_raise/s[");
+        Self::write_sites(&mut summary, sites.remove(&None).unwrap_or_default());
+        summary.push_str("] structure_output_raise/s[");
+        for (index, (output, counts)) in sites.into_iter().enumerate() {
+            if index != 0 {
+                summary.push(' ');
+            }
+            write!(summary, "out{}[", output.expect("global sites removed")).unwrap();
+            Self::write_sites(&mut summary, counts);
+            summary.push(']');
+        }
+        summary.push(']');
+        summary
+    }
+
+    fn write_sites(out: &mut String, sites: RaiseSites) {
+        let total: u64 = sites.values().map(|counts| counts.total).sum();
+        let first: u64 = sites.values().map(|counts| counts.first).sum();
+        write!(out, "total={total} first={first}").unwrap();
+        let mut sites: Vec<_> = sites.into_iter().collect();
+        sites.sort_unstable_by_key(|(site, counts)| {
+            (
+                std::cmp::Reverse(counts.total),
+                std::cmp::Reverse(counts.first),
+                *site,
+            )
+        });
+        for (index, (site, counts)) in sites.into_iter().take(8).enumerate() {
+            write!(
+                out,
+                " site{}={}:{}:{}/{}",
+                index + 1,
+                site.file(),
+                site.line(),
+                counts.total,
+                counts.first
+            )
+            .unwrap();
+        }
+    }
+}
 
 use crate::kms::render::submit_trace::{SubmitEvent, SubmitTrace};
 
@@ -510,12 +620,7 @@ impl Telemetry {
     /// env var.
     #[must_use]
     pub fn new() -> Self {
-        let enabled = matches!(
-            std::env::var_os("YSERVER_LOOP_TELEMETRY")
-                .as_deref()
-                .and_then(|s| s.to_str()),
-            Some("1" | "true" | "yes" | "on")
-        );
+        let enabled = loop_telemetry_enabled();
         Self {
             enabled,
             last_emit: Instant::now(),
@@ -572,7 +677,7 @@ impl Telemetry {
     /// the display goes dark while clients keep drawing, and stays flat
     /// with the `before_block` reclaim drive
     /// (project_reclamation_starvation_leak).
-    pub fn maybe_emit(&mut self, submitted_depth: usize) {
+    pub fn maybe_emit(&mut self, submitted_depth: usize, structure_raises: &mut StructureRaises) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_emit);
         if dt < std::time::Duration::from_secs(1) {
@@ -592,6 +697,7 @@ impl Telemetry {
             self.last_emit = now;
             return;
         }
+        let structure_summary = structure_raises.take_summary();
         let denom = b.frames_with_compose.max(1);
         let avg_compose_cb_ns = b.compose_cb_record_ns / denom;
         let avg_gpu_render_ns = b.gpu_render_ns / denom;
@@ -730,7 +836,7 @@ impl Telemetry {
              active_staging_bytes_high_water={} \
              active_scratch_bytes_high_water={} \
              cursor_move_ebusy/s={} cursor_move_ebusy(lifetime)={} \
-             walk_cause/s[{walk_causes}] \
+             {structure_summary} walk_cause/s[{walk_causes}] \
              scene_full_walks/s[{full_walks}] scene_valid_ticks/s[{valid_ticks}] \
              submitted_queue_depth={}",
             b.paint_submits,
@@ -1782,7 +1888,7 @@ mod tests {
         // (logging is suppressed when env var unset, but bucket
         // reset still happens).
         t.enabled = true;
-        t.maybe_emit(0);
+        t.maybe_emit(0, &mut super::StructureRaises::default());
         assert_eq!(t.bucket.paint_submits, 0);
         assert_eq!(t.bucket.compose_cb_record_ns, 0);
         // Lifetime preserved.
@@ -1798,14 +1904,14 @@ mod tests {
         t.record_gpu_render_ns(100);
         t.record_composite_submit();
         t.last_emit = Instant::now() - std::time::Duration::from_secs(2);
-        t.maybe_emit(0);
+        t.maybe_emit(0, &mut super::StructureRaises::default());
         assert_eq!(t.avg_gpu_render_ns(), 100);
         assert_eq!(t.bucket.gpu_render_ns, 0);
 
         t.record_gpu_render_ns(200);
         t.record_composite_submit();
         t.last_emit = Instant::now() - std::time::Duration::from_secs(2);
-        t.maybe_emit(0);
+        t.maybe_emit(0, &mut super::StructureRaises::default());
         assert_eq!(t.avg_gpu_render_ns(), 200);
         assert_eq!(t.bucket.gpu_render_ns, 0);
     }
@@ -1924,5 +2030,38 @@ mod tests {
         assert_eq!(t.lifetime.submit_group_hist[3], 1); // 8
         assert_eq!(t.lifetime.submit_group_hist[4], 1); // 12
         assert_eq!(t.lifetime.submit_group_hist[5], 2); // 16, 32
+    }
+}
+
+#[cfg(test)]
+mod structure_raise_tests {
+    use super::StructureRaises;
+
+    #[test]
+    fn structure_raises_distinguish_callers_and_first_transitions() {
+        let mut raises = StructureRaises::enabled();
+        let mut dirty = false;
+        let first = line!() + 1;
+        raises.raise(&mut dirty);
+        let second = line!() + 1;
+        raises.raise(&mut dirty);
+
+        assert!(dirty);
+        let output_first = line!() + 1;
+        raises.record(Some(1), true);
+        let output_repeat = line!() + 1;
+        raises.record(Some(1), false);
+        let summary = raises.take_summary();
+        assert_eq!(
+            summary,
+            format!(
+                "structure_raise/s[total=2 first=1 site1={0}:{first}:1/1 site2={0}:{second}:1/0] structure_output_raise/s[out1[total=2 first=1 site1={0}:{output_first}:1/1 site2={0}:{output_repeat}:1/0]]",
+                file!(),
+            )
+        );
+        assert_eq!(
+            raises.take_summary(),
+            "structure_raise/s[total=0 first=0] structure_output_raise/s[]"
+        );
     }
 }

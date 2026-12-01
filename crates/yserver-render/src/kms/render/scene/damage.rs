@@ -10,8 +10,9 @@ use std::panic::Location;
 
 impl SceneCompositor {
     /// Raise the structure wake on every output (#388).
-    fn raise_structure_wake(&mut self) {
-        self.scene_structure_dirty = true;
+    #[track_caller]
+    pub fn raise_structure_dirty(&mut self) {
+        self.structure_raises.raise(&mut self.scene_structure_dirty);
         if let Some(inner) = self.inner.as_mut() {
             for o in &mut inner.outputs {
                 o.structure_wake = true;
@@ -19,8 +20,9 @@ impl SceneCompositor {
         }
     }
 
+    #[track_caller]
     pub(super) fn note_structure_change(&mut self) {
-        self.raise_structure_wake();
+        self.raise_structure_dirty();
         self.cursor_only_wake = false;
         self.structure_generation = self.structure_generation.wrapping_add(1);
     }
@@ -38,7 +40,7 @@ impl SceneCompositor {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
         }
         // A paint's own presentation damage tells a root readback it changed.
-        self.raise_structure_wake();
+        self.raise_structure_dirty();
     }
 
     /// Schedule the compose for a protocol paint without marking the scene
@@ -54,7 +56,7 @@ impl SceneCompositor {
         self.cursor_only_wake = false;
         if self.damage_audit_active() {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
-            self.raise_structure_wake();
+            self.raise_structure_dirty();
         }
     }
 
@@ -69,7 +71,7 @@ impl SceneCompositor {
         if self.damage_audit_active() {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
         }
-        self.raise_structure_wake();
+        self.raise_structure_dirty();
     }
 
     /// Whether the current dirty bit is attributable only to cursor motion.
@@ -143,7 +145,11 @@ impl SceneCompositor {
         if let Some(inner) = self.inner.as_mut()
             && let Some(o) = inner.outputs.get_mut(output_idx)
         {
+            let was_empty = o.scene_structure_damage.is_empty();
             o.scene_structure_damage.add(r);
+            if !o.scene_structure_damage.is_empty() {
+                self.structure_raises.record(Some(output_idx), was_empty);
+            }
             if let Some(id) = event_id {
                 note_damage_audit_contributions(inner, id, &[output_idx]);
             }

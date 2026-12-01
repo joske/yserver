@@ -256,7 +256,12 @@ impl SceneCompositor {
             }
             if resolution.force_repaint {
                 force_cursor_retry_repaint(state);
-                wake_output_for_cursor_retry(&mut self.scene_structure_dirty, state, cursor_result);
+                wake_output_for_cursor_retry(
+                    &mut self.scene_structure_dirty,
+                    &mut self.structure_raises,
+                    state,
+                    cursor_result,
+                );
             }
             let actually_sw_composed =
                 matches!(ack.cursor_mode_after_retire, OutputCursorMode::Sw { .. });

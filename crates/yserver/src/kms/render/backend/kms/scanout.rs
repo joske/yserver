@@ -4630,7 +4630,10 @@ impl KmsBackend {
             // Root direct ownership still holds the complete output set, while
             // per-output owners leave unrelated CRTCs available above.
             self.drain_render_telemetry();
-            self.telemetry.maybe_emit(self.engine.pending_count());
+            self.telemetry.maybe_emit(
+                self.engine.pending_count(),
+                &mut self.scene.structure_raises,
+            );
             self.drain_paint_submit_telemetry();
             return Ok(());
         }

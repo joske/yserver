@@ -622,6 +622,7 @@ pub struct SceneCompositor {
     /// still holds its wake. A bare write of `true` while no output holds one
     /// counts as a wake on every output ([`structure_wake_for`]).
     pub scene_structure_dirty: bool,
+    pub structure_raises: crate::kms::render::telemetry::StructureRaises,
     /// True when the outstanding structure-dirty wake was caused only by a
     /// software-cursor position change. Any ordinary scene wake clears it.
     cursor_only_wake: bool,
