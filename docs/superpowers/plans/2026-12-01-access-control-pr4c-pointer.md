@@ -97,13 +97,13 @@ Rules (spec l.414–429, 431–440):
 - Activation, `CheckGrabForSyncs`, the stored event, confinement and the activation crossings are untouched.
 
 - [ ] **Step 1: failing tests:**
-  - `p9_denied_owner_copy_continues_the_natural_walk`: core `GrabPointer` owner_events by O on G, O selects ButtonPress on C and P; deny O@C → O gets it at P; O's trace [C, P]. Kills: qualifying by selection; a second check on the write.
-  - `p10_denied_owner_with_allowed_foreign_falls_back`: O on C denied, F on C allowed, grab mask has ButtonPress → O gets it at G; trace O@C then O@G. Kills: the fallback reusing the memo.
-  - `p11_denied_foreign_selector_does_not_reject`: F alone on C denied, O on P → O at P. Variant: O and F on C, O allowed → no call for F.
-  - `p12_owner_qualifies_in_a_later_protocol`: F master XI2 on C, O core on C; allowed → O core at C, no F call; O denied → F's allowed XI2 rejects → fallback to G. Kills: foreign evaluated before the owner; latching F before O's core. Review focus 4.
-  - `p13_grab_window_denial_counts_as_delivered`: owner_events false, O denied at G → no bytes for anyone (C's selectors included), grab still active. Same row through `XIGrabDevice` (master, XI2).
-  - `p14_xi2_owner_events_fallback_is_fresh`: `XIGrabDevice` master owner_events by O with ButtonPress in the mask; O selects XI2 on C, denied; F XI2 on C allowed → O at G; trace O@C, O@G.
-  - `p15_denied_activating_press_still_activates_and_freezes`: sync `GrabButton` by O on G; deny O@G → no bytes; `active_pointer_grab` set; the master's `xi1_frozen` entry is `FrozenWithEvent` with the press stored; a following motion is queued. Same through `XIPassiveGrabDevice`. Review focus 5.
+  - `p8_denied_owner_copy_continues_the_natural_walk`: core `GrabPointer` owner_events by O on G, O selects ButtonPress on C and P; deny O@C → O gets it at P; O's trace [C, P]. Kills: qualifying by selection; a second check on the write.
+  - `p9_denied_owner_with_allowed_foreign_falls_back`: O on C denied, F on C allowed, grab mask has ButtonPress → O gets it at G; trace O@C then O@G. Kills: the fallback reusing the memo.
+  - `p10_denied_foreign_selector_does_not_reject`: F alone on C denied, O on P → O at P. Variant: O and F on C, O allowed → no call for F.
+  - `p11_owner_qualifies_in_a_later_protocol`: F master XI2 on C, O core on C; allowed → O core at C, no F call; O denied → F's allowed XI2 rejects → fallback to G. Kills: foreign evaluated before the owner; latching F before O's core. Review focus 4.
+  - `p12_grab_window_denial_counts_as_delivered`: owner_events false, O denied at G → no bytes for anyone (C's selectors included), grab still active. Same row through `XIGrabDevice` (master, XI2).
+  - `p13_xi2_owner_events_fallback_is_fresh`: `XIGrabDevice` master owner_events by O with ButtonPress in the mask; O selects XI2 on C, denied; F XI2 on C allowed → O at G; trace O@C, O@G.
+  - `p14_denied_activating_press_still_activates_and_freezes`: sync `GrabButton` by O on G; deny O@G → no bytes; `active_pointer_grab` set; the master's `xi1_frozen` entry is `FrozenWithEvent` with the press stored; a following motion is queued. Same through `XIPassiveGrabDevice`. Review focus 5.
 - [ ] **Step 2:** run; Expected: p8, p9, p10, p11 (denied row) and p13 FAIL; p12 and p14 may pass (the grab-window writes become `Fresh` here, and these rows guard it).
 - [ ] **Step 3: implement.**
 - [ ] **Step 4:** run the filter, `pointer_fanout::tests` (grab and XTS-derived rows) and the whole `--lib`. Expected PASS.
@@ -118,11 +118,11 @@ Rules (spec l.414–429, 431–440):
 Rules (spec l.392–397): Receive-denied candidates leave each winner calculation, which then runs as today; no candidate → no implicit grab. `resolve_slave_press_delivery` takes the memo: at each window, the allowed slave XI2 selectors, else the allowed XI1 `DeviceButtonPress` selectors (XI1 description), else the parent. Its recipients are already decided: the XI1 write the router makes for them must not check again (Task 5 relies on this).
 
 - [ ] **Step 1: failing tests:**
-  - `p16_denied_candidate_is_not_the_implicit_owner`: A core on C denied, B core on P → B gets the press, B owns the implicit grab: after moving the pointer over C, the release goes to B at P.
-  - `p17_all_denied_no_implicit_grab`: A alone on C, denied → `active_pointer_grab` is `None` after the press.
-  - `p18_xi2_owner_preference_among_allowed`: the window's owner W and another client X both select master XI2 on C; deny W → X owns the implicit grab (today W would).
-  - `p19_denied_slave_xi2_falls_to_xi1`: slave origin; X slave XI2 on C denied, Y XI1 `DeviceButtonPress` on C → Y gets `DeviceButtonPress` at C and owns the XI1 implicit grab; Y's trace has one call. Kills: protocol choice by selection; a second XI1 check.
-  - `p20_denied_xi1_press_continues`: Y XI1 on C denied, Z XI1 on P → Z.
+  - `p15_denied_candidate_is_not_the_implicit_owner`: A core on C denied, B core on P → B gets the press, B owns the implicit grab: after moving the pointer over C, the release goes to B at P.
+  - `p16_all_denied_no_implicit_grab`: A alone on C, denied → `active_pointer_grab` is `None` after the press.
+  - `p17_xi2_owner_preference_among_allowed`: the window's owner W and another client X both select master XI2 on C; deny W → X owns the implicit grab (today W would).
+  - `p18_denied_slave_xi2_falls_to_xi1`: slave origin; X slave XI2 on C denied, Y XI1 `DeviceButtonPress` on C → Y gets `DeviceButtonPress` at C and owns the XI1 implicit grab; Y's trace has one call. Kills: protocol choice by selection; a second XI1 check.
+  - `p19_denied_xi1_press_continues`: Y XI1 on C denied, Z XI1 on P → Z.
 - [ ] **Step 2:** run; Expected: p18, p19 FAIL; p15–p17 pass if Task 1 holds (they pin it).
 - [ ] **Step 3: implement.**
 - [ ] **Step 4:** run the filter + whole `--lib`. Expected PASS.
@@ -138,9 +138,9 @@ Rules (spec l.392–397): Receive-denied candidates leave each winner calculatio
 Rules (spec l.455–475): each raw root copy (slave and master fanouts, recipients and order unchanged) is checked with subject `Window(ROOT_WINDOW)` through `fanout_event_to_clients_with_receive`; a denial drops only that copy. The scroll Motion of a wheel press follows the ordinary walk: `xi2_motion_targets_for_source(.., Some(&memo))`, natural writes `Decided`, grab-window writes `Fresh`. The scroll stop routes with `None` (today's window) and checks each recipient once with the two-Motion batch; a denial drops both events and the walk does not resume.
 
 - [ ] **Step 1: failing tests:**
-  - `p21_denied_raw_root_copy_drops_only_that_copy`: A and B select master RawButtonPress on root, S selects the slave form; deny A → B and S get theirs.
-  - `p22_scroll_motion_follows_the_walk`: wheel press (button 4) from a source with a scroll class; X master XI2 Motion on C denied, Y on P → Y gets the scroll Motion at P.
-  - `p23_scroll_stop_is_not_rerouted`: `emit_scroll_stop_to_state`; X on C denied, Y on P → nobody gets the stop; X's trace has one call whose batch is two XI2 Motion descriptions; Y has none. Allowed → X gets both events. Kills: routing the stop through the memo; one check per event.
+  - `p20_denied_raw_root_copy_drops_only_that_copy`: A and B select master RawButtonPress on root, S selects the slave form; deny A → B and S get theirs.
+  - `p21_scroll_motion_follows_the_walk`: wheel press (button 4) from a source with a scroll class; X master XI2 Motion on C denied, Y on P → Y gets the scroll Motion at P.
+  - `p22_scroll_stop_is_not_rerouted`: `emit_scroll_stop_to_state`; X on C denied, Y on P → nobody gets the stop; X's trace has one call whose batch is two XI2 Motion descriptions; Y has none. Allowed → X gets both events. Kills: routing the stop through the memo; one check per event.
 - [ ] **Step 2:** run; Expected: p20, p21, p22 FAIL.
 - [ ] **Step 3: implement.**
 - [ ] **Step 4:** run the filter, the raw and scroll rows in `pointer_fanout::tests`, and the whole `--lib`. Expected PASS.
@@ -165,10 +165,10 @@ Rules:
 - XI1 implicit owner: computed from the allowed recipients; none → no implicit grab.
 
 - [ ] **Step 1: failing tests:**
-  - `p24_denied_xi1_selector_advances_the_walk`: slave origin motion; X `DeviceMotionNotify` on C denied, Y on P → Y at P.
-  - `p25_device_motion_and_valuator_are_one_batch`: X selects `DeviceMotionNotify` on C. Allowed → both frames; denied → neither, one call with the two-description batch. Kills: checking per event.
-  - `p26_xi1_grab`: `GrabDevice` owner_events by O on G; O selects on C, denied → O at G, trace O@C, O@G. `owner_events` false, O denied → no bytes, grab active.
-  - `p27_xi1_implicit_owner_from_allowed`: two XI1 press selectors on C, the one with the grab class denied → the other owns the implicit grab.
+  - `p23_denied_xi1_selector_advances_the_walk`: slave origin motion; X `DeviceMotionNotify` on C denied, Y on P → Y at P.
+  - `p24_device_motion_and_valuator_are_one_batch`: X selects `DeviceMotionNotify` on C. Allowed → both frames; denied → neither, one call with the two-description batch. Kills: checking per event.
+  - `p25_xi1_grab`: `GrabDevice` owner_events by O on G; O selects on C, denied → O at G, trace O@C, O@G. `owner_events` false, O denied → no bytes, grab active.
+  - `p26_xi1_implicit_owner_from_allowed`: two XI1 press selectors on C, the one with the grab class denied → the other owns the implicit grab.
   - `k16_xi1_focused_key_denial_advances_the_focus_walk` (in `access_key_input.rs`): XTEST keyboard origin; X `DeviceKeyPress` on C (pointer window under focus F) denied, Y on F → Y at F.
   - `k17_xi1_detectable_repeat_release_stops_without_a_check`: synthetic repeat release; X (detectable repeat) selects `DeviceKeyRelease` on C, Y on F → nothing written, no call for X.
 - [ ] **Step 2:** run; Expected: p23, p24, p25 (first row), p26, k16 FAIL; k17 passes (guard).
