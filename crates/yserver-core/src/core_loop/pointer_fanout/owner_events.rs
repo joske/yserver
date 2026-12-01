@@ -140,6 +140,7 @@ pub(super) fn xi2_motion_targets_for_source(
                     Some(XI_MOTION),
                     None,
                     None,
+                    false,
                 )
             } else {
                 OwnerEventsRoute::Fallback
@@ -264,6 +265,7 @@ pub(super) fn xi1_selection_filter_for_slave_grab(
             Some(evtype),
             Some(class),
             None,
+            false,
         )
     } else {
         OwnerEventsRoute::Fallback
@@ -415,7 +417,8 @@ struct RouteLeg {
 /// copy is allowed; only if it qualifies in none are the foreign selectors of
 /// every protocol evaluated (no short-circuit), and any allowed one rejects
 /// the walk. A denied copy is a non-delivery: it neither qualifies the owner
-/// nor rejects. The core copy's event code is the XI2 event type (4, 5, 6 are
+/// nor rejects. `core_checked` says whether the core leg's copies are asked
+/// at all. The core copy's event code is the XI2 event type (4, 5, 6 are
 /// shared); a caller with no `xi2_evtype` has no core leg to check.
 pub(super) fn owner_events_route(
     state: &ServerState,
@@ -429,6 +432,7 @@ pub(super) fn owner_events_route(
     xi2_evtype: Option<u16>,
     xi1_mask: Option<u32>,
     mut receive: Option<&mut ReceiveMemo>,
+    core_checked: bool,
 ) -> OwnerEventsRoute {
     let mut current = start;
     let mut x = start_x;
@@ -465,7 +469,10 @@ pub(super) fn owner_events_route(
             legs.push(RouteLeg {
                 protocol: OwnerProtocol::Core,
                 selectors: crate::core_loop::fanout::subscribers_by_id(state, current, core_mask),
+                // A dispatch whose core copy was not routed by the core grab
+                // block (an activation) leaves the core leg selection-only.
                 batch: xi2_evtype
+                    .filter(|_| core_checked)
                     .and_then(|evtype| u8::try_from(evtype).ok())
                     .map(crate::access::EventDescription::core)
                     .into_iter()

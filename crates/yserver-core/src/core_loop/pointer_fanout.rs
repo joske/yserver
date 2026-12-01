@@ -1421,6 +1421,10 @@ fn pointer_event_fanout_to_state_inner(
 
     // ── Core fanout ─────────────────────────────────────────────────
     let mut handled_core_via_grab = false;
+    // Whether the core grab block routed this dispatch's core copy (its
+    // `owner_events_route` asked for the core copies). An activation dispatch
+    // is not routed there, so its XI2 route must not ask for core copies.
+    let mut core_grab_routed = false;
     let mut deferred_core_events = Vec::new();
 
     // Step 2 — active-grab redirection (core events only).
@@ -1437,6 +1441,7 @@ fn pointer_event_fanout_to_state_inner(
         && let Some((grab_window, grab_client, gx, gy, owner_events, via_xi2, grab_event_mask)) =
             active_pointer_grab_target(state, grab)
     {
+        core_grab_routed = true;
         // Xorg DeliverGrabbedEvent's owner_events=true rule is NOT
         // "the immediate hit window is owned by the grab client".
         // It is "the event would normally be reported to the grab
@@ -1465,6 +1470,7 @@ fn pointer_event_fanout_to_state_inner(
                     Some(xi2_evtype(event.kind)),
                     None,
                     Some(&mut receive),
+                    true,
                 )
             });
         if let Some(route) = natural_route {
@@ -1776,6 +1782,20 @@ fn pointer_event_fanout_to_state_inner(
         event.kind,
         PointerEventKind::EnterNotify | PointerEventKind::LeaveNotify
     );
+    // The forms this dispatch writes, decided once. Receive is asked about a
+    // form's copies (route, grab-window fallback) only if the form is emitted;
+    // a grab that decides the master form is a further condition of the
+    // natural selectors, not of the form.
+    let master_form_emitted = !is_crossing
+        && replay_has_master_form
+        && button_transition.master_accepted
+        && (replay.is_some()
+            || xi_source.slave_deviceid.is_none()
+            || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID));
+    let slave_form_emitted = !is_crossing
+        && xi_source.slave_deviceid.is_some()
+        && replay_has_slave_form
+        && button_transition.source_accepted;
     if !handled_core_via_grab
         && button_transition.master_accepted
         && (top_level_id_opt.is_some() || is_crossing)
@@ -1848,12 +1868,8 @@ fn pointer_event_fanout_to_state_inner(
         } else {
             (target, top_level_id)
         };
-        let master_form_written = !is_crossing
+        let master_form_written = master_form_emitted
             && !is_replay
-            && replay_has_master_form
-            && (replay.is_some()
-                || xi_source.slave_deviceid.is_none()
-                || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID))
             && !master_form_decided_by_grab(
                 state,
                 xi_source,
@@ -2048,7 +2064,8 @@ fn pointer_event_fanout_to_state_inner(
                 pointer_mask_bit(event.kind, event.state),
                 Some(xi2_evtype(event.kind)),
                 xi1_class,
-                Some(&mut receive),
+                slave_form_emitted.then_some(&mut receive),
+                false,
             )
         } else {
             OwnerEventsRoute::Fallback
@@ -2167,26 +2184,13 @@ fn pointer_event_fanout_to_state_inner(
     // owner's copy is a fixed recipient, checked at the write), routes its
     // natural selectors by selection only. The slave press route is converted
     // in a later task, so its copies are checked at the write as well.
-    let xi2_crossing = matches!(
-        event.kind,
-        PointerEventKind::EnterNotify | PointerEventKind::LeaveNotify
-    );
-    let slave_form_checked = !xi2_crossing
-        && xi_source.slave_deviceid.is_some()
-        && replay_has_slave_form
-        && button_transition.source_accepted
+    let slave_form_checked = slave_form_emitted
         && owner_events_slave_route.is_none()
         && slave_press_delivery.is_none()
         && !xi2_grab_delivery;
     let master_grab_decided =
         master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
-    let master_form_checked = !xi2_crossing
-        && replay_has_master_form
-        && button_transition.master_accepted
-        && (replay.is_some()
-            || xi_source.slave_deviceid.is_none()
-            || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID))
-        && !master_grab_decided;
+    let master_form_checked = master_form_emitted && !master_grab_decided;
     let mut xi2_slave_only_targets: Vec<ClientId> = Vec::new();
     let mut xi2_targets = if matches!(
         event.kind,
@@ -2320,7 +2324,8 @@ fn pointer_event_fanout_to_state_inner(
                 pointer_mask_bit(event.kind, event.state),
                 Some(xi2_evtype),
                 None,
-                Some(&mut receive),
+                master_form_emitted.then_some(&mut receive),
+                core_grab_routed,
             )
         } else {
             OwnerEventsRoute::Fallback
@@ -2337,12 +2342,8 @@ fn pointer_event_fanout_to_state_inner(
             }
             OwnerEventsRoute::Fallback if via_xi2 => {
                 // The grab window's attempt: one fresh check before the mask.
-                xi2_grab_window_allowed = receive_allows(
-                    state,
-                    grab_client,
-                    EventSubject::Window(grab_window),
-                    &EventBatch::new(std::slice::from_ref(&xi2_grab_description)),
-                );
+                xi2_grab_window_allowed = !master_form_emitted
+                    || grab_window_allows(state, grab_client, grab_window, &xi2_grab_description);
                 if xi2_grab_accepts_event(grab.xi2_mask) {
                     if !xi2_targets.contains(&grab_client) {
                         xi2_targets.push(grab_client);
@@ -2379,12 +2380,8 @@ fn pointer_event_fanout_to_state_inner(
                     active_pointer_grab_target(state, grab)
                         .expect("resolved slave grab keeps its owner and window");
                 // The grab window's attempt: one fresh check before the mask.
-                xi2_slave_grab_window_allowed = receive_allows(
-                    state,
-                    grab_client,
-                    EventSubject::Window(grab_window),
-                    &EventBatch::new(std::slice::from_ref(&xi2_grab_description)),
-                );
+                xi2_slave_grab_window_allowed = !slave_form_emitted
+                    || grab_window_allows(state, grab_client, grab_window, &xi2_grab_description);
                 if xi2_grab_accepts_event(grab.xi2_mask) {
                     if !xi2_targets.contains(&grab.owner) {
                         xi2_targets.push(grab.owner);
@@ -2922,7 +2919,9 @@ fn pointer_event_fanout_to_state_inner(
                     ),
                 )
             } else {
-                // `scroll_motion_only_grab` writes no bytes, so it asks nothing.
+                // `scroll_motion_only_grab` writes no bytes, so this write asks nothing; the grab
+                // window's fallback attempt was already checked, before the mask, where
+                // the route resolved.
                 // A grab attempt (fixed window, grab owner) is a fresh check. Any other
                 // copy is the natural attempt, so it reuses a decision the memo holds
                 // for this client, window and description (a slave and a master form
@@ -4214,28 +4213,42 @@ fn master_form_decided_by_grab(
             .is_some()
 }
 
-/// A core grab's grab-window attempt: one fresh Receive check for the grab
-/// owner's core copy, made before the grab mask and the `via_xi2` guard
+/// A grab-window attempt: one fresh Receive check for the grab owner's copy
+/// of `description`, made before the grab mask and the core interference guard
 /// (`dix/events.c:4388-4398`). A denial counts as delivered: the caller still
 /// consumes the event, and the write that follows an allowed result is
 /// unchecked. A grab owner that is gone is not asked and gets nothing.
+fn grab_window_allows(
+    state: &ServerState,
+    owner: ClientId,
+    grab_window: ResourceId,
+    description: &EventDescription,
+) -> bool {
+    if !state.policies_installed() {
+        return true;
+    }
+    state.clients.contains_key(&owner.0)
+        && receive_allows(
+            state,
+            owner,
+            EventSubject::Window(grab_window),
+            &EventBatch::new(std::slice::from_ref(description)),
+        )
+}
+
+/// `grab_window_allows` for a core grab's core copy of a pointer event.
 fn core_grab_window_allows(
     state: &ServerState,
     owner: ClientId,
     grab_window: ResourceId,
     kind: PointerEventKind,
 ) -> bool {
-    if !state.policies_installed() {
-        return true;
-    }
-    let description = EventDescription::core(core_pointer_event_type(kind));
-    state.clients.contains_key(&owner.0)
-        && receive_allows(
-            state,
-            owner,
-            EventSubject::Window(grab_window),
-            &EventBatch::new(std::slice::from_ref(&description)),
-        )
+    grab_window_allows(
+        state,
+        owner,
+        grab_window,
+        &EventDescription::core(core_pointer_event_type(kind)),
+    )
 }
 
 struct DeferredCorePointerEvent {

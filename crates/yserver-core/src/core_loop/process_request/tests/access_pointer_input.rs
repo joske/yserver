@@ -711,6 +711,7 @@ fn p7_no_check_for_a_form_not_emitted() {
 const CORE_GRAB_POINTER: u8 = 26;
 const CORE_GRAB_BUTTON: u8 = 28;
 const XI_PASSIVE_GRAB_DEVICE: u8 = 54;
+const XI_ALLOW_EVENTS: u8 = 53;
 
 /// `GrabPointer` by `owner` on `window`, asynchronous, with the core event mask.
 fn grab_pointer(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool, mask: u32) {
@@ -763,6 +764,7 @@ fn xi_passive_grab_button(
     device: u16,
     window: u32,
     sync: bool,
+    owner_events: bool,
     mask: u32,
 ) {
     let mut body = Vec::with_capacity(36);
@@ -773,7 +775,7 @@ fn xi_passive_grab_button(
     body.extend_from_slice(&device.to_le_bytes());
     body.extend_from_slice(&1_u16.to_le_bytes()); // one modifier
     body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
-    body.extend_from_slice(&[0, u8::from(!sync), 1, 0]); // Button, mode, async paired, not owner_events
+    body.extend_from_slice(&[0, u8::from(!sync), 1, u8::from(owner_events)]); // Button, mode, async paired, owner_events
     body.extend_from_slice(&0_u16.to_le_bytes()); // pad
     body.extend_from_slice(&mask.to_le_bytes());
     body.extend_from_slice(&0x8000_0000_u32.to_le_bytes()); // XIAnyModifier
@@ -862,11 +864,44 @@ const P9: Row = Row {
     },
 };
 
+/// The core grab window is C itself: O core on C (denied), F master XI2 on C
+/// (allowed). The core fallback is a distinct attempt, so O is asked at C again.
+fn setup_p9_core_same_window(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    grab_pointer(f, A, CHILD, true, CORE_BUTTON_PRESS);
+}
+
+const P9_CORE_SAME_WINDOW: Row = Row {
+    name: "p9_denied_owner_with_allowed_foreign_falls_back",
+    setup: setup_p9_core_same_window,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[
+            (A, CallKind::Core, CHILD),
+            (B, CallKind::Xi2, CHILD),
+            (A, CallKind::Core, CHILD),
+        ],
+    },
+};
+
 /// Mutation: the denied owner keeps walking (or is dropped) although an allowed
-/// foreign selector rejects the walk, so the grab window gets no copy.
+/// foreign selector rejects the walk, so the grab window gets no copy; or the
+/// core fallback takes the memo's result for (O, G, core) instead of a fresh
+/// check (the same-window row then has one call for O, not two).
 #[test]
 fn p9_denied_owner_with_allowed_foreign_falls_back() {
     check_row(&P9);
+    check_row(&P9_CORE_SAME_WINDOW);
 }
 
 // ---- P10 -----------------------------------------------------------------
@@ -1140,6 +1175,7 @@ fn p13_xi2_owner_events_fallback_is_fresh() {
 /// fixture to inspect the grab, freeze and queue.
 struct Activation {
     f: NotifyFixture,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<super::extensions::RecordedExtensionCheck>>>,
     calls: Vec<(u32, u32, bool)>,
 }
 
@@ -1163,23 +1199,33 @@ fn activate_denied(
         if denied { DENY } else { Decision::Allow }
     });
     drive(&mut f, press(origin));
-    let calls = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|call| call.hook == ExtensionHook::Receive)
-        .map(|call| {
-            let Some(EventSubject::Window(subject)) = call.receive else {
-                panic!("pointer Receive subject {:?}", call.receive);
-            };
-            let events = call.events.as_deref().expect("Receive batch");
-            (call.client.0, subject.0, events[0].extension.is_some())
-        })
-        .collect();
-    Activation { f, calls }
+    let mut run = Activation {
+        f,
+        seen,
+        calls: Vec::new(),
+    };
+    run.calls = run.receive_calls();
+    run
 }
 
 impl Activation {
+    /// Every Receive call so far: (client, event window, XI2 or core).
+    fn receive_calls(&self) -> Vec<(u32, u32, bool)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.hook == ExtensionHook::Receive)
+            .map(|call| {
+                let Some(EventSubject::Window(subject)) = call.receive else {
+                    panic!("pointer Receive subject {:?}", call.receive);
+                };
+                let events = call.events.as_deref().expect("Receive batch");
+                (call.client.0, subject.0, events[0].extension.is_some())
+            })
+            .collect()
+    }
+
     /// No client was sent a byte, in particular nobody got the denied press.
     fn assert_no_bytes(&mut self) {
         for id in [SEND_CLIENT, A, B] {
@@ -1244,13 +1290,29 @@ fn p14_denied_activating_press_still_activates_and_freezes() {
 
 fn setup_p14_xi2_master_from_slave(f: &mut NotifyFixture) {
     tree(f);
-    xi_passive_grab_button(f, A, DEVICEID_MASTER_POINTER, ROOT, true, XI_BUTTON_PRESS);
+    xi_passive_grab_button(
+        f,
+        A,
+        DEVICEID_MASTER_POINTER,
+        ROOT,
+        true,
+        false,
+        XI_BUTTON_PRESS,
+    );
 }
 
 fn setup_p14_xi2_master_origin(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    xi_passive_grab_button(f, A, DEVICEID_MASTER_POINTER, ROOT, true, XI_BUTTON_PRESS);
+    xi_passive_grab_button(
+        f,
+        A,
+        DEVICEID_MASTER_POINTER,
+        ROOT,
+        true,
+        false,
+        XI_BUTTON_PRESS,
+    );
 }
 
 /// The motion that follows the activating press, from `origin`.
@@ -1271,7 +1333,9 @@ fn follow_with_motion(run: &mut Activation, origin: InputOrigin) {
 /// A sync `XIPassiveGrabDevice` on the master from an attached slave origin:
 /// A's copy on G is denied, nobody else gets the press, and the grab still
 /// freezes with the press stored. The next motion delivers its slave part and
-/// defers the master part behind the freeze.
+/// defers the master part behind the freeze. Mutation: the XI2 master block asks
+/// for the grab window without the emitted-form gate (a phantom call after the
+/// motion, and a second one at the thaw).
 #[test]
 fn p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin() {
     let mut run = activate_denied(setup_p14_xi2_master_from_slave, XTEST_SLAVE, A, ROOT);
@@ -1287,6 +1351,25 @@ fn p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin() {
     assert_eq!(
         run.queued(),
         vec![(DEVICEID_MASTER_POINTER, "HostPointerMaster")]
+    );
+    // The deferred master part is not written yet, so nobody is asked for it.
+    assert_eq!(
+        run.receive_calls(),
+        run.calls,
+        "no call for the deferred master part"
+    );
+    // Thawing runs the master part: that is the one attempt, asked once.
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&DEVICEID_MASTER_POINTER.to_le_bytes());
+    body.extend_from_slice(&[0, 0]); // XIAsyncDevice
+    send(&mut run.f, A, XI_MAJOR, XI_ALLOW_EVENTS, &body);
+    let mut expected = run.calls.clone();
+    expected.push((A, ROOT, true));
+    assert_eq!(
+        run.receive_calls(),
+        expected,
+        "one call when the master part runs"
     );
 }
 
@@ -1307,4 +1390,77 @@ fn p14_denied_xi2_activating_press_from_a_master_origin_still_freezes() {
     run.assert_frozen_with_press(DEVICEID_MASTER_POINTER);
     follow_with_motion(&mut run, XTEST_MASTER);
     assert_eq!(run.queued(), vec![(DEVICEID_MASTER_POINTER, "HostPointer")]);
+}
+
+// ---- I2 ------------------------------------------------------------------
+
+/// An async `GrabButton` with owner_events on G: the activation dispatch writes
+/// only the activating press, on G. O selects core on C and XI2 on P. The core
+/// grab block did not route this dispatch, so the XI2 route asks nothing about
+/// O's core copy at C, and a denial there changes nothing.
+fn setup_activation_owner_events(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    select_xi2(f, A, FOCUS, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    grab_button(f, A, ROOT, true, false);
+}
+
+const ACTIVATION_OWNER_EVENTS: Row = Row {
+    name: "activation_route_asks_no_core_copy",
+    setup: setup_activation_owner_events,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+};
+
+/// Mutation: the XI2 block's route asks the core leg in an activation dispatch
+/// (`core_checked` true): the denied run then has an O@C core call and walks
+/// on to an XI2 press at P.
+#[test]
+fn activation_route_asks_no_core_copy() {
+    check_row(&ACTIVATION_OWNER_EVENTS);
+}
+
+fn setup_p14_owner_events_from_slave(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_MOTION);
+    xi_passive_grab_button(
+        f,
+        A,
+        DEVICEID_MASTER_POINTER,
+        ROOT,
+        true,
+        true,
+        XI_BUTTON_PRESS | XI_MOTION,
+    );
+}
+
+/// The same sync master grab with owner_events, and A selecting the master XI2
+/// motion on C: the follow-up slave motion defers its master part, so the
+/// route that would ask A@C for that copy must not ask yet.
+/// Mutation: the master block's route takes the memo although the master form
+/// is not emitted in this dispatch (a phantom A@C call).
+#[test]
+fn p14_deferred_master_part_asks_nothing_in_the_route() {
+    let mut run = activate_denied(setup_p14_owner_events_from_slave, XTEST_SLAVE, A, ROOT);
+    let before = run.receive_calls();
+    follow_with_motion(&mut run, XTEST_SLAVE);
+    assert_eq!(
+        run.queued(),
+        vec![(DEVICEID_MASTER_POINTER, "HostPointerMaster")]
+    );
+    assert_eq!(
+        run.receive_calls(),
+        before,
+        "no call for the deferred master part"
+    );
 }
