@@ -16,9 +16,10 @@ use crate::{
             RawKeyEvent, key_event_fanout_after_transition, key_event_fanout_to_state,
             raw_key_event_to_state,
         },
+        pointer_fanout::pointer_event_fanout_to_state,
         process_request::RequestOutcome,
     },
-    host_x11::HostKeyEvent,
+    host_x11::{HostKeyEvent, HostPointerEvent, HostXidMap, PointerEventKind},
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
     server::{QueuedInputEvent, Xi1SyncState},
@@ -78,6 +79,8 @@ pub(super) enum CallKind {
     Core,
     Xi2,
     Raw,
+    /// An XI1 device event (or batch), named by its offset from the XI base.
+    Xi1,
 }
 
 #[derive(Clone, Copy)]
@@ -93,14 +96,55 @@ pub(super) enum Drive {
     },
     /// `raw_key_event_to_state`: the XI2 raw copies of one device key.
     Raw { origin: InputOrigin, pressed: bool },
+    /// `pointer_event_fanout_to_state` with `handle_grabs` and `!is_replay`.
+    /// `button` is the detail of a button event and is ignored for motion.
+    #[allow(dead_code)] // constructed by the pointer scenarios (next commit)
+    Pointer {
+        origin: InputOrigin,
+        kind: PointerEventKind,
+        button: u8,
+    },
 }
 
 impl Drive {
-    fn pressed(self) -> bool {
+    /// The event type the drive produces, in the numbering core and XI2 share:
+    /// 2/3 key press/release, 4/5/6 button press/release and motion, 13/14 raw key.
+    pub(super) fn ev(self) -> u16 {
         match self {
-            Drive::Entry { pressed, .. }
-            | Drive::After { pressed, .. }
-            | Drive::Raw { pressed, .. } => pressed,
+            Drive::Entry { pressed, .. } | Drive::After { pressed, .. } => {
+                if pressed {
+                    2
+                } else {
+                    3
+                }
+            }
+            Drive::Raw { pressed, .. } => {
+                if pressed {
+                    13
+                } else {
+                    14
+                }
+            }
+            Drive::Pointer { kind, .. } => match kind {
+                PointerEventKind::ButtonPress => 4,
+                PointerEventKind::ButtonRelease => 5,
+                PointerEventKind::MotionNotify => 6,
+                other => panic!("pointer drive of {other:?} is not a natural walk"),
+            },
+        }
+    }
+
+    /// The detail byte every frame of this drive carries: the keycode for key
+    /// events, the button for button events, zero for motion.
+    pub(super) fn detail(self) -> u32 {
+        match self {
+            Drive::Entry { .. } | Drive::After { .. } | Drive::Raw { .. } => u32::from(KEYCODE),
+            Drive::Pointer { kind, button, .. } => match kind {
+                PointerEventKind::ButtonPress | PointerEventKind::ButtonRelease => {
+                    u32::from(button)
+                }
+                _ => 0,
+            },
         }
     }
 }
@@ -128,6 +172,9 @@ pub(super) struct Row {
     /// (client, check, window) Receive calls to deny.
     pub(super) deny: &'static [Call],
     /// Frames only the denied run writes, pinned in full.
+    /// The denied run's grab state when it differs from allow-all; `None` means
+    /// the same as allow-all.
+    pub(super) denied_grab: Option<GrabState>,
     pub(super) moved: &'static [Moved],
     pub(super) allow: Expect,
     pub(super) denied: Expect,
@@ -396,6 +443,35 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
             master,
             synthetic,
         ),
+        Drive::Pointer {
+            origin,
+            kind,
+            button,
+        } => pointer_event_fanout_to_state(
+            &mut f.state,
+            &mut f.backend,
+            &HostXidMap::new(),
+            HostPointerEvent {
+                origin,
+                kind,
+                host_xid: 0,
+                detail: button,
+                time: TIME,
+                root_x: POINTER.0,
+                root_y: POINTER.1,
+                event_x: POINTER.0,
+                event_y: POINTER.1,
+                state: 0,
+                crossing_mode: 0,
+                child: 0,
+                raw_dx: 0,
+                raw_dy: 0,
+                device_axes: None,
+                tree_change: false,
+            },
+            true,
+            false,
+        ),
         Drive::Raw { origin, pressed } => raw_key_event_to_state(
             &mut f.state,
             RawKeyEvent {
@@ -411,28 +487,42 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
     assert!(dropped.is_empty(), "delivery queued a disconnect");
 }
 
-/// The key-related description a Receive call names, or `None` for other events.
-pub(super) fn key_call(description: &EventDescription) -> Option<(CallKind, bool)> {
+/// The (kind, event type) one description names: core 2..=6, XI2 2..=6 and
+/// 13/14 raw, and XI1 device events by offset. `None` for anything else.
+fn describe(description: &EventDescription) -> Option<(CallKind, u16)> {
     match description.extension {
-        None if description.type_code == 2 || description.type_code == 3 => {
-            Some((CallKind::Core, description.type_code == 2))
+        None if (2..=6).contains(&description.type_code) => {
+            Some((CallKind::Core, u16::from(description.type_code)))
         }
         Some(extension)
             if description.type_code == 35 && extension.major_opcode == XI2_MAJOR_OPCODE =>
         {
             match extension.event_type {
-                2 | 3 => Some((CallKind::Xi2, extension.event_type == 2)),
-                13 | 14 => Some((CallKind::Raw, extension.event_type == 13)),
+                2..=6 => Some((CallKind::Xi2, extension.event_type)),
+                13 | 14 => Some((CallKind::Raw, extension.event_type)),
                 _ => None,
             }
+        }
+        Some(extension) if extension.major_opcode == XI2_MAJOR_OPCODE => {
+            Some((CallKind::Xi1, extension.event_type))
         }
         _ => None,
     }
 }
 
+/// The (kind, event type) of a whole batch: every description must name the
+/// same one, so a batch is matched and denied as a unit. `None` otherwise.
+pub(super) fn event_call(events: &[EventDescription]) -> Option<(CallKind, u16)> {
+    let (first, rest) = events.split_first()?;
+    let named = describe(first)?;
+    rest.iter()
+        .all(|description| describe(description) == Some(named))
+        .then_some(named)
+}
+
 /// Denies exactly the listed (client, kind, window) Receive checks, matched by
-/// hook, subject and description.
-pub(super) fn decide(denied: &[Call], pressed: bool, call: &RecordedExtensionCheck) -> Decision {
+/// hook, subject and batch. `ev` is the event type the row drives.
+pub(super) fn decide(denied: &[Call], ev: u16, call: &RecordedExtensionCheck) -> Decision {
     if call.hook != ExtensionHook::Receive {
         return Decision::Allow;
     }
@@ -440,13 +530,10 @@ pub(super) fn decide(denied: &[Call], pressed: bool, call: &RecordedExtensionChe
     else {
         return Decision::Allow;
     };
-    let [description] = events else {
+    let Some((kind, named)) = event_call(events) else {
         return Decision::Allow;
     };
-    let Some((kind, press)) = key_call(description) else {
-        return Decision::Allow;
-    };
-    if press != pressed {
+    if named != ev {
         return Decision::Allow;
     }
     if denied.contains(&(call.client.0, kind, window.0)) {
@@ -456,15 +543,15 @@ pub(super) fn decide(denied: &[Call], pressed: bool, call: &RecordedExtensionChe
     }
 }
 
-/// Decodes a frame the key walk writes: a core KeyPress/KeyRelease (event
-/// window at byte 12), an XI2 key GenericEvent (device at byte 10, event
-/// window at byte 24) or a raw key GenericEvent (device at byte 10, always the
-/// root). `None` for any other frame.
+/// Decodes a frame the walks write: a core key, button or motion event (event
+/// window at byte 12), an XI2 key, button or motion GenericEvent (device at
+/// byte 10, event window at byte 24) or a raw key GenericEvent (device at byte
+/// 10, always the root). `None` for any other frame.
 pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
     match frame[0] & 0x7f {
-        2 | 3 => Some((Kind::Core, dec32(&frame[12..16], order))),
+        2..=6 => Some((Kind::Core, dec32(&frame[12..16], order))),
         35 if frame[1] == XI2_MAJOR_OPCODE => match dec16(&frame[8..10], order) {
-            2 | 3 => Some((
+            2..=6 => Some((
                 Kind::Xi2(dec16(&frame[10..12], order)),
                 dec32(&frame[24..28], order),
             )),
@@ -488,6 +575,17 @@ pub(super) struct ClientBytes {
 pub(super) struct GrabState {
     pub(super) active: bool,
     pub(super) freeze: Option<(Xi1SyncState, Option<(bool, u8)>)>,
+    pub(super) pointer: Option<PointerGrab>,
+}
+
+/// The active pointer grab: its owner, grab window, and the implicit and
+/// passive flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PointerGrab {
+    pub(super) owner: u32,
+    pub(super) window: u32,
+    pub(super) implicit: bool,
+    pub(super) passive: bool,
 }
 
 pub(super) struct Run {
@@ -505,8 +603,8 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
         f.drain(ClientId(client));
     }
     let calls = policy.map(|denied| {
-        let pressed = row.drive.pressed();
-        f.install_policy(move |_, call| decide(denied, pressed, call))
+        let ev = row.drive.ev();
+        f.install_policy(move |_, call| decide(denied, ev, call))
     });
     drive(&mut f, row.drive);
     assert!(
@@ -538,16 +636,15 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
                         EventSubject::Window(window) => window.0,
                         other => panic!("{}: key Receive subject {other:?}", row.name),
                     };
-                    let [description] = call.events.as_deref()? else {
-                        return None;
-                    };
-                    let (kind, pressed) = key_call(description)?;
-                    assert_eq!(
-                        pressed,
-                        row.drive.pressed(),
-                        "{}: Receive names the other key event",
-                        row.name
-                    );
+                    let (kind, named) = event_call(call.events.as_deref()?)?;
+                    if kind != CallKind::Xi1 {
+                        assert_eq!(
+                            named,
+                            row.drive.ev(),
+                            "{}: Receive names another event",
+                            row.name
+                        );
+                    }
                     Some((call.client.0, kind, subject))
                 })
                 .collect()
@@ -555,6 +652,16 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
         .unwrap_or_default();
     let state = format!("{:?}", (f.state.core_focus.raw, f.state.keys_down));
     let grab = GrabState {
+        pointer: f
+            .state
+            .active_pointer_grab
+            .as_ref()
+            .map(|grab| PointerGrab {
+                owner: grab.owner.0,
+                window: grab.grab_window.0,
+                implicit: grab.implicit,
+                passive: grab.passive,
+            }),
         active: f.state.active_keyboard_grab.is_some(),
         freeze: f
             .state
@@ -589,7 +696,7 @@ pub(super) fn grouped<T: Clone>(
 }
 
 /// The key frames a run wrote, with the client byte order and sequence checked.
-pub(super) fn delivered(name: &str, run: &Run) -> Vec<Frame> {
+pub(super) fn delivered(name: &str, run: &Run, detail: u32) -> Vec<Frame> {
     let mut frames = Vec::new();
     for client in &run.clients {
         for frame in split_frames(&client.bytes, client.order) {
@@ -608,7 +715,7 @@ pub(super) fn delivered(name: &str, run: &Run) -> Vec<Frame> {
                     Kind::Core => u32::from(frame[1]),
                     Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
-                assert_eq!(keycode, u32::from(KEYCODE), "{name}: frame keycode");
+                assert_eq!(keycode, detail, "{name}: frame detail");
                 frames.push((client.client, kind, window));
             }
         }
@@ -625,7 +732,7 @@ pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
     );
     assert_eq!(
         grouped(
-            delivered(name, run)
+            delivered(name, run, row.drive.detail())
                 .into_iter()
                 .map(|(c, k, w)| (c, (k, w)))
         ),
@@ -637,12 +744,13 @@ pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
 /// The full 32 bytes of a core key frame the denial moved, with the row's
 /// press flag, the frame's sequence and the recipient's byte order.
 pub(super) fn literal_moved(
-    pressed: bool,
+    ev: u16,
+    detail: u32,
     order: ClientByteOrder,
     sequence: u16,
     moved: &Moved,
 ) -> Vec<u8> {
-    let mut bytes = vec![if pressed { 2 } else { 3 }, KEYCODE];
+    let mut bytes = vec![ev as u8, detail as u8];
     bytes.extend(enc16(order, sequence));
     bytes.extend(enc32(order, TIME));
     bytes.extend(enc32(order, ROOT_WINDOW.0));
@@ -672,6 +780,10 @@ pub(super) fn check_row(row: &Row) {
         "{name}: allow-all changed the bytes"
     );
     assert_eq!(allow.state, plain.state, "{name}: allow-all changed state");
+    assert_eq!(
+        allow.grab, plain.grab,
+        "{name}: allow-all changed the grab and freeze state"
+    );
     check_run(
         row,
         &plain,
@@ -687,8 +799,9 @@ pub(super) fn check_row(row: &Row) {
     check_run(row, &denied, &row.denied, "denial");
     assert_eq!(denied.state, allow.state, "{name}: denial changed state");
     assert_eq!(
-        denied.grab, allow.grab,
-        "{name}: denial changed the grab and freeze state"
+        denied.grab,
+        *row.denied_grab.as_ref().unwrap_or(&allow.grab),
+        "{name}: denied grab and freeze state"
     );
     let mut moved_seen = 0;
     for got in &denied.clients {
@@ -718,22 +831,33 @@ pub(super) fn check_row(row: &Row) {
                 );
                 continue;
             }
+            // A core frame is pinned in full; an XI2 or raw frame is matched
+            // by client and window only (its literal is not encoded here).
             let moved = row
                 .moved
                 .iter()
-                .find(|m| m.client == got.client && m.window == window && kind == Kind::Core)
+                .find(|m| m.client == got.client && m.window == window)
                 .unwrap_or_else(|| {
                     panic!(
                         "{name}: client {} {kind:?} @{window:#x} is moved by the denial and has no literal",
                         got.client
                     )
                 });
-            assert_eq!(
-                frame,
-                literal_moved(row.drive.pressed(), got.order, got.sequence, moved).as_slice(),
-                "{name}: client {} moved frame @{window:#x}",
-                got.client
-            );
+            if kind == Kind::Core {
+                assert_eq!(
+                    frame,
+                    literal_moved(
+                        row.drive.ev(),
+                        row.drive.detail(),
+                        got.order,
+                        got.sequence,
+                        moved
+                    )
+                    .as_slice(),
+                    "{name}: client {} moved frame @{window:#x}",
+                    got.client
+                );
+            }
             moved_seen += 1;
         }
     }

@@ -49,6 +49,7 @@ const K1: Row = Row {
         frames: &[(B, Kind::Core, FOCUS)],
         calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: B,
         window: FOCUS,
@@ -80,6 +81,7 @@ const K2: Row = Row {
         frames: &[(B, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -107,6 +109,7 @@ const K3_XI2_DENIED: Row = Row {
         frames: &[(A, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: CHILD,
@@ -135,6 +138,7 @@ const K3_BOTH_DENIED: Row = Row {
             (B, CallKind::Core, FOCUS),
         ],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: B,
         window: FOCUS,
@@ -185,6 +189,7 @@ const K4_ALLOWED: Row = Row {
         ],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -207,6 +212,7 @@ const K4_XI2_DENIED: Row = Row {
         frames: &[(A, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: CHILD,
@@ -240,6 +246,7 @@ const K5_XI2_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -269,6 +276,7 @@ const K5_DETECTABLE_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -299,6 +307,7 @@ const K5B_EXCLUDED_FORM_STILL_STOPS: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -321,6 +330,7 @@ const K5B_EXCLUDED_MASTER_FORM_STILL_STOPS: Row = Row {
         synthetic: false,
     },
     deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: None,
     moved: &[],
     allow: Expect {
         frames: &[],
@@ -356,6 +366,7 @@ const K5C_SLAVE_GRAB_OWNER: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, FOCUS)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -383,6 +394,7 @@ const K5C_SLAVE_FOCUS_PATH: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -414,6 +426,7 @@ const K6A_ALL_DENIED_LANDS_ON_FOCUS: Row = Row {
             (B, CallKind::Core, FOCUS),
         ],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: B,
         window: FOCUS,
@@ -445,6 +458,7 @@ const K6B_ATTEMPT_LANDS_ON_FOCUS: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -475,6 +489,7 @@ const K7_OWNER_DENIED_ON_POINTER_WINDOW: Row = Row {
         frames: &[(A, Kind::Core, FOCUS)],
         calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: FOCUS,
@@ -513,6 +528,7 @@ const K8_ALLOWED_FOREIGN_FALLS_BACK: Row = Row {
             (A, CallKind::Core, ROOT),
         ],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: ROOT,
@@ -546,6 +562,7 @@ const K9_DENIED_FOREIGN_DOES_NOT_REJECT: Row = Row {
         frames: &[(A, Kind::Core, FOCUS)],
         calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: FOCUS,
@@ -579,6 +596,7 @@ const K9_OWNER_QUALIFIES_FIRST: Row = Row {
         frames: &[(A, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Core, CHILD)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -610,6 +628,7 @@ const K10_SUPPRESSED_FOREIGN_STILL_REJECTS: Row = Row {
         frames: &[(A, Kind::Core, ROOT)],
         calls: &[(A, CallKind::Core, ROOT)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -637,6 +656,7 @@ const K11_GRAB_WINDOW_DENIAL_DELIVERS: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Core, ROOT)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -665,6 +685,7 @@ const K12_ACTIVATING_DENIAL_ACTIVATES: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Core, ROOT)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -689,6 +710,7 @@ const K13_SYNTHETIC_XI2_RELEASE_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -719,6 +741,7 @@ const K13_DETECTABLE_CORE_RELEASE_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -754,6 +777,7 @@ const K9B_EVERY_FOREIGN_SELECTOR_IS_CHECKED: Row = Row {
             (A, CallKind::Core, ROOT),
         ],
     },
+    denied_grab: None,
     moved: &[Moved {
         client: A,
         window: ROOT,
@@ -793,6 +817,7 @@ const K13_SUPPRESSED_OWNER_QUALIFIES_ON_THE_NATURAL_WALK: Row = Row {
         frames: &[],
         calls: &[],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -915,6 +940,7 @@ fn k12_denied_activating_press_still_activates_and_freezes() {
         denied.grab,
         GrabState {
             active: true,
+            pointer: None,
             freeze: Some((Xi1SyncState::FrozenWithEvent, Some((true, KEYCODE)))),
         },
         "the denied activating press activates the grab and freezes with the press stored"
@@ -991,6 +1017,7 @@ const K13_RAW_ROOT_COPY_DENIAL: Row = Row {
             (B, CallKind::Raw, ROOT),
         ],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -1042,6 +1069,7 @@ const K14_RAW_OWNER_FALLS_BACK_TO_GRAB_WINDOW: Row = Row {
             (A, CallKind::Raw, ROOT),
         ],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -1071,6 +1099,7 @@ const K14_NO_RAW_BIT_NO_FALLBACK: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
@@ -1103,6 +1132,7 @@ const K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW: Row = Row {
         ],
         calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
     },
+    denied_grab: None,
     moved: &[],
 };
 
