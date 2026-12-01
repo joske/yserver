@@ -89,6 +89,11 @@ fn register_physical_pointer(state: &mut ServerState) {
 /// slave pass starts from C as it does in a session (Xorg delivers slave motion
 /// to the window the sprite left). Nothing is selected yet, so nothing is sent.
 fn park_pointer(f: &mut NotifyFixture) {
+    park_pointer_at(f, POINTER);
+}
+
+/// As `park_pointer`, at the root position `at`.
+fn park_pointer_at(f: &mut NotifyFixture, at: (i16, i16)) {
     let dropped = pointer_event_fanout_to_state(
         &mut f.state,
         &mut f.backend,
@@ -99,10 +104,10 @@ fn park_pointer(f: &mut NotifyFixture) {
             host_xid: 0,
             detail: 0,
             time: TIME,
-            root_x: POINTER.0,
-            root_y: POINTER.1,
-            event_x: POINTER.0,
-            event_y: POINTER.1,
+            root_x: at.0,
+            root_y: at.1,
+            event_x: at.0,
+            event_y: at.1,
             state: 0,
             crossing_mode: 0,
             child: 0,
@@ -315,6 +320,108 @@ const P4_DENIED: Row = Row {
 fn p4_slave_and_master_forms_share_one_check() {
     check_row(&P4_ALLOWED);
     check_row(&P4_DENIED);
+}
+
+// ---- P4b -----------------------------------------------------------------
+
+/// The pointer sits on P outside C, so the slave pass starts from P while the
+/// live target is C.
+const OUTSIDE_C: (i16, i16) = (105, 105);
+
+fn setup_p4b(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer_at(f, OUTSIDE_C);
+    select_xi2(f, B, CHILD, DEVICEID_XTEST_POINTER, XI_MOTION);
+}
+
+/// A slave motion moves the sprite from P into C. B selects the slave form on C
+/// only, so the slave form (routed from P) has no recipient and B gets nothing,
+/// in every mode. The route from the live target C writes no slave copy, so it
+/// asks nothing.
+const P4B: Row = Row {
+    name: "p4b_no_check_for_the_slave_route_from_the_live_target",
+    setup: setup_p4b,
+    drive: motion(XTEST_SLAVE),
+    deny: &[(B, CallKind::Xi2, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+};
+
+/// Mutation: the slave form's route from the live target (not the earlier
+/// window) goes through the memo (`slave_form_checked` there), so B's selection
+/// on C is asked although no copy of it is ever written.
+#[test]
+fn p4b_no_check_for_the_slave_route_from_the_live_target() {
+    check_row(&P4B);
+}
+
+// ---- P4c -----------------------------------------------------------------
+
+fn setup_p4c(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, B, CHILD, XI_ALL_DEVICES, XI_BUTTON_PRESS);
+}
+
+/// Allow-all: B's slave press copy (routed by the slave press route) and its
+/// master copy at C share the one check the master route made.
+const P4C_ALLOWED: Row = Row {
+    name: "p4c_slave_press_and_master_forms_share_one_check",
+    setup: setup_p4c,
+    drive: press(XTEST_SLAVE),
+    deny: &[],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
+            (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(B, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[
+            (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
+            (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(B, CallKind::Xi2, CHILD)],
+    },
+};
+
+/// Denied: neither form is written, and the one call is not repeated.
+const P4C_DENIED: Row = Row {
+    name: "p4c_slave_press_and_master_forms_share_one_check",
+    setup: setup_p4c,
+    drive: press(XTEST_SLAVE),
+    deny: &[(B, CallKind::Xi2, CHILD)],
+    denied_grab: Some(&[]),
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
+            (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(B, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(B, CallKind::Xi2, CHILD)],
+    },
+};
+
+/// Mutation: the slave press copy (not a grab attempt) takes a fresh
+/// `receive_allows` instead of the dispatch memo, so B is asked twice.
+#[test]
+fn p4c_slave_press_and_master_forms_share_one_check() {
+    check_row(&P4C_ALLOWED);
+    check_row(&P4C_DENIED);
 }
 
 // ---- P5 ------------------------------------------------------------------

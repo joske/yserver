@@ -2169,13 +2169,15 @@ fn pointer_event_fanout_to_state_inner(
         && owner_events_slave_route.is_none()
         && slave_press_delivery.is_none()
         && !xi2_grab_delivery;
+    let master_grab_decided =
+        master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let master_form_checked = !xi2_crossing
         && replay_has_master_form
         && button_transition.master_accepted
         && (replay.is_some()
             || xi_source.slave_deviceid.is_none()
             || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID))
-        && !master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
+        && !master_grab_decided;
     let mut xi2_slave_only_targets: Vec<ClientId> = Vec::new();
     let mut xi2_targets = if matches!(
         event.kind,
@@ -2199,9 +2201,11 @@ fn pointer_event_fanout_to_state_inner(
             xi2_evtype,
             xi_source.slave_deviceid,
             slave_press_delivery.as_ref(),
+            // The slave form is written along the route from `slave_pass_target`;
+            // a route from the live target would ask for copies never written.
             Some(FormChecks {
                 memo: &mut receive,
-                slave: slave_form_checked,
+                slave: slave_form_checked && slave_pass_target == target,
                 master: master_form_checked,
             }),
         );
@@ -2576,7 +2580,7 @@ fn pointer_event_fanout_to_state_inner(
             slave_press_delivery.as_ref(),
             Some(FormChecks {
                 memo: &mut receive,
-                slave: slave_form_checked,
+                slave: slave_form_checked && slave_pass_target == target,
                 master: master_form_checked,
             }),
         );
@@ -2886,9 +2890,23 @@ fn pointer_event_fanout_to_state_inner(
                 )
             } else {
                 // `scroll_motion_only_grab` writes no bytes, so it asks nothing.
+                // A grab attempt (fixed window, grab owner) is a fresh check. Any other
+                // copy is the natural attempt, so it reuses a decision the memo holds
+                // for this client, window and description (a slave and a master form
+                // at one window share one call).
+                let grab_attempt = fixed_geometry.is_some()
+                    || xi2_grab_delivery
+                    || match form {
+                        Xi2PointerForm::Slave => owner_events_slave_route.is_some(),
+                        Xi2PointerForm::Master => master_grab_decided,
+                    };
                 let allowed = copy_decided
                     || scroll_motion_only_grab
-                    || receive_allows(state, *cid, EventSubject::Window(ev_win), &events);
+                    || if grab_attempt {
+                        receive_allows(state, *cid, EventSubject::Window(ev_win), &events)
+                    } else {
+                        receive.allows(state, *cid, EventSubject::Window(ev_win), &events)
+                    };
                 let extras = if allowed {
                     fanout_event_to_clients(state, std::slice::from_ref(cid), encode)
                 } else {
