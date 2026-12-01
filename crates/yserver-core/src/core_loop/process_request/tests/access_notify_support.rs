@@ -275,6 +275,9 @@ pub(super) enum Order {
     Total,
     /// Calls grouped by client: order is checked within one client, not across clients.
     PerClient,
+    /// As `PerClient`, over the recorded calls the filter keeps. For a row whose drive
+    /// also makes calls this row does not pin (for example natural pointer copies).
+    PerClientOnly(fn(&ExpectedReceive) -> bool),
 }
 
 /// `(description, byte offset, bytes)` pins of a row's fields.
@@ -296,6 +299,14 @@ pub(super) struct Row {
     pub(super) fields: fn(&NotifyFixture, ClientByteOrder) -> FieldPins,
     /// End state a Receive denial must leave as allow-all left it.
     pub(super) effects: fn(&NotifyFixture) -> String,
+}
+
+impl Row {
+    /// The row compares only the calls `keep` selects, grouped by client.
+    pub(super) const fn only_calls(mut self, keep: fn(&ExpectedReceive) -> bool) -> Self {
+        self.order = Order::PerClientOnly(keep);
+        self
+    }
 }
 
 /// Splits one client's stream into frames: 32 bytes each, except GenericEvent
@@ -376,6 +387,12 @@ fn assert_row_trace(
             "{} [{mode}]: Receive calls per client",
             row.name
         ),
+        Order::PerClientOnly(_) => assert_eq!(
+            by_client(actual),
+            by_client(expected),
+            "{} [{mode}]: Receive calls per client",
+            row.name
+        ),
     }
 }
 
@@ -402,7 +419,11 @@ fn run_row(
     );
     let streams = clients.iter().map(|c| (*c, f.drain(*c))).collect();
     let trace = calls.map_or_else(Vec::new, |calls| {
-        receive_trace(row.name, "policy", &calls.lock().unwrap())
+        let mut trace = receive_trace(row.name, "policy", &calls.lock().unwrap());
+        if let Order::PerClientOnly(keep) = row.order {
+            trace.retain(keep);
+        }
+        trace
     });
     let effects = (row.effects)(&f);
     (f, streams, trace, effects)
@@ -495,17 +516,22 @@ pub(super) fn check_row(row: &Row) {
         "{name}: denial changed state"
     );
     for ((client, allowed), (_, got)) in streams.iter().zip(&denied) {
-        let want = if *client == NOTIFY_RECEIVER_DENIED {
-            let order = allow.state.clients[&client.0].byte_order;
-            split_frames(allowed, order)
-                .into_iter()
-                .filter(|frame| (row.describe)(&allow, order, frame).is_none())
-                .flatten()
-                .copied()
-                .collect()
-        } else {
-            allowed.clone()
-        };
+        let want =
+            if *client == NOTIFY_RECEIVER_DENIED && matches!(row.order, Order::PerClientOnly(_)) {
+                // The drive's other copies (not pinned by the row) are checked too, so the
+                // denied receiver gets nothing at all.
+                Vec::new()
+            } else if *client == NOTIFY_RECEIVER_DENIED {
+                let order = allow.state.clients[&client.0].byte_order;
+                split_frames(allowed, order)
+                    .into_iter()
+                    .filter(|frame| (row.describe)(&allow, order, frame).is_none())
+                    .flatten()
+                    .copied()
+                    .collect()
+            } else {
+                allowed.clone()
+            };
         assert_eq!(*got, want, "{name}: client {client:?} bytes under denial");
     }
 }
