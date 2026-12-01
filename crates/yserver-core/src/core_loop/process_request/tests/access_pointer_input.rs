@@ -6,13 +6,19 @@
 //! `check_row`, so the literal frames and Receive calls per client are pinned.
 //! The mutation each test must kill is named in its comment.
 
-use super::{access_input_support::*, access_notify_support::NotifyFixture};
+use super::{
+    access_input_support::*,
+    access_notify_support::{DENY, NotifyFixture},
+    extensions::ExtensionHook,
+};
 use crate::{
+    access::{Decision, EventSubject},
     core_loop::{DeviceInfo, InputOrigin, pointer_fanout::pointer_event_fanout_to_state},
     host_x11::{HostPointerEvent, HostXidMap, PointerEventKind},
-    server::ServerState,
+    server::{QueuedInputEvent, ServerState, Xi1SyncState},
     xinput::{DEVICEID_MASTER_POINTER, DEVICEID_XTEST_POINTER, InputCapabilities, InputSourceId},
 };
+use yserver_protocol::x11::{ClientId, ResourceId};
 
 /// Core ButtonPressMask and MotionNotify mask bits.
 const CORE_BUTTON_PRESS: u32 = 1 << 2;
@@ -693,4 +699,612 @@ const P7: Row = Row {
 #[test]
 fn p7_no_check_for_a_form_not_emitted() {
     check_row(&P7);
+}
+
+// ---- Task 2: grabs and passive activation ---------------------------------
+//
+// O is client A, the foreign selector F is client B. Core grabs go through
+// `GrabPointer`/`GrabButton`, XI2 grabs through `XIGrabDevice`/
+// `XIPassiveGrabDevice`. The grab window G is the root unless a row says
+// otherwise: it is on no selection of the rows below.
+
+const CORE_GRAB_POINTER: u8 = 26;
+const CORE_GRAB_BUTTON: u8 = 28;
+const XI_PASSIVE_GRAB_DEVICE: u8 = 54;
+
+/// `GrabPointer` by `owner` on `window`, asynchronous, with the core event mask.
+fn grab_pointer(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool, mask: u32) {
+    let mut body = Vec::with_capacity(20);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&(mask as u16).to_le_bytes());
+    body.extend_from_slice(&[1, 1]); // async pointer, async keyboard
+    body.extend_from_slice(&[0; 12]); // no confinement, no cursor, CurrentTime
+    let bytes = send_with_reply(f, owner, CORE_GRAB_POINTER, u8::from(owner_events), &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[1]), (1, 0), "GrabPointer replies Success");
+}
+
+/// `GrabButton` of button 1 by `owner` on `window` for ButtonPress|Release,
+/// with any modifier and the given pointer mode (0 = sync).
+fn grab_button(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool, sync: bool) {
+    let mut body = Vec::with_capacity(20);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0x000c_u16.to_le_bytes());
+    body.extend_from_slice(&[u8::from(!sync), 1]); // pointer mode (0 sync), async keyboard
+    body.extend_from_slice(&[0; 8]); // no confinement, no cursor
+    body.extend_from_slice(&[1, 0]); // button 1, pad
+    body.extend_from_slice(&0x8000_u16.to_le_bytes()); // AnyModifier
+    send(f, owner, CORE_GRAB_BUTTON, u8::from(owner_events), &body);
+}
+
+/// `XIGrabDevice` of the master pointer by `owner` on `window`.
+fn xi_grab_master_pointer(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    owner_events: bool,
+    mask: u32,
+) {
+    grab_keyboard_device(
+        f,
+        owner,
+        DEVICEID_MASTER_POINTER,
+        window,
+        owner_events,
+        mask,
+    );
+}
+
+/// `XIPassiveGrabDevice` of button 1 on `device` by `owner` on `window`, any
+/// modifier, with the XI2 event mask and the given mode (0 = sync).
+fn xi_passive_grab_button(
+    f: &mut NotifyFixture,
+    owner: u32,
+    device: u16,
+    window: u32,
+    sync: bool,
+    mask: u32,
+) {
+    let mut body = Vec::with_capacity(36);
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
+    body.extend_from_slice(&1_u32.to_le_bytes()); // button 1
+    body.extend_from_slice(&device.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one modifier
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
+    body.extend_from_slice(&[0, u8::from(!sync), 1, 0]); // Button, mode, async paired, not owner_events
+    body.extend_from_slice(&0_u16.to_le_bytes()); // pad
+    body.extend_from_slice(&mask.to_le_bytes());
+    body.extend_from_slice(&0x8000_0000_u32.to_le_bytes()); // XIAnyModifier
+    send_with_reply(f, owner, XI_MAJOR, XI_PASSIVE_GRAB_DEVICE, &body);
+}
+
+/// The literal frame the grab-window fallback writes to A: event window the
+/// root, child its child toward the pointer (P), coordinates the root's.
+const AT_ROOT: Moved = Moved {
+    client: A,
+    window: ROOT,
+    child: FOCUS,
+    event: POINTER,
+};
+
+// ---- P8 ------------------------------------------------------------------
+
+fn setup_p8(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    select_core(f, A, FOCUS, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+const P8: Row = Row {
+    name: "p8_denied_owner_copy_continues_the_natural_walk",
+    setup: setup_p8,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, FOCUS)],
+        calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+    },
+};
+
+/// Mutation: the owner qualifies by selection (the route returns C although the
+/// copy there is denied, so nothing is written), or the natural core write asks
+/// again (a second call for A at C when allowed).
+#[test]
+fn p8_denied_owner_copy_continues_the_natural_walk() {
+    check_row(&P8);
+}
+
+// ---- P9 ------------------------------------------------------------------
+
+/// O selects the master XI2 press on C, F selects the core press on C (a core
+/// ButtonPress selection is exclusive per window, so the two cannot both be core).
+fn setup_p9(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    // A also selects on P: a walk the denial did not reject would end there.
+    select_xi2(f, A, FOCUS, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+const P9: Row = Row {
+    name: "p9_denied_owner_with_allowed_foreign_falls_back",
+    setup: setup_p9,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: None,
+    moved: &[AT_ROOT],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[
+            (A, CallKind::Xi2, CHILD),
+            (B, CallKind::Core, CHILD),
+            (A, CallKind::Core, ROOT),
+        ],
+    },
+};
+
+/// Mutation: the denied owner keeps walking (or is dropped) although an allowed
+/// foreign selector rejects the walk, so the grab window gets no copy.
+#[test]
+fn p9_denied_owner_with_allowed_foreign_falls_back() {
+    check_row(&P9);
+}
+
+// ---- P10 -----------------------------------------------------------------
+
+fn setup_p10(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
+    select_core(f, A, FOCUS, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+const P10: Row = Row {
+    name: "p10_denied_foreign_selector_does_not_reject",
+    setup: setup_p10,
+    drive: press(XTEST_MASTER),
+    deny: &[(B, CallKind::Core, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, FOCUS)],
+        calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+    },
+};
+
+/// Mutation: a foreign selector rejects the walk by selection (the denied
+/// selector at C sends A to the grab window instead of on to P).
+#[test]
+fn p10_denied_foreign_selector_does_not_reject() {
+    check_row(&P10);
+}
+
+// ---- P11 -----------------------------------------------------------------
+
+fn setup_p11(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+const P11: Row = Row {
+    name: "p11_owner_qualifies_in_a_later_protocol",
+    setup: setup_p11,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, CHILD)],
+    denied_grab: None,
+    moved: &[AT_ROOT],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[
+            (A, CallKind::Core, CHILD),
+            (B, CallKind::Xi2, CHILD),
+            (A, CallKind::Core, ROOT),
+        ],
+    },
+};
+
+/// A selects the master XI2 press (denied) and the core press (allowed) on C:
+/// it qualifies through the later protocol.
+fn setup_p11_own_protocols(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+const P11_OWN_PROTOCOLS: Row = Row {
+    name: "p11_owner_qualifies_in_a_later_protocol",
+    setup: setup_p11_own_protocols,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: CHILD,
+        child: 0,
+        event: C_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+    },
+};
+
+/// Mutation: the foreign selectors are evaluated before the owner (an extra
+/// call for B when A qualifies), F's master XI2 copy is asked under the
+/// grab-owned master form (a call for B in the allowed run), or the owner
+/// qualifies only through the first protocol it selected (the second row falls
+/// back to the grab window).
+#[test]
+fn p11_owner_qualifies_in_a_later_protocol() {
+    check_row(&P11);
+    check_row(&P11_OWN_PROTOCOLS);
+}
+
+// ---- P12 -----------------------------------------------------------------
+
+fn setup_p12(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, false, CORE_BUTTON_PRESS);
+}
+
+const P12: Row = Row {
+    name: "p12_grab_window_denial_counts_as_delivered",
+    setup: setup_p12,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+};
+
+/// The grab mask lacks ButtonPress: no frame in any mode, but the check still
+/// comes first, so the trace has the call at G.
+fn setup_p12_mask(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, false, CORE_MOTION);
+}
+
+const P12_MASK: Row = Row {
+    name: "p12_grab_window_denial_counts_as_delivered",
+    setup: setup_p12_mask,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Core, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Core, ROOT)],
+    },
+};
+
+/// An XI2 master grab with owner_events false: the grab-window copy is the
+/// only call; F's master XI2 selector on C is never asked.
+fn setup_p12_xi2(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    xi_grab_master_pointer(f, A, ROOT, false, XI_BUTTON_PRESS);
+}
+
+const P12_XI2: Row = Row {
+    name: "p12_grab_window_denial_counts_as_delivered",
+    setup: setup_p12_xi2,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+    },
+};
+
+/// Mutation: the check moves behind the grab mask (second row has no call), the
+/// denial is not a delivery (C's selectors get the press), or the XI2 grab asks
+/// F's selector (a call for B).
+#[test]
+fn p12_grab_window_denial_counts_as_delivered() {
+    check_row(&P12);
+    check_row(&P12_MASK);
+    check_row(&P12_XI2);
+}
+
+// ---- P13 -----------------------------------------------------------------
+
+fn setup_p13(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    xi_grab_master_pointer(f, A, ROOT, true, XI_BUTTON_PRESS);
+}
+
+const P13: Row = Row {
+    name: "p13_xi2_owner_events_fallback_is_fresh",
+    setup: setup_p13,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: None,
+    moved: &[AT_ROOT],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[
+            (A, CallKind::Xi2, CHILD),
+            (B, CallKind::Xi2, CHILD),
+            (A, CallKind::Xi2, ROOT),
+        ],
+    },
+};
+
+/// The grab window is C itself: the fallback is a distinct attempt, so A is
+/// asked a second time at C (and denied again), not served from the memo.
+fn setup_p13_same_window(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    xi_grab_master_pointer(f, A, CHILD, true, XI_BUTTON_PRESS);
+}
+
+const P13_SAME_WINDOW: Row = Row {
+    name: "p13_xi2_owner_events_fallback_is_fresh",
+    setup: setup_p13_same_window,
+    drive: press(XTEST_MASTER),
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[
+            (A, CallKind::Xi2, CHILD),
+            (B, CallKind::Xi2, CHILD),
+            (A, CallKind::Xi2, CHILD),
+        ],
+    },
+};
+
+/// Mutation: the XI2 owner qualifies by selection (nothing is written at C),
+/// the natural XI2 write asks again (two calls for A at C when allowed), or the
+/// fallback reuses the memo for G (one call for A at C in the same-window row).
+#[test]
+fn p13_xi2_owner_events_fallback_is_fresh() {
+    check_row(&P13);
+    check_row(&P13_SAME_WINDOW);
+}
+
+// ---- P14 -----------------------------------------------------------------
+
+/// What one denied activating press left behind: the Receive calls
+/// (client, event window, XI2 or core), the bytes each client got, and the
+/// fixture to inspect the grab, freeze and queue.
+struct Activation {
+    f: NotifyFixture,
+    calls: Vec<(u32, u32, bool)>,
+}
+
+/// Runs the activating press of `origin` with every Receive call of `client`
+/// at `window` denied, after `setup`.
+fn activate_denied(
+    setup: fn(&mut NotifyFixture),
+    origin: InputOrigin,
+    client: u32,
+    window: u32,
+) -> Activation {
+    let mut f = NotifyFixture::new();
+    setup(&mut f);
+    for id in [SEND_CLIENT, A, B] {
+        f.drain(ClientId(id));
+    }
+    let seen = f.install_policy(move |_, call| {
+        let denied = call.hook == ExtensionHook::Receive
+            && call.client.0 == client
+            && call.receive == Some(EventSubject::Window(ResourceId(window)));
+        if denied { DENY } else { Decision::Allow }
+    });
+    drive(&mut f, press(origin));
+    let calls = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.hook == ExtensionHook::Receive)
+        .map(|call| {
+            let Some(EventSubject::Window(subject)) = call.receive else {
+                panic!("pointer Receive subject {:?}", call.receive);
+            };
+            let events = call.events.as_deref().expect("Receive batch");
+            (call.client.0, subject.0, events[0].extension.is_some())
+        })
+        .collect();
+    Activation { f, calls }
+}
+
+impl Activation {
+    /// No client was sent a byte, in particular nobody got the denied press.
+    fn assert_no_bytes(&mut self) {
+        for id in [SEND_CLIENT, A, B] {
+            assert_eq!(self.f.drain(ClientId(id)), Vec::<u8>::new(), "client {id}");
+        }
+    }
+
+    /// The sync freeze of `device` holds the press: state and stored event.
+    fn assert_frozen_with_press(&self, device: u16) {
+        let freeze = self.f.state.xi1_frozen.get(&device).expect("freeze entry");
+        assert_eq!(freeze.state, Xi1SyncState::FrozenWithEvent);
+        assert!(
+            matches!(&freeze.stored, Some(QueuedInputEvent::HostPointer(event))
+                if event.kind == PointerEventKind::ButtonPress),
+            "the press is stored: {:?}",
+            freeze.stored
+        );
+    }
+
+    /// The devices and shape of the queued events, in order.
+    fn queued(&self) -> Vec<(u16, &'static str)> {
+        self.f
+            .state
+            .sync_pending
+            .iter()
+            .map(|pending| {
+                let shape = match &pending.event {
+                    QueuedInputEvent::HostPointer(_) => "HostPointer",
+                    QueuedInputEvent::HostPointerMaster(..) => "HostPointerMaster",
+                    _ => "other",
+                };
+                (pending.device, shape)
+            })
+            .collect()
+    }
+}
+
+fn setup_p14_core(f: &mut NotifyFixture) {
+    tree(f);
+    grab_button(f, A, ROOT, false, true);
+}
+
+/// A sync `GrabButton` on G: the activating press is denied to its owner, and
+/// the grab still activates, freezes and stores the press. Mutation (all three
+/// p14 tests): the denial skips the activation, the freeze or the stored press
+/// (a `delivered` gate on the freeze), or a second owner call is made, or the
+/// unchecked owner write under `xi2_grab_delivery` delivers the denied copy.
+#[test]
+fn p14_denied_activating_press_still_activates_and_freezes() {
+    let mut run = activate_denied(setup_p14_core, XTEST_MASTER, A, ROOT);
+    assert_eq!(run.calls, vec![(A, ROOT, false)], "one fresh check at G");
+    run.assert_no_bytes();
+    let grab = run.f.state.active_pointer_grab.expect("the grab activated");
+    assert_eq!(
+        (grab.owner.0, grab.grab_window.0, grab.passive),
+        (A, ROOT, true)
+    );
+    run.assert_frozen_with_press(DEVICEID_MASTER_POINTER);
+    follow_with_motion(&mut run, XTEST_MASTER);
+    assert_eq!(run.queued(), vec![(DEVICEID_MASTER_POINTER, "HostPointer")]);
+}
+
+fn setup_p14_xi2_master_from_slave(f: &mut NotifyFixture) {
+    tree(f);
+    xi_passive_grab_button(f, A, DEVICEID_MASTER_POINTER, ROOT, true, XI_BUTTON_PRESS);
+}
+
+fn setup_p14_xi2_master_origin(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    xi_passive_grab_button(f, A, DEVICEID_MASTER_POINTER, ROOT, true, XI_BUTTON_PRESS);
+}
+
+/// The motion that follows the activating press, from `origin`.
+fn follow_with_motion(run: &mut Activation, origin: InputOrigin) {
+    drive(
+        &mut run.f,
+        Drive::Pointer {
+            origin,
+            kind: PointerEventKind::MotionNotify,
+            button: 0,
+            to: MOTION_TO,
+            delta: (5, 5),
+        },
+    );
+    run.assert_no_bytes();
+}
+
+/// A sync `XIPassiveGrabDevice` on the master from an attached slave origin:
+/// A's copy on G is denied, nobody else gets the press, and the grab still
+/// freezes with the press stored. The next motion delivers its slave part and
+/// defers the master part behind the freeze.
+#[test]
+fn p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin() {
+    let mut run = activate_denied(setup_p14_xi2_master_from_slave, XTEST_SLAVE, A, ROOT);
+    assert_eq!(run.calls, vec![(A, ROOT, true)], "one fresh XI2 check at G");
+    run.assert_no_bytes();
+    let grab = run.f.state.active_pointer_grab.expect("the grab activated");
+    assert_eq!(
+        (grab.owner.0, grab.grab_window.0, grab.passive, grab.via_xi2),
+        (A, ROOT, true, true)
+    );
+    run.assert_frozen_with_press(DEVICEID_MASTER_POINTER);
+    follow_with_motion(&mut run, XTEST_SLAVE);
+    assert_eq!(
+        run.queued(),
+        vec![(DEVICEID_MASTER_POINTER, "HostPointerMaster")]
+    );
+}
+
+/// The same grab from a master origin (`xi2_grab_delivery`): A also selects the
+/// master XI2 press on C, which is the window its copy is routed to. Denying
+/// that copy writes nothing, asks once, and still freezes with the press stored.
+#[test]
+fn p14_denied_xi2_activating_press_from_a_master_origin_still_freezes() {
+    let mut run = activate_denied(setup_p14_xi2_master_origin, XTEST_MASTER, A, CHILD);
+    assert_eq!(run.calls, vec![(A, CHILD, true)], "one XI2 check, at C");
+    run.assert_no_bytes();
+    assert!(
+        run.f
+            .state
+            .active_pointer_grab
+            .is_some_and(|grab| grab.passive)
+    );
+    run.assert_frozen_with_press(DEVICEID_MASTER_POINTER);
+    follow_with_motion(&mut run, XTEST_MASTER);
+    assert_eq!(run.queued(), vec![(DEVICEID_MASTER_POINTER, "HostPointer")]);
 }
