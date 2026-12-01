@@ -1,6 +1,6 @@
 use crate::kms::render::{
     scene::{
-        CarriedDamage, SceneCompositor, SceneCompositorInner,
+        CarriedDamage, OutputSceneState, SceneCompositor, SceneCompositorInner,
         damage_audit::note_damage_audit_contributions, tick::tick_skip_log_enabled,
     },
     store::RegionSet,
@@ -9,8 +9,18 @@ use ash::vk;
 use std::panic::Location;
 
 impl SceneCompositor {
-    pub(super) fn note_structure_change(&mut self) {
+    /// Raise the structure wake on every output (#388).
+    fn raise_structure_wake(&mut self) {
         self.scene_structure_dirty = true;
+        if let Some(inner) = self.inner.as_mut() {
+            for o in &mut inner.outputs {
+                o.structure_wake = true;
+            }
+        }
+    }
+
+    pub(super) fn note_structure_change(&mut self) {
+        self.raise_structure_wake();
         self.cursor_only_wake = false;
         self.structure_generation = self.structure_generation.wrapping_add(1);
     }
@@ -28,7 +38,7 @@ impl SceneCompositor {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
         }
         // A paint's own presentation damage tells a root readback it changed.
-        self.scene_structure_dirty = true;
+        self.raise_structure_wake();
     }
 
     /// Schedule the compose for a protocol paint without marking the scene
@@ -44,7 +54,7 @@ impl SceneCompositor {
         self.cursor_only_wake = false;
         if self.damage_audit_active() {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
-            self.scene_structure_dirty = true;
+            self.raise_structure_wake();
         }
     }
 
@@ -59,7 +69,7 @@ impl SceneCompositor {
         if self.damage_audit_active() {
             self.record_damage_audit_event(Location::caller(), self.full_output_audit_area());
         }
-        self.scene_structure_dirty = true;
+        self.raise_structure_wake();
     }
 
     /// Whether the current dirty bit is attributable only to cursor motion.
@@ -238,6 +248,16 @@ impl SceneCompositor {
             self.wake_for_damage();
         }
     }
+}
+
+/// Whether output `idx` holds a structure wake. A `scene_structure_dirty`
+/// written directly while no output holds a wake (tests, a deferred cursor
+/// transition) wakes every output, as the flag did before it was per output.
+pub(super) fn structure_wake_for(dirty: bool, outputs: &[OutputSceneState], idx: usize) -> bool {
+    dirty
+        && outputs
+            .get(idx)
+            .is_some_and(|o| o.structure_wake || !outputs.iter().any(|other| other.structure_wake))
 }
 
 /// Hand the content damage output `from` just composed to every other output

@@ -2571,8 +2571,6 @@ impl KmsBackend {
             log::debug!("scanout_m2: fresh composed unflip skipped: {error}");
             return false;
         }
-        let preserve_global_scene_wake =
-            matches!(scope, DirectScope::Output(_)) && self.scene.scene_structure_dirty;
         match scope {
             DirectScope::Root => {
                 self.scene.invalidate_all_scanout_damage();
@@ -2590,10 +2588,8 @@ impl KmsBackend {
                 *skip = false;
             }
         }
+        // The outputs outside the scope keep their own structure wakes.
         self.compose_tick(&skip_outputs);
-        if preserve_global_scene_wake {
-            self.scene.scene_structure_dirty = true;
-        }
         self.platform.defer_scene_flips = false;
         let deferred = std::mem::take(&mut self.platform.deferred_scene_flips);
         let output_indices = self.direct_scope_outputs(scope);
@@ -4473,9 +4469,9 @@ impl KmsBackend {
                 .is_some_and(|deadline| self.monotonic_now() >= deadline)
         {
             self.pstate.tearing.deferred_cursor_wake = None;
-            if !self.scene.scene_structure_dirty {
-                self.scene.wake_for_cursor_damage();
-            }
+            // Raised even over a pending wake: that one may be held by only
+            // some outputs. An ordinary wake keeps `cursor_only_wake` clear.
+            self.scene.wake_for_cursor_damage();
         }
         // Animated-cursor frame advance — after both gates above so
         // DPMS-off / VT-away never uploads (spec "DPMS / VT gating").

@@ -496,7 +496,7 @@ fn tearing_cursor_pacing_is_scoped_to_the_owner_outputs() {
 
     let expected_interval = std::time::Duration::from_nanos(1_000_000_000 / 75);
     // Mutation: foreign software-cursor motion must retain the owner's pending
-    // cursor cleanup after a foreign scene tick consumes the shared dirty bit.
+    // cursor cleanup after a foreign scene tick.
     use std::{
         rc::Rc,
         sync::{
@@ -570,7 +570,8 @@ fn tearing_cursor_pacing_is_scoped_to_the_owner_outputs() {
             .deferred_cursor_wake
             .is_some()
     );
-    assert!(!fixture.events.backend.scene.cursor_only_wake_pending());
+    // The paced owner output keeps its own cursor-only wake (#388).
+    assert!(fixture.events.backend.scene.cursor_only_wake_pending());
 
     elapsed_ns.store(
         u64::try_from(expected_interval.as_nanos()).expect("pacing interval fits u64 nanoseconds"),

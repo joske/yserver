@@ -381,6 +381,11 @@ struct OutputSceneState {
     /// `mark_scene_structure_damage(region)`; subtracted on
     /// retirement using the snapshot captured at submit time.
     scene_structure_damage: RegionSet,
+    /// This output's own pending structure wake: raised on every output by a
+    /// scene-wide wake, consumed only when this output builds (#388). A skip
+    /// before the build (flip pending, retry deadline, direct scanout) keeps
+    /// it, so the other outputs do not rebuild while this one waits.
+    structure_wake: bool,
     /// Repaint pending from prior failed submit/flip. Folded
     /// into the next tick's output damage.
     pending_repaint_after_failed_submit: RegionSet,
@@ -611,10 +616,11 @@ pub struct SceneCompositor {
     /// which also inject the scene-structure damage needed to force a
     /// compose.
     pub root_overlay: crate::kms::render::root_overlay::RootOverlay,
-    /// Stage 2d's coarse scene-structure dirty bit. Set by any
-    /// map/unmap/configure/restack/redirect-state/cursor-pos
-    /// change. Cleared at tick end. Stage 2e narrows to a
-    /// per-region scene_structure_damage `RegionSet`.
+    /// Whether some output holds a structure wake. Set by any
+    /// map/unmap/configure/restack/redirect-state/cursor-pos change, which
+    /// raises the wake on every output; a tick leaves it set while any output
+    /// still holds its wake. A bare write of `true` while no output holds one
+    /// counts as a wake on every output ([`structure_wake_for`]).
     pub scene_structure_dirty: bool,
     /// True when the outstanding structure-dirty wake was caused only by a
     /// software-cursor position change. Any ordinary scene wake clears it.

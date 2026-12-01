@@ -72,7 +72,7 @@ pub(crate) const GET_IMAGE_SITE_COUNT: usize = 13;
 /// `scene::tick::walk_needed`, in the predicate's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkCause {
-    /// `structure_dirty`: any wake that raised the global dirty flag.
+    /// `structure_dirty`: this output's own pending structure wake.
     Structure,
     /// `pending_presentation`: an armed, damaged drawable lands on this output.
     Presentation,

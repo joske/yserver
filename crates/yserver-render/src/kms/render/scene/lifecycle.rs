@@ -186,6 +186,7 @@ impl SceneCompositor {
             damage_history: BufferAgeRing::new(bo_depth + 1),
             current_generation: 0,
             scene_structure_damage: RegionSet::new(),
+            structure_wake: true,
             pending_repaint_after_failed_submit: RegionSet::new(),
             output_extent: vk::Extent2D {
                 width: root_w,
