@@ -1,11 +1,32 @@
-//! Paint wake: which outputs a paint builds. The fixture here is shared by the
-//! paint-wake tests: two outputs side by side, a window on each and one that
-//! spans both, driven only through the production request and tick paths.
+//! Paint wake: which outputs a paint builds. Two outputs side by side, a window
+//! on each and one spanning both, driven only through the production request
+//! and tick paths. The request helpers here are shared with scene_validation.
 
-use super::{commit_identity::recording_scene::RecordingSceneFixture, *};
+use super::{
+    commit_identity::recording_scene::{RecordingSceneFixture, RecordingSceneFixtureGuard},
+    *,
+};
 use crate::kms::render::{store::DrawableId, telemetry::WalkCause};
 use yserver_core::{backend::Backend, resources::ROOT_WINDOW};
 use yserver_protocol::x11::ResourceId;
+
+pub(super) const CW_BACK_PIXMAP: u32 = 0x1;
+pub(super) const CW_BACK_PIXEL: u32 = 0x2;
+pub(super) const CW_BORDER_PIXMAP: u32 = 0x4;
+pub(super) const CW_BORDER_PIXEL: u32 = 0x8;
+
+pub(super) const L: u32 = 0x0140_0201;
+pub(super) const R: u32 = 0x0140_0202;
+pub(super) const S: u32 = 0x0140_0203;
+pub(super) const GC_L: u32 = 0x0140_0211;
+pub(super) const GC_R: u32 = 0x0140_0212;
+pub(super) const GC_S: u32 = 0x0140_0213;
+/// Root-depth source pixmap.
+pub(super) const PIXMAP: u32 = 0x0140_0221;
+/// A window mapped on output 0, later moved entirely off both outputs.
+const O: u32 = 0x0140_0204;
+const GC_O: u32 = 0x0140_0214;
+const ROOT_DEPTH: u8 = 24;
 
 const CAUSES: [WalkCause; 6] = [
     WalkCause::Structure,
@@ -16,36 +37,66 @@ const CAUSES: [WalkCause; 6] = [
     WalkCause::Audit,
 ];
 
-/// XIDs of the fixture's drawables.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PaintIds {
-    /// Window entirely on output 0, border width 2.
-    pub(super) l: u32,
-    /// Window entirely on output 1, border width 2.
-    pub(super) r: u32,
-    /// Window spanning the boundary between the two outputs.
-    pub(super) s: u32,
-    pub(super) gc_l: u32,
-    pub(super) gc_r: u32,
-    pub(super) gc_s: u32,
-    /// Root-depth source pixmap.
-    pub(super) pixmap: u32,
+/// A little-endian request body, built field by field.
+#[derive(Default)]
+pub(super) struct Le(Vec<u8>);
+
+impl Le {
+    pub(super) fn u16(mut self, v: u16) -> Self {
+        self.0.extend(v.to_le_bytes());
+        self
+    }
+    pub(super) fn i16(mut self, v: i16) -> Self {
+        self.0.extend(v.to_le_bytes());
+        self
+    }
+    pub(super) fn u32(mut self, v: u32) -> Self {
+        self.0.extend(v.to_le_bytes());
+        self
+    }
+    pub(super) fn bytes(mut self, b: &[u8]) -> Self {
+        self.0.extend_from_slice(b);
+        self
+    }
+    pub(super) fn zeros(mut self, n: usize) -> Self {
+        self.0.resize(self.0.len() + n, 0);
+        self
+    }
 }
 
-const L: u32 = 0x0140_0201;
-const R: u32 = 0x0140_0202;
-const S: u32 = 0x0140_0203;
-const GC_L: u32 = 0x0140_0211;
-const GC_R: u32 = 0x0140_0212;
-const GC_S: u32 = 0x0140_0213;
-const PIXMAP: u32 = 0x0140_0221;
-/// A window mapped on output 0, later moved entirely off both outputs.
-const O: u32 = 0x0140_0204;
-const GC_O: u32 = 0x0140_0214;
-const ROOT_DEPTH: u8 = 24;
+/// One X request through the production dispatch.
+pub(super) fn req(f: &mut RecordingSceneFixture, major: u8, detail: u8, body: Le) {
+    dispatch_raw(
+        &mut f.events.state,
+        &mut f.events.backend,
+        major,
+        detail,
+        &body.0,
+    );
+}
 
-pub(super) fn u32s(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+/// CreateWindow: an InputOutput window of border `border`, no background, no
+/// value list. Not mapped.
+pub(super) fn create_window(
+    f: &mut RecordingSceneFixture,
+    xid: u32,
+    parent: u32,
+    (x, y): (i16, i16),
+    (w, h): (u16, u16),
+    border: u16,
+) {
+    let body = Le::default()
+        .u32(xid)
+        .u32(parent)
+        .i16(x)
+        .i16(y)
+        .u16(w)
+        .u16(h)
+        .u16(border)
+        .u16(1) // InputOutput
+        .u32(0) // CopyFromParent
+        .u32(0); // no value mask
+    req(f, 1, 0, body);
 }
 
 /// Create and map an InputOutput window at (`x`,`y`), `w`x`h`, border width 2,
@@ -58,31 +109,171 @@ pub(super) fn create_and_map(
     w: u16,
     h: u16,
 ) {
-    let mut body = u32s(&[xid, ROOT_WINDOW.0]);
-    body.extend(x.to_le_bytes());
-    body.extend(y.to_le_bytes());
-    for v in [w, h, 2, 1] {
-        body.extend(v.to_le_bytes()); // width, height, border width, InputOutput
+    let body = Le::default()
+        .u32(xid)
+        .u32(ROOT_WINDOW.0)
+        .i16(x)
+        .i16(y)
+        .u16(w)
+        .u16(h)
+        .u16(2)
+        .u16(1)
+        .u32(0)
+        .u32(0xa) // CWBackPixel and CWBorderPixel
+        .u32(0x0000_ff00)
+        .u32(0x00ff_0000);
+    req(f, 1, 0, body);
+    map_window(f, xid);
+}
+
+pub(super) fn map_window(f: &mut RecordingSceneFixture, xid: u32) {
+    req(f, 8, 0, Le::default().u32(xid));
+}
+
+pub(super) fn unmap_window(f: &mut RecordingSceneFixture, xid: u32) {
+    req(f, 10, 0, Le::default().u32(xid));
+}
+
+pub(super) fn destroy_window(f: &mut RecordingSceneFixture, xid: u32) {
+    req(f, 4, 0, Le::default().u32(xid));
+}
+
+/// ConfigureWindow of `xid` with value mask `mask`; `values` in mask-bit order.
+pub(super) fn configure(f: &mut RecordingSceneFixture, xid: u32, mask: u16, values: &[u32]) {
+    let mut body = Le::default().u32(xid).u16(mask).u16(0);
+    for &v in values {
+        body = body.u32(v);
     }
-    body.extend(u32s(&[0, 0xa, 0x0000_ff00, 0x00ff_0000])); // CopyFromParent, CWBackPixel + CWBorderPixel
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 1, 0, &body); // CreateWindow
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        8,
-        0,
-        &xid.to_le_bytes(),
-    ); // MapWindow
+    req(f, 12, 0, body);
 }
 
 pub(super) fn create_gc(f: &mut RecordingSceneFixture, gc: u32, drawable: u32) {
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        55,
-        0,
-        &u32s(&[gc, drawable, 0x4, 0x00ff_0000]),
-    ); // CreateGC, foreground
+    // CreateGC, foreground.
+    let body = Le::default()
+        .u32(gc)
+        .u32(drawable)
+        .u32(0x4)
+        .u32(0x00ff_0000);
+    req(f, 55, 0, body);
+}
+
+/// ChangeGC with the value mask `mask`; `values` in mask-bit order.
+pub(super) fn change_gc(f: &mut RecordingSceneFixture, gc: u32, mask: u32, values: &[u32]) {
+    let mut body = Le::default().u32(gc).u32(mask);
+    for &v in values {
+        body = body.u32(v);
+    }
+    req(f, 56, 0, body);
+}
+
+/// CreatePixmap of `pid`, `depth`, `w`x`h`, on the root.
+pub(super) fn create_pixmap(f: &mut RecordingSceneFixture, pid: u32, depth: u8, w: u16, h: u16) {
+    let body = Le::default().u32(pid).u32(ROOT_WINDOW.0).u16(w).u16(h);
+    req(f, 53, depth, body);
+}
+
+pub(super) fn free_pixmap(f: &mut RecordingSceneFixture, pid: u32) {
+    req(f, 54, 0, Le::default().u32(pid));
+}
+
+/// ChangeWindowAttributes with the value mask `mask` and its values in bit order.
+pub(super) fn change_window_attributes(
+    f: &mut RecordingSceneFixture,
+    xid: u32,
+    mask: u32,
+    values: &[u32],
+) {
+    let mut body = Le::default().u32(xid).u32(mask);
+    for &v in values {
+        body = body.u32(v);
+    }
+    req(f, 2, 0, body);
+}
+
+/// CopyArea of `src` (from its origin) into `dst` at (`dst_x`, `dst_y`), `w`x`h`.
+pub(super) fn copy_area_at(
+    f: &mut RecordingSceneFixture,
+    src: u32,
+    dst: u32,
+    gc: u32,
+    dst_x: i16,
+    dst_y: i16,
+    w: u16,
+    h: u16,
+) {
+    let body = Le::default()
+        .u32(src)
+        .u32(dst)
+        .u32(gc)
+        .i16(0)
+        .i16(0)
+        .i16(dst_x)
+        .i16(dst_y)
+        .u16(w)
+        .u16(h);
+    req(f, 62, 0, body);
+}
+
+/// ZPixmap PutImage of a `w`x`h` depth-24 image at (`x`,`y`).
+pub(super) fn put_image(
+    f: &mut RecordingSceneFixture,
+    drawable: u32,
+    gc: u32,
+    w: u16,
+    h: u16,
+    x: i16,
+    y: i16,
+) {
+    let body = Le::default()
+        .u32(drawable)
+        .u32(gc)
+        .u16(w)
+        .u16(h)
+        .i16(x)
+        .i16(y)
+        .bytes(&[0, 24, 0, 0]) // left pad, depth, unused
+        .zeros(usize::from(w) * usize::from(h) * 4);
+    req(f, 72, 2, body);
+}
+
+/// SetClipRectangles (Unsorted) with one rectangle at (`x`,`y`) `w`x`h`.
+pub(super) fn set_clip(f: &mut RecordingSceneFixture, gc: u32, x: i16, y: i16, w: u16, h: u16) {
+    let body = Le::default()
+        .u32(gc)
+        .i16(0) // clip origin x
+        .i16(0) // clip origin y
+        .i16(x)
+        .i16(y)
+        .u16(w)
+        .u16(h);
+    req(f, 59, 0, body);
+}
+
+/// Give `gc` a clip-mask pixmap of all ones (GCClipMask, bit 0x80000), so a
+/// paint through it is clipped by a bitmap rather than by rectangles.
+fn set_clip_mask_pixmap(f: &mut RecordingSceneFixture, gc: u32) {
+    const MASK: u32 = 0x0140_0231;
+    const GC_MASK: u32 = 0x0140_0232;
+    create_pixmap(f, MASK, 1, 64, 64);
+    create_gc(f, GC_MASK, MASK);
+    // PutImage, ZPixmap, depth 1: 64 rows of 8 scanline bytes, all ones.
+    let body = Le::default()
+        .u32(MASK)
+        .u32(GC_MASK)
+        .u16(64)
+        .u16(64)
+        .i16(0)
+        .i16(0)
+        .bytes(&[0, 1, 0, 0])
+        .bytes(&[0xff; 8 * 64]);
+    req(f, 72, 2, body);
+    change_gc(f, gc, 0x0008_0000, &[MASK]);
+}
+
+/// One scheduled tick, with the GPU work it submitted waited for.
+pub(super) fn tick(f: &mut RecordingSceneFixture) {
+    Backend::maybe_composite(&mut f.events.backend).expect("paint tick");
+    f.events.wait_for_submitted_gpu_work();
 }
 
 /// The store id of client drawable `xid` (a window or pixmap), through the
@@ -101,9 +292,10 @@ pub(super) fn store_id(f: &RecordingSceneFixture, xid: u32) -> Option<DrawableId
     f.events.backend.store.lookup(host)
 }
 
-/// Two outputs side by side, 800x600 each, on a 1600x600 root. Returns `None`
-/// when the fixture cannot build (its own skip line has already printed).
-pub(super) fn two_output_paint_fixture() -> Option<(RecordingSceneFixture, PaintIds)> {
+/// Two outputs side by side, 800x600 each, on a 1600x600 root, with the paint
+/// windows installed and settled. `None` when the fixture cannot build (its
+/// own skip line has already printed). The guard finishes the fixture on drop.
+pub(super) fn two_output_paint_fixture() -> Option<RecordingSceneFixtureGuard> {
     let mut f = match RecordingSceneFixture::with_output_geometry(
         (1600, 600),
         &[(0, 0, 800, 600, 60), (800, 0, 800, 600, 60)],
@@ -112,14 +304,14 @@ pub(super) fn two_output_paint_fixture() -> Option<(RecordingSceneFixture, Paint
         Ok(None) => return None,
         Err(error) => panic!("paint wake fixture construction failed: {error}"),
     };
-    let ids = install_paint_windows(&mut f);
+    install_paint_windows(&mut f);
     settle(&mut f);
-    Some((f, ids))
+    Some(f.cleanup_guard())
 }
 
-/// The paint-wake windows, GCs and source pixmap on a two-output fixture,
-/// created through the request path. Nothing is settled here.
-pub(super) fn install_paint_windows(f: &mut RecordingSceneFixture) -> PaintIds {
+/// The paint-wake windows, GCs and source pixmap, created through the request
+/// path. Nothing is settled here.
+pub(super) fn install_paint_windows(f: &mut RecordingSceneFixture) {
     install_client_for_render(&mut f.events.state, 14);
     f.events
         .state
@@ -134,27 +326,7 @@ pub(super) fn install_paint_windows(f: &mut RecordingSceneFixture) -> PaintIds {
     create_gc(f, GC_L, L);
     create_gc(f, GC_R, R);
     create_gc(f, GC_S, S);
-    // CreatePixmap: depth in the detail byte, then pid, drawable, width, height.
-    let mut body = u32s(&[PIXMAP, ROOT_WINDOW.0]);
-    body.extend(64u16.to_le_bytes());
-    body.extend(64u16.to_le_bytes());
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        53,
-        ROOT_DEPTH,
-        &body,
-    );
-
-    PaintIds {
-        l: L,
-        r: R,
-        s: S,
-        gc_l: GC_L,
-        gc_r: GC_R,
-        gc_s: GC_S,
-        pixmap: PIXMAP,
-    }
+    create_pixmap(f, PIXMAP, ROOT_DEPTH, 64, 64);
 }
 
 /// Deliver every accepted-but-unretired flip on each output through the
@@ -209,10 +381,7 @@ pub(super) fn settle(f: &mut RecordingSceneFixture) {
     // tick never comes; settle on the other conditions instead.
     let audited = std::env::var_os("YSERVER_DAMAGE_AUDIT").is_some();
     for _ in 0..16 {
-        let built = builds_per_output(f, |f| {
-            Backend::maybe_composite(&mut f.events.backend).expect("settle tick");
-            f.events.wait_for_submitted_gpu_work();
-        });
+        let built = builds_per_output(f, tick);
         let retired = retire_pending_flips(f, &mut delivered, &mut frame);
         if !retired
             && (audited || built.iter().all(|&n| n == 0))
@@ -223,6 +392,15 @@ pub(super) fn settle(f: &mut RecordingSceneFixture) {
         }
     }
     panic!("paint wake fixture did not settle");
+}
+
+/// `settle`, then nothing may be left armed: the presentation damage is acked.
+pub(super) fn settle_clean(f: &mut RecordingSceneFixture) {
+    settle(f);
+    assert!(
+        !f.events.backend.store.has_pending_presentation_damage(),
+        "presentation damage is stranded after settle"
+    );
 }
 
 /// Per output, the number of scene builds `run` caused, summed over every
@@ -247,94 +425,6 @@ fn build_counts(f: &RecordingSceneFixture) -> [u64; 2] {
     })
 }
 
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn fixture_settles_with_nothing_pending() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    let built = builds_per_output(&mut f, |f| {
-        Backend::maybe_composite(&mut f.events.backend).expect("idle tick");
-    });
-    assert_eq!(built, [0, 0], "a settled fixture builds nothing");
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "a settled fixture has no armed presentation damage"
-    );
-    assert!(
-        store_id(&f, ids.pixmap).is_some(),
-        "the source pixmap is in the store"
-    );
-    for xid in [ids.l, ids.r, ids.s] {
-        let id = store_id(&f, xid).expect("window drawable in store");
-        assert_eq!(
-            f.events.backend.store.dormant_for_tests(id),
-            None,
-            "window {xid:#x} is not dormant after settling"
-        );
-    }
-    f.finish();
-}
-
-/// CopyArea of `src` into `dst` at (`dst_x`, `dst_y`), `w`x`h`, from the origin of `src`.
-pub(super) fn copy_area_at(
-    f: &mut RecordingSceneFixture,
-    src: u32,
-    dst: u32,
-    gc: u32,
-    dst_x: i16,
-    dst_y: i16,
-    w: u16,
-    h: u16,
-) {
-    let mut body = u32s(&[src, dst, gc]);
-    body.extend(0i16.to_le_bytes()); // source x
-    body.extend(0i16.to_le_bytes()); // source y
-    body.extend(dst_x.to_le_bytes());
-    body.extend(dst_y.to_le_bytes());
-    body.extend(w.to_le_bytes());
-    body.extend(h.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 62, 0, &body); // CopyArea
-}
-
-/// ZPixmap PutImage of a `w`x`h` depth-24 image at (`x`,`y`).
-pub(super) fn put_image(
-    f: &mut RecordingSceneFixture,
-    drawable: u32,
-    gc: u32,
-    w: u16,
-    h: u16,
-    x: i16,
-    y: i16,
-) {
-    let mut body = u32s(&[drawable, gc]);
-    body.extend(w.to_le_bytes());
-    body.extend(h.to_le_bytes());
-    body.extend(x.to_le_bytes());
-    body.extend(y.to_le_bytes());
-    body.extend([0u8, 24, 0, 0]); // left pad, depth, unused
-    body.extend(vec![0u8; usize::from(w) * usize::from(h) * 4]);
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 72, 2, &body); // PutImage
-}
-
-/// SetClipRectangles (Unsorted) with one rectangle at (`x`,`y`) `w`x`h`.
-fn set_clip(f: &mut RecordingSceneFixture, gc: u32, x: i16, y: i16, w: u16, h: u16) {
-    let mut body = u32s(&[gc]);
-    body.extend(0i16.to_le_bytes()); // clip origin x
-    body.extend(0i16.to_le_bytes()); // clip origin y
-    body.extend(x.to_le_bytes());
-    body.extend(y.to_le_bytes());
-    body.extend(w.to_le_bytes());
-    body.extend(h.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 59, 0, &body); // SetClipRectangles
-}
-
-/// One scheduled tick, with the GPU work it submitted waited for.
-pub(super) fn tick(f: &mut RecordingSceneFixture) {
-    Backend::maybe_composite(&mut f.events.backend).expect("paint tick");
-    f.events.wait_for_submitted_gpu_work();
-}
-
 fn build_cause(f: &RecordingSceneFixture, output: usize, cause: WalkCause) -> u64 {
     f.events
         .backend
@@ -343,15 +433,24 @@ fn build_cause(f: &RecordingSceneFixture, output: usize, cause: WalkCause) -> u6
         .walk_causes(output, cause)
 }
 
+/// The idle output must have no flip in flight, or a `[0, n]` build count could
+/// be an artefact of a deferred tick rather than of the paint.
+fn assert_no_flip_pending(f: &RecordingSceneFixture) {
+    assert!(
+        !f.events.backend.scene.has_pending_page_flips(),
+        "no page flip is pending before the paint"
+    );
+}
+
 #[test]
 #[ignore = "needs live Vulkan ICD"]
 fn copy_area_on_one_output_builds_only_that_output() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
+    let Some(mut f) = two_output_paint_fixture() else {
         return;
     };
     assert_no_flip_pending(&f);
     let presentation_before = build_cause(&f, 0, WalkCause::Presentation);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50);
+    copy_area_at(&mut f, PIXMAP, L, GC_L, 0, 0, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(built, [1, 0], "a CopyArea into L builds only output 0");
     assert_eq!(
@@ -359,50 +458,40 @@ fn copy_area_on_one_output_builds_only_that_output() {
         presentation_before + 1,
         "the paint's build on output 0 is a presentation build"
     );
-    settle(&mut f);
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "the paint's presentation damage is acked once the flip retires"
-    );
-    f.finish();
+    settle_clean(&mut f);
 }
 
 #[test]
 #[ignore = "needs live Vulkan ICD"]
 fn paint_on_a_spanning_window_ticks_both_outputs() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
+    let Some(mut f) = two_output_paint_fixture() else {
         return;
     };
     // S spans x=800; this paint lands on its output-0 half only.
     assert_no_flip_pending(&f);
-    copy_area_at(&mut f, ids.pixmap, ids.s, ids.gc_s, 0, 0, 50, 50);
+    copy_area_at(&mut f, PIXMAP, S, GC_S, 0, 0, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(
         built,
         [1, 1],
         "a window with pieces on both outputs ticks both, even for a one-side paint"
     );
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
-    f.finish();
+    settle_clean(&mut f);
 }
 
+/// O is mapped partly on output 0, then moved entirely off both outputs, as a
+/// helper parked off-screen is. A paint into it ticks every output and then
+/// goes dormant (`NoPieces`).
 #[test]
 #[ignore = "needs live Vulkan ICD"]
 fn paint_on_a_window_with_no_pieces_ticks_every_output() {
-    let Some((mut f, _ids)) = two_output_paint_fixture() else {
+    let Some(mut f) = two_output_paint_fixture() else {
         return;
     };
-    // O is mapped partly on output 0 (not covered by L or S), then moved
-    // entirely off both outputs, as a helper parked off-screen is.
     create_and_map(&mut f, O, 10, 420, 100, 100);
     create_gc(&mut f, GC_O, O);
     settle(&mut f);
-    let mut body = u32s(&[O]);
-    body.extend(1u16.to_le_bytes()); // value mask: x
-    body.extend(0u16.to_le_bytes());
-    body.extend((-200i32).to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 12, 0, &body); // ConfigureWindow
+    configure(&mut f, O, 0x1, &[(-200i32) as u32]);
     settle(&mut f);
     let o_id = store_id(&f, O).expect("O in store");
     assert_eq!(
@@ -438,7 +527,6 @@ fn paint_on_a_window_with_no_pieces_ticks_every_output() {
         "a second tick after the dormant paint builds nothing"
     );
     assert!(!f.events.backend.scene.has_pending_page_flips());
-    f.finish();
 }
 
 #[test]
@@ -448,14 +536,14 @@ fn audit_paint_still_raises_structure() {
         println!("skipping: run with YSERVER_DAMAGE_AUDIT=1");
         return;
     }
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
+    let Some(mut f) = two_output_paint_fixture() else {
         return;
     };
     assert!(
         !f.events.backend.scene.scene_structure_dirty,
         "the scene is structurally clean before the paint"
     );
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50);
+    copy_area_at(&mut f, PIXMAP, L, GC_L, 0, 0, 50, 50);
     assert!(
         f.events.backend.scene.scene_structure_dirty,
         "with the damage audit on, a paint still raises the structure flag"
@@ -463,200 +551,121 @@ fn audit_paint_still_raises_structure() {
     let built = builds_per_output(&mut f, tick);
     assert_eq!(built, [1, 1], "the audited paint walks every output");
     settle(&mut f);
-    f.finish();
 }
 
-fn set_gc_function(f: &mut RecordingSceneFixture, gc: u32, function: u32) {
-    // ChangeGC with GCFunction (bit 0x1) only.
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        56,
-        0,
-        &u32s(&[gc, 0x1, function]),
-    );
-}
-
-/// Give `gc` a clip-mask pixmap of all ones (GCClipMask, bit 0x80000), so a
-/// paint through it is clipped by a bitmap rather than by rectangles.
-fn set_clip_mask_pixmap(f: &mut RecordingSceneFixture, gc: u32) {
-    const MASK: u32 = 0x0140_0231;
-    const GC_MASK: u32 = 0x0140_0232;
-    // CreatePixmap, depth 1, 64x64.
-    let mut body = u32s(&[MASK, ROOT_WINDOW.0]);
-    body.extend(64u16.to_le_bytes());
-    body.extend(64u16.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 53, 1, &body);
-    create_gc(f, GC_MASK, MASK);
-    // PutImage, ZPixmap, depth 1: 64 rows of 8 scanline bytes, all ones.
-    let mut body = u32s(&[MASK, GC_MASK]);
-    body.extend(64u16.to_le_bytes());
-    body.extend(64u16.to_le_bytes());
-    body.extend(0i16.to_le_bytes());
-    body.extend(0i16.to_le_bytes());
-    body.extend([0u8, 1, 0, 0]);
-    body.extend(vec![0xffu8; 8 * 64]);
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 72, 2, &body);
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        56,
-        0,
-        &u32s(&[gc, 0x0008_0000, MASK]),
-    );
-}
-
-/// The idle output must have no flip in flight, or a `[0, n]` build count could
-/// be an artefact of a deferred tick rather than of the paint.
-fn assert_no_flip_pending(f: &RecordingSceneFixture) {
-    assert!(
-        !f.events.backend.scene.has_pending_page_flips(),
-        "no page flip is pending before the paint"
-    );
-}
+fn noop(_: &mut RecordingSceneFixture) {}
 
 /// One paint site (#388 plan 1). `setup` runs on a fresh fixture, before the
 /// first settle; `paint` is the request under test; `builds` is what the tick
-/// after the paint must build, per output (a paint builds only the outputs it
-/// lands on); `wakes` says whether the paint must want a compose.
+/// after the paint must build, per output. A paint that builds nothing must
+/// leave the scene asleep.
 struct PaintSite {
     site: &'static str,
-    setup: fn(&mut RecordingSceneFixture, &PaintIds),
-    paint: fn(&mut RecordingSceneFixture, &PaintIds),
+    setup: fn(&mut RecordingSceneFixture),
+    paint: fn(&mut RecordingSceneFixture),
     builds: [u64; 2],
-    wakes: bool,
 }
 
+const NO_SITE: PaintSite = PaintSite {
+    site: "",
+    setup: noop,
+    paint: noop,
+    builds: [0, 0],
+};
+
 /// One row per paint site. Each row runs on a fresh fixture, because the setups
-/// change GC state. Its paint must wake the scene by its own damage alone (the
+/// change GC state. The paint must wake the scene by its own damage alone (the
 /// structure flag stays clear), the tick after it must build exactly `builds`,
-/// and the presentation damage is acked once the flip retires. A row with
-/// `wakes: false` must leave the scene asleep and strand nothing.
-/// Producers: `fill_copy.rs` (masked blit, copy, solid fill, tiled fill),
-/// `put_get.rs` (PutImage, CPU ROP runs), `readback.rs:120` (root scanout),
-/// `windows.rs` (border ring and tile, root background pixel and pixmap).
+/// and the presentation damage is acked once the flip retires.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
 fn each_paint_site_is_scheduled_by_its_own_damage() {
     let sites = [
-        // `:1881`, the masked blit (clip-mask pixmap, depth-24 destination).
         PaintSite {
             site: "masked blit (:1881)",
-            setup: |f, ids| set_clip_mask_pixmap(f, ids.gc_l),
-            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            setup: |f| set_clip_mask_pixmap(f, GC_L),
+            paint: |f| copy_area_at(f, PIXMAP, L, GC_L, 0, 0, 50, 50),
             builds: [1, 0],
-            wakes: true,
         },
-        // `:1990`, the pixmap-clip runs: GXxor makes the masked blit ineligible.
         PaintSite {
             site: "pixmap clip runs (:1990)",
-            setup: |f, ids| {
-                set_clip_mask_pixmap(f, ids.gc_l);
-                set_gc_function(f, ids.gc_l, 6);
+            setup: |f| {
+                set_clip_mask_pixmap(f, GC_L);
+                change_gc(f, GC_L, 0x1, &[6]); // GXxor: masked blit ineligible
             },
-            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            paint: |f| copy_area_at(f, PIXMAP, L, GC_L, 0, 0, 50, 50),
             builds: [1, 0],
-            wakes: true,
         },
-        // `:2046`, the CPU ROP run (a non-Copy function is never GPU-fast).
         PaintSite {
             site: "CPU ROP (:2046)",
-            setup: |f, ids| set_gc_function(f, ids.gc_l, 6),
-            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            setup: |f| change_gc(f, GC_L, 0x1, &[6]),
+            paint: |f| copy_area_at(f, PIXMAP, L, GC_L, 0, 0, 50, 50),
             builds: [1, 0],
-            wakes: true,
         },
-        // `:2123`, the plain copy.
         PaintSite {
             site: "plain copy (:2123)",
-            setup: |_, _| {},
-            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            paint: |f| copy_area_at(f, PIXMAP, L, GC_L, 0, 0, 50, 50),
             builds: [1, 0],
-            wakes: true,
+            ..NO_SITE
         },
-        // `:2417`, PutImage through a clip that lands on R.
         PaintSite {
             site: "PutImage clipped (:2417)",
-            setup: |f, ids| set_clip(f, ids.gc_r, 0, 0, 50, 50),
-            paint: |f, ids| put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0),
+            setup: |f| set_clip(f, GC_R, 0, 0, 50, 50),
+            paint: |f| put_image(f, R, GC_R, 50, 50, 0, 0),
             builds: [0, 1],
-            wakes: true,
         },
-        // `:2438`, PutImage with a non-Copy function (CPU ROP run).
         PaintSite {
             site: "PutImage ROP (:2438)",
-            setup: |f, ids| set_gc_function(f, ids.gc_r, 6),
-            paint: |f, ids| put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0),
+            setup: |f| change_gc(f, GC_R, 0x1, &[6]),
+            paint: |f| put_image(f, R, GC_R, 50, 50, 0, 0),
             builds: [0, 1],
-            wakes: true,
         },
-        // `windows.rs:1190`, the solid border ring of L.
         PaintSite {
             site: "border solid (windows.rs:1190)",
-            setup: |_, _| {},
-            paint: |f, ids| change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]),
+            paint: |f| change_window_attributes(f, L, CW_BORDER_PIXEL, &[0x0000_00ff]),
             builds: [1, 0],
-            wakes: true,
+            ..NO_SITE
         },
-        // `windows.rs:1164`, the tiled border of L.
         PaintSite {
             site: "border tiled (windows.rs:1164)",
-            setup: |_, _| {},
-            paint: |f, ids| change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]),
+            paint: |f| change_window_attributes(f, L, CW_BORDER_PIXMAP, &[PIXMAP]),
             builds: [1, 0],
-            wakes: true,
+            ..NO_SITE
         },
-        // `readback.rs:120`, the root-scanout copy (source = root, IncludeInferiors).
         PaintSite {
             site: "root scanout copy (readback.rs:120)",
-            setup: |f, ids| {
-                // ChangeGC GCSubwindowMode = IncludeInferiors (0x8000, 1).
-                dispatch_raw(
-                    &mut f.events.state,
-                    &mut f.events.backend,
-                    56,
-                    0,
-                    &u32s(&[ids.gc_l, 0x8000, 1]),
-                );
-            },
-            paint: |f, ids| copy_area_at(f, ROOT_WINDOW.0, ids.l, ids.gc_l, 0, 0, 50, 50),
+            // IncludeInferiors (0x8000) makes the copy take the scanout path.
+            setup: |f| change_gc(f, GC_L, 0x8000, &[1]),
+            paint: |f| copy_area_at(f, ROOT_WINDOW.0, L, GC_L, 0, 0, 50, 50),
             builds: [1, 0],
-            wakes: true,
         },
-        // `windows.rs:2600`, the root background pixel: the root spans both outputs.
         PaintSite {
             site: "root bg pixel (windows.rs:2600)",
-            setup: |_, _| {},
-            paint: |f, _| change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXEL, &[0x0000_00ff]),
+            paint: |f| change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXEL, &[0x0000_00ff]),
             builds: [1, 1],
-            wakes: true,
+            ..NO_SITE
         },
-        // `windows.rs:2612`, the root background pixmap.
         PaintSite {
             site: "root bg pixmap (windows.rs:2612)",
-            setup: |_, _| {},
-            paint: |f, ids| {
-                change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXMAP, &[ids.pixmap])
-            },
+            paint: |f| change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXMAP, &[PIXMAP]),
             builds: [1, 1],
-            wakes: true,
+            ..NO_SITE
         },
-        // `:2417` with a clip that misses L: the run loop writes nothing, yet the
-        // site still wakes. The scene must stay asleep and strand no damage.
+        // A clip that misses L: the run loop writes nothing, yet the site still
+        // wakes. The scene must stay asleep and strand no damage.
         PaintSite {
             site: "clipped PutImage writes nothing (:2417)",
-            setup: |f, ids| set_clip(f, ids.gc_l, 500, 500, 10, 10),
-            paint: |f, ids| put_image(f, ids.l, ids.gc_l, 50, 50, 0, 0),
+            setup: |f| set_clip(f, GC_L, 500, 500, 10, 10),
+            paint: |f| put_image(f, L, GC_L, 50, 50, 0, 0),
             builds: [0, 0],
-            wakes: false,
         },
     ];
     for site in sites {
         let name = site.site;
-        let Some((mut f, ids)) = two_output_paint_fixture() else {
+        let Some(mut f) = two_output_paint_fixture() else {
             return;
         };
-        (site.setup)(&mut f, &ids);
+        (site.setup)(&mut f);
         settle(&mut f);
         assert!(
             !f.events.backend.scene.scene_structure_dirty,
@@ -666,12 +675,12 @@ fn each_paint_site_is_scheduled_by_its_own_damage() {
             !f.events.backend.for_tests_scene_wants_compose(),
             "{name}: nothing wants a compose before the paint"
         );
-        (site.paint)(&mut f, &ids);
+        (site.paint)(&mut f);
         assert!(
             !f.events.backend.scene.scene_structure_dirty,
             "{name}: the paint does not raise the structure flag (audit off)"
         );
-        if site.wakes {
+        if site.builds != [0, 0] {
             assert!(
                 f.events.backend.for_tests_scene_wants_compose(),
                 "{name}: the paint's own presentation damage wants a compose"
@@ -688,30 +697,8 @@ fn each_paint_site_is_scheduled_by_its_own_damage() {
         }
         let built = builds_per_output(&mut f, tick);
         assert_eq!(built, site.builds, "{name}: build routing per output");
-        settle(&mut f);
-        assert!(
-            !f.events.backend.store.has_pending_presentation_damage(),
-            "{name}: the paint's damage is composed and acked"
-        );
-        f.finish();
+        settle_clean(&mut f);
     }
-}
-
-pub(super) const CW_BACK_PIXMAP: u32 = 0x1;
-pub(super) const CW_BACK_PIXEL: u32 = 0x2;
-pub(super) const CW_BORDER_PIXMAP: u32 = 0x4;
-pub(super) const CW_BORDER_PIXEL: u32 = 0x8;
-
-/// ChangeWindowAttributes with the value mask `mask` and its values in bit order.
-pub(super) fn change_window_attributes(
-    f: &mut RecordingSceneFixture,
-    xid: u32,
-    mask: u32,
-    values: &[u32],
-) {
-    let mut body = u32s(&[xid, mask]);
-    body.extend(u32s(values));
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 2, 0, &body); // ChangeWindowAttributes
 }
 
 /// Tick, then drain every output's accepted flips through the cursor fixture's
@@ -754,7 +741,7 @@ fn paint_during_cursor_commit_is_composed_after_it_retires() {
     else {
         return;
     };
-    let ids = install_paint_windows(&mut fixture.scene);
+    install_paint_windows(&mut fixture.scene);
     let mut delivered = std::collections::HashSet::new();
     let cursor = cursor_support::create_argb_cursor(
         &mut fixture.scene.events.backend,
@@ -795,9 +782,9 @@ fn paint_during_cursor_commit_is_composed_after_it_retires() {
         cursor_support::accepted_live_records(&fixture.scene.events.recorders[&device_fd]).len();
 
     // A clipped PutImage into R, visible only on output 1.
-    set_clip(&mut fixture.scene, ids.gc_r, 10, 10, 20, 20);
-    put_image(&mut fixture.scene, ids.r, ids.gc_r, 20, 20, 10, 10);
-    let r = store_id(&fixture.scene, ids.r).expect("R in store");
+    set_clip(&mut fixture.scene, GC_R, 10, 10, 20, 20);
+    put_image(&mut fixture.scene, R, GC_R, 20, 20, 10, 10);
+    let r = store_id(&fixture.scene, R).expect("R in store");
 
     // While the cursor commit is in flight, output 1 cannot walk; R must stay awake.
     let built = builds_per_output(&mut fixture.scene, tick);
