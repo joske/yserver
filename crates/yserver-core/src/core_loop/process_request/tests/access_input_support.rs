@@ -1,0 +1,741 @@
+//! Shared scenario harness for the key and pointer Receive tests (PR 4c
+//! part 2): request helpers, the run/decode/check machinery and the
+//! `Row` shape. Scenario rows and tests live in the test modules that
+//! import this file.
+
+use super::{
+    access_notify_support::{DENY, NotifyFixture, dec16, dec32, enc16, enc32, split_frames},
+    extensions::{ExtensionHook, RecordedExtensionCheck},
+    xi2::xi_select_body,
+};
+use crate::{
+    access::{Decision, EventDescription, EventSubject},
+    core_loop::{
+        InputOrigin, client_io,
+        key_fanout::{
+            RawKeyEvent, key_event_fanout_after_transition, key_event_fanout_to_state,
+            raw_key_event_to_state,
+        },
+        process_request::RequestOutcome,
+    },
+    host_x11::HostKeyEvent,
+    nested::XI2_MAJOR_OPCODE,
+    resources::ROOT_WINDOW,
+    server::{QueuedInputEvent, Xi1SyncState},
+    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_XTEST_KEYBOARD},
+};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
+use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
+
+pub(super) const SEND_CLIENT: u32 = 1;
+/// The client that selects on the child window (A in the brief).
+pub(super) const A: u32 = 2;
+/// The client that selects on the focus window (B in the brief).
+pub(super) const B: u32 = 3;
+pub(super) const FOCUS: u32 = 0x0061_0001;
+pub(super) const CHILD: u32 = 0x0061_0002;
+pub(super) const POINTER: (i16, i16) = (120, 120);
+pub(super) const KEYCODE: u8 = 38;
+pub(super) const TIME: u32 = 0x5678;
+pub(super) const XI_MAJOR: u8 = 137;
+pub(super) const XI_SELECT_EVENTS: u8 = 46;
+pub(super) const CORE_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
+pub(super) const CORE_CREATE_WINDOW: u8 = 1;
+pub(super) const CORE_MAP_WINDOW: u8 = 8;
+pub(super) const CORE_SET_INPUT_FOCUS: u8 = 42;
+pub(super) const CW_EVENT_MASK: u32 = 0x800;
+pub(super) const KEY_PRESS: u32 = 1;
+pub(super) const KEY_RELEASE: u32 = 2;
+/// XI2 mask word for KeyPress (bit 2) and KeyRelease (bit 3).
+pub(super) const XI_KEY_PRESS: u32 = 1 << 2;
+pub(super) const XI_KEY_RELEASE: u32 = 1 << 3;
+pub(super) const XI_KEY_PRESS_AND_RELEASE: u32 = XI_KEY_PRESS | XI_KEY_RELEASE;
+/// XI2 mask word for RawKeyPress (bit 13) and RawKeyRelease (bit 14).
+pub(super) const XI_RAW_KEY_PRESS: u32 = 1 << 13;
+/// The grab window of the grab rows: the root is on no walk to FOCUS.
+pub(super) const ROOT: u32 = ROOT_WINDOW.0;
+
+/// One frame the server writes: (client, what it is, event window).
+type Frame = (u32, Kind, u32);
+/// One Receive call the server makes: (client, description, subject window).
+type Call = (u32, CallKind, u32);
+
+/// What a key frame is. `Xi2` carries the form's device id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Core,
+    Xi2(u16),
+    /// A raw key copy: its device, always on the root. A raw frame has no
+    /// event window, so the grab-leg copy and the root-fanout copy decode the
+    /// same; only the Receive trace tells them apart.
+    Raw(u16),
+}
+
+/// What a Receive check names. An XI2 check names the description, not the
+/// form, so it carries no device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallKind {
+    Core,
+    Xi2,
+    Raw,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Drive {
+    /// `key_event_fanout_to_state`: the transition-checked entry.
+    Entry { origin: InputOrigin, pressed: bool },
+    /// `key_event_fanout_after_transition` with explicit master and synthetic flags.
+    After {
+        origin: InputOrigin,
+        pressed: bool,
+        master: bool,
+        synthetic: bool,
+    },
+    /// `raw_key_event_to_state`: the XI2 raw copies of one device key.
+    Raw { origin: InputOrigin, pressed: bool },
+}
+
+impl Drive {
+    fn pressed(self) -> bool {
+        match self {
+            Drive::Entry { pressed, .. }
+            | Drive::After { pressed, .. }
+            | Drive::Raw { pressed, .. } => pressed,
+        }
+    }
+}
+
+pub(super) struct Expect {
+    pub(super) frames: &'static [Frame],
+    pub(super) calls: &'static [Call],
+}
+
+/// A frame the denial moves to another window: the literal bytes the row pins.
+/// Core KeyPress/KeyRelease only; the event is the key's, so only its window,
+/// child and coordinates vary.
+#[derive(Clone, Copy)]
+pub(super) struct Moved {
+    pub(super) client: u32,
+    pub(super) window: u32,
+    pub(super) child: u32,
+    pub(super) event: (i16, i16),
+}
+
+pub(super) struct Row {
+    pub(super) name: &'static str,
+    pub(super) setup: fn(&mut NotifyFixture),
+    pub(super) drive: Drive,
+    /// (client, check, window) Receive calls to deny.
+    pub(super) deny: &'static [Call],
+    /// Frames only the denied run writes, pinned in full.
+    pub(super) moved: &'static [Moved],
+    pub(super) allow: Expect,
+    pub(super) denied: Expect,
+}
+
+// ---- request helpers -----------------------------------------------------
+
+/// Sends one request from `client` with the next sequence number of that
+/// client, checks it was handled with no writer failure, and returns the bytes
+/// the requester was sent (a reply, or nothing).
+pub(super) fn send_with_reply(
+    f: &mut NotifyFixture,
+    client: u32,
+    opcode: u8,
+    data: u8,
+    body: &[u8],
+) -> Vec<u8> {
+    let sequence = {
+        let state = &f.state.clients[&client];
+        let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
+        state.last_sequence.store(next, Ordering::Relaxed);
+        next
+    };
+    let header = RequestHeader {
+        opcode,
+        data,
+        length_units: u32::try_from((4 + body.len()) / 4).expect("request length"),
+    };
+    let outcome = f
+        .request(ClientId(client), SequenceNumber(sequence), header, body)
+        .expect("request through process_request");
+    assert!(
+        matches!(outcome, RequestOutcome::Handled),
+        "request handled"
+    );
+    assert!(
+        client_io::failed_writers(&f.state.clients).is_empty(),
+        "request queued a disconnect"
+    );
+    f.drain(ClientId(client))
+}
+
+/// `send_with_reply` for a request that has no reply and no error.
+pub(super) fn send(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
+    assert!(
+        send_with_reply(f, client, opcode, data, body).is_empty(),
+        "requester got bytes"
+    );
+}
+
+/// Two windows: FOCUS (100,100) 200x200 and CHILD inside it at (10,10), both
+/// mapped. Focus is FOCUS, the pointer is inside CHILD.
+pub(super) fn tree(f: &mut NotifyFixture) {
+    for (client, base) in [(SEND_CLIENT, 0x0100), (A, 0x0200), (B, 0x0300)] {
+        f.state.clients[&client]
+            .last_sequence
+            .store(base, Ordering::Relaxed);
+    }
+    for (window, parent, x, y, size) in [
+        (FOCUS, ROOT_WINDOW.0, 100, 100, 200),
+        (CHILD, FOCUS, 10, 10, 50),
+    ] {
+        let mut body = Vec::with_capacity(32);
+        body.extend_from_slice(&window.to_le_bytes());
+        body.extend_from_slice(&parent.to_le_bytes());
+        body.extend_from_slice(&(x as i16).to_le_bytes());
+        body.extend_from_slice(&(y as i16).to_le_bytes());
+        body.extend_from_slice(&(size as u16).to_le_bytes());
+        body.extend_from_slice(&(size as u16).to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes()); // border
+        body.extend_from_slice(&1_u16.to_le_bytes()); // InputOutput
+        body.extend_from_slice(&crate::resources::ROOT_VISUAL.0.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes()); // value mask
+        send(f, SEND_CLIENT, CORE_CREATE_WINDOW, 24, &body);
+        send(f, SEND_CLIENT, CORE_MAP_WINDOW, 0, &window.to_le_bytes());
+    }
+    send(
+        f,
+        SEND_CLIENT,
+        CORE_SET_INPUT_FOCUS,
+        0,
+        &[FOCUS.to_le_bytes(), 0_u32.to_le_bytes()].concat(),
+    );
+    f.state.pointer_root = POINTER;
+}
+
+/// Core KeyPress/KeyRelease selection on `window` for `client`.
+pub(super) fn select_core(f: &mut NotifyFixture, client: u32, window: u32, mask: u32) {
+    let body = [
+        window.to_le_bytes(),
+        CW_EVENT_MASK.to_le_bytes(),
+        mask.to_le_bytes(),
+    ]
+    .concat();
+    send(f, client, CORE_CHANGE_WINDOW_ATTRIBUTES, 0, &body);
+}
+
+/// XI2 key selection of one device on `window` for `client`.
+pub(super) fn select_xi2(f: &mut NotifyFixture, client: u32, window: u32, device: u16, mask: u32) {
+    let body = xi_select_body(window, &[(device, &[mask])]);
+    send(f, client, XI_MAJOR, XI_SELECT_EVENTS, &body);
+}
+
+/// Detectable autorepeat for `client`: XkbPerClientFlags with
+/// `XkbPCF_DetectableAutoRepeatMask`, after XkbUseExtension. Both go through the
+/// XKB request dispatcher (`handle_xkb_request`), as the XKB tests drive them.
+pub(super) fn set_detectable_repeat(f: &mut NotifyFixture, client: u32) {
+    const XKB_MAJOR: u8 = 136;
+    const XKB_USE_EXTENSION: u8 = 0;
+    const XKB_PER_CLIENT_FLAGS: u8 = 21;
+    const DETECTABLE_AUTO_REPEAT: u32 = 1;
+    xkb_request(f, client, XKB_MAJOR, XKB_USE_EXTENSION, &[1, 0, 0, 0]);
+    let mut body = vec![0_u8; 24];
+    body[0..2].copy_from_slice(&0x0100_u16.to_le_bytes()); // XkbUseCoreKbd
+    body[4..8].copy_from_slice(&DETECTABLE_AUTO_REPEAT.to_le_bytes()); // change
+    body[8..12].copy_from_slice(&DETECTABLE_AUTO_REPEAT.to_le_bytes()); // value
+    xkb_request(f, client, XKB_MAJOR, XKB_PER_CLIENT_FLAGS, &body);
+    let flags = f
+        .state
+        .xkb_clients
+        .get(&client)
+        .copied()
+        .unwrap_or_default();
+    assert!(
+        flags.wants_detectable_auto_repeat(),
+        "XkbPerClientFlags set detectable repeat"
+    );
+}
+
+/// One XKB request through `handle_xkb_request`, with its reply drained.
+pub(super) fn xkb_request(f: &mut NotifyFixture, client: u32, opcode: u8, minor: u8, body: &[u8]) {
+    let sequence = {
+        let state = &f.state.clients[&client];
+        let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
+        state.last_sequence.store(next, Ordering::Relaxed);
+        next
+    };
+    crate::core_loop::process_request::xkb::handle_xkb_request(
+        &mut f.state,
+        &mut f.backend,
+        None,
+        ClientId(client),
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode,
+            data: minor,
+            length_units: u32::try_from(1 + body.len().div_ceil(4)).expect("request length"),
+        },
+        body,
+    )
+    .expect("XKB request through handle_xkb_request");
+    f.drain(ClientId(client));
+}
+
+/// The slave keyboard's exact XI2 grab owned by `owner` on `grab_window`, made
+/// with XIGrabDevice (asynchronous, not owner-events, KeyPress mask).
+pub(super) fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
+    grab_keyboard_device(
+        f,
+        owner,
+        DEVICEID_XTEST_KEYBOARD,
+        grab_window,
+        false,
+        XI_KEY_PRESS,
+    );
+}
+
+/// XIGrabDevice of `device` by `owner` on `grab_window` with the given
+/// owner_events and one mask word. A master keyboard grab is the
+/// `active_keyboard_grab` the raw master leg reads; a slave grab is per device.
+pub(super) fn grab_keyboard_device(
+    f: &mut NotifyFixture,
+    owner: u32,
+    device: u16,
+    grab_window: u32,
+    owner_events: bool,
+    mask: u32,
+) {
+    const XI_GRAB_DEVICE: u8 = 51;
+    let mut body = Vec::with_capacity(28);
+    body.extend_from_slice(&grab_window.to_le_bytes());
+    body.extend_from_slice(&[0; 8]); // CurrentTime, no cursor
+    body.extend_from_slice(&device.to_le_bytes());
+    body.extend_from_slice(&[1, 1, u8::from(owner_events), 0]); // async modes
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
+    body.extend_from_slice(&mask.to_le_bytes());
+    let bytes = send_with_reply(f, owner, XI_MAJOR, XI_GRAB_DEVICE, &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[8]), (1, 0), "XIGrabDevice replies Success");
+}
+
+/// SetInputFocus(PointerRoot) from the requester.
+pub(super) fn set_focus_pointer_root(f: &mut NotifyFixture) {
+    send(
+        f,
+        SEND_CLIENT,
+        CORE_SET_INPUT_FOCUS,
+        0,
+        &[1_u32.to_le_bytes(), 0_u32.to_le_bytes()].concat(),
+    );
+}
+
+/// The core GrabKeyboard request by `owner` on `window`, asynchronous pointer
+/// mode, with `owner_events`. The reply must be Success.
+pub(super) fn grab_keyboard(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool) {
+    const CORE_GRAB_KEYBOARD: u8 = 31;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&[0; 4]); // CurrentTime
+    body.extend_from_slice(&[1, 1, 0, 0]); // async pointer, async keyboard
+    let bytes = send_with_reply(f, owner, CORE_GRAB_KEYBOARD, u8::from(owner_events), &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[1]), (1, 0), "GrabKeyboard replies Success");
+}
+
+/// The core GrabKey request by `owner` on `window` for `KEYCODE` with no
+/// modifiers, asynchronous pointer mode and the given keyboard mode.
+pub(super) fn grab_key(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    owner_events: bool,
+    keyboard_sync: bool,
+) {
+    const CORE_GRAB_KEY: u8 = 33;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes()); // modifiers
+    body.push(KEYCODE);
+    body.push(1); // pointer async
+    body.push(u8::from(!keyboard_sync)); // keyboard: 0 sync, 1 async
+    body.extend_from_slice(&[0; 3]);
+    send(f, owner, CORE_GRAB_KEY, u8::from(owner_events), &body);
+}
+
+// ---- run and decode ------------------------------------------------------
+
+pub(super) fn key_event(origin: InputOrigin, pressed: bool) -> HostKeyEvent {
+    HostKeyEvent {
+        origin,
+        pressed,
+        keycode: KEYCODE,
+        time: TIME,
+        root_x: POINTER.0,
+        root_y: POINTER.1,
+        event_x: 0,
+        event_y: 0,
+        state: 0,
+    }
+}
+
+pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
+    let dropped = match drive {
+        Drive::Entry { origin, pressed } => {
+            key_event_fanout_to_state(&mut f.state, &mut f.backend, key_event(origin, pressed))
+        }
+        Drive::After {
+            origin,
+            pressed,
+            master,
+            synthetic,
+        } => key_event_fanout_after_transition(
+            &mut f.state,
+            &mut f.backend,
+            key_event(origin, pressed),
+            master,
+            synthetic,
+        ),
+        Drive::Raw { origin, pressed } => raw_key_event_to_state(
+            &mut f.state,
+            RawKeyEvent {
+                origin,
+                keycode: KEYCODE,
+                pressed,
+                time: TIME,
+            },
+            false,
+            false,
+        ),
+    };
+    assert!(dropped.is_empty(), "delivery queued a disconnect");
+}
+
+/// The key-related description a Receive call names, or `None` for other events.
+pub(super) fn key_call(description: &EventDescription) -> Option<(CallKind, bool)> {
+    match description.extension {
+        None if description.type_code == 2 || description.type_code == 3 => {
+            Some((CallKind::Core, description.type_code == 2))
+        }
+        Some(extension)
+            if description.type_code == 35 && extension.major_opcode == XI2_MAJOR_OPCODE =>
+        {
+            match extension.event_type {
+                2 | 3 => Some((CallKind::Xi2, extension.event_type == 2)),
+                13 | 14 => Some((CallKind::Raw, extension.event_type == 13)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Denies exactly the listed (client, kind, window) Receive checks, matched by
+/// hook, subject and description.
+pub(super) fn decide(denied: &[Call], pressed: bool, call: &RecordedExtensionCheck) -> Decision {
+    if call.hook != ExtensionHook::Receive {
+        return Decision::Allow;
+    }
+    let (Some(EventSubject::Window(window)), Some(events)) = (call.receive, call.events.as_deref())
+    else {
+        return Decision::Allow;
+    };
+    let [description] = events else {
+        return Decision::Allow;
+    };
+    let Some((kind, press)) = key_call(description) else {
+        return Decision::Allow;
+    };
+    if press != pressed {
+        return Decision::Allow;
+    }
+    if denied.contains(&(call.client.0, kind, window.0)) {
+        DENY
+    } else {
+        Decision::Allow
+    }
+}
+
+/// Decodes a frame the key walk writes: a core KeyPress/KeyRelease (event
+/// window at byte 12), an XI2 key GenericEvent (device at byte 10, event
+/// window at byte 24) or a raw key GenericEvent (device at byte 10, always the
+/// root). `None` for any other frame.
+pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
+    match frame[0] & 0x7f {
+        2 | 3 => Some((Kind::Core, dec32(&frame[12..16], order))),
+        35 if frame[1] == XI2_MAJOR_OPCODE => match dec16(&frame[8..10], order) {
+            2 | 3 => Some((
+                Kind::Xi2(dec16(&frame[10..12], order)),
+                dec32(&frame[24..28], order),
+            )),
+            13 | 14 => Some((Kind::Raw(dec16(&frame[10..12], order)), ROOT)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) struct ClientBytes {
+    pub(super) client: u32,
+    pub(super) order: ClientByteOrder,
+    pub(super) sequence: u16,
+    pub(super) bytes: Vec<u8>,
+}
+
+/// The keyboard grab and the master XI1 freeze after a run: whether an active
+/// keyboard grab exists, and the master freeze state with the stored press.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GrabState {
+    pub(super) active: bool,
+    pub(super) freeze: Option<(Xi1SyncState, Option<(bool, u8)>)>,
+}
+
+pub(super) struct Run {
+    pub(super) clients: Vec<ClientBytes>,
+    pub(super) calls: Vec<Call>,
+    pub(super) state: String,
+    pub(super) grab: GrabState,
+}
+
+pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
+    let mut f = NotifyFixture::new();
+    (row.setup)(&mut f);
+    f.state.clients.get_mut(&A).expect("client A").byte_order = ClientByteOrder::BigEndian;
+    for client in [SEND_CLIENT, A, B] {
+        f.drain(ClientId(client));
+    }
+    let calls = policy.map(|denied| {
+        let pressed = row.drive.pressed();
+        f.install_policy(move |_, call| decide(denied, pressed, call))
+    });
+    drive(&mut f, row.drive);
+    assert!(
+        client_io::failed_writers(&f.state.clients).is_empty(),
+        "{}: delivery queued a disconnect",
+        row.name
+    );
+    let clients = [SEND_CLIENT, A, B]
+        .into_iter()
+        .map(|client| {
+            let state = &f.state.clients[&client];
+            ClientBytes {
+                client,
+                order: state.byte_order,
+                sequence: state.last_sequence.load(Ordering::Relaxed),
+                bytes: f.drain(ClientId(client)),
+            }
+        })
+        .collect();
+    let calls = calls
+        .map(|calls| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.hook == ExtensionHook::Receive)
+                .filter_map(|call| {
+                    let subject = match call.receive? {
+                        EventSubject::Window(window) => window.0,
+                        other => panic!("{}: key Receive subject {other:?}", row.name),
+                    };
+                    let [description] = call.events.as_deref()? else {
+                        return None;
+                    };
+                    let (kind, pressed) = key_call(description)?;
+                    assert_eq!(
+                        pressed,
+                        row.drive.pressed(),
+                        "{}: Receive names the other key event",
+                        row.name
+                    );
+                    Some((call.client.0, kind, subject))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let state = format!("{:?}", (f.state.core_focus.raw, f.state.keys_down));
+    let grab = GrabState {
+        active: f.state.active_keyboard_grab.is_some(),
+        freeze: f
+            .state
+            .xi1_frozen
+            .get(&DEVICEID_MASTER_KEYBOARD)
+            .map(|freeze| {
+                let stored = match &freeze.stored {
+                    Some(QueuedInputEvent::HostKeyTransition(event, _, _)) => {
+                        Some((event.pressed, event.keycode))
+                    }
+                    _ => None,
+                };
+                (freeze.state, stored)
+            }),
+    };
+    Run {
+        clients,
+        calls,
+        state,
+        grab,
+    }
+}
+
+pub(super) fn grouped<T: Clone>(
+    items: impl IntoIterator<Item = (u32, T)>,
+) -> BTreeMap<u32, Vec<T>> {
+    let mut out: BTreeMap<u32, Vec<T>> = BTreeMap::new();
+    for (client, item) in items {
+        out.entry(client).or_default().push(item);
+    }
+    out
+}
+
+/// The key frames a run wrote, with the client byte order and sequence checked.
+pub(super) fn delivered(name: &str, run: &Run) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    for client in &run.clients {
+        for frame in split_frames(&client.bytes, client.order) {
+            if let Some((kind, window)) = decode(frame, client.order) {
+                let sequence = match client.order {
+                    ClientByteOrder::LittleEndian => client.sequence.to_le_bytes(),
+                    ClientByteOrder::BigEndian => client.sequence.to_be_bytes(),
+                };
+                assert_eq!(
+                    &frame[2..4],
+                    sequence.as_slice(),
+                    "{name}: client {} frame sequence",
+                    client.client
+                );
+                let keycode = match kind {
+                    Kind::Core => u32::from(frame[1]),
+                    Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
+                };
+                assert_eq!(keycode, u32::from(KEYCODE), "{name}: frame keycode");
+                frames.push((client.client, kind, window));
+            }
+        }
+    }
+    frames
+}
+
+pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
+    let name = row.name;
+    assert_eq!(
+        grouped(run.calls.iter().map(|&(c, kind, w)| (c, (kind, w)))),
+        grouped(expect.calls.iter().map(|&(c, kind, w)| (c, (kind, w)))),
+        "{name} [{mode}]: Receive calls per client"
+    );
+    assert_eq!(
+        grouped(
+            delivered(name, run)
+                .into_iter()
+                .map(|(c, k, w)| (c, (k, w)))
+        ),
+        grouped(expect.frames.iter().map(|&(c, k, w)| (c, (k, w)))),
+        "{name} [{mode}]: frames per client"
+    );
+}
+
+/// The full 32 bytes of a core key frame the denial moved, with the row's
+/// press flag, the frame's sequence and the recipient's byte order.
+pub(super) fn literal_moved(
+    pressed: bool,
+    order: ClientByteOrder,
+    sequence: u16,
+    moved: &Moved,
+) -> Vec<u8> {
+    let mut bytes = vec![if pressed { 2 } else { 3 }, KEYCODE];
+    bytes.extend(enc16(order, sequence));
+    bytes.extend(enc32(order, TIME));
+    bytes.extend(enc32(order, ROOT_WINDOW.0));
+    bytes.extend(enc32(order, moved.window));
+    bytes.extend(enc32(order, moved.child));
+    bytes.extend(enc16(order, POINTER.0 as u16));
+    bytes.extend(enc16(order, POINTER.1 as u16));
+    bytes.extend(enc16(order, moved.event.0 as u16));
+    bytes.extend(enc16(order, moved.event.1 as u16));
+    bytes.extend(enc16(order, 0)); // state
+    bytes.extend([1, 0]); // same-screen, pad
+    assert_eq!(bytes.len(), 32);
+    bytes
+}
+
+/// Runs one row under the three modes and checks it: literal frames and Receive
+/// calls per run, byte identity of no-policy and allow-all, identical bytes for
+/// a frame both allow-all and denied write, and literal bytes for each frame
+/// only the denied run writes.
+pub(super) fn check_row(row: &Row) {
+    let name = row.name;
+    let plain = run(row, None);
+    let allow = run(row, Some(&[]));
+    assert_eq!(
+        allow.clients.iter().map(|c| &c.bytes).collect::<Vec<_>>(),
+        plain.clients.iter().map(|c| &c.bytes).collect::<Vec<_>>(),
+        "{name}: allow-all changed the bytes"
+    );
+    assert_eq!(allow.state, plain.state, "{name}: allow-all changed state");
+    check_run(
+        row,
+        &plain,
+        &Expect {
+            frames: row.allow.frames,
+            calls: &[],
+        },
+        "no policy",
+    );
+    check_run(row, &allow, &row.allow, "allow-all");
+
+    let denied = run(row, Some(row.deny));
+    check_run(row, &denied, &row.denied, "denial");
+    assert_eq!(denied.state, allow.state, "{name}: denial changed state");
+    assert_eq!(
+        denied.grab, allow.grab,
+        "{name}: denial changed the grab and freeze state"
+    );
+    let mut moved_seen = 0;
+    for got in &denied.clients {
+        let allowed = allow
+            .clients
+            .iter()
+            .find(|c| c.client == got.client)
+            .expect("allow-all stream for the client");
+        let allowed_frames: Vec<(Kind, u32, &[u8])> = split_frames(&allowed.bytes, allowed.order)
+            .into_iter()
+            .filter_map(|frame| {
+                decode(frame, allowed.order).map(|(kind, window)| (kind, window, frame))
+            })
+            .collect();
+        for frame in split_frames(&got.bytes, got.order) {
+            let Some((kind, window)) = decode(frame, got.order) else {
+                continue;
+            };
+            if let Some((_, _, same)) = allowed_frames
+                .iter()
+                .find(|(k, w, _)| *k == kind && *w == window)
+            {
+                assert_eq!(
+                    frame, *same,
+                    "{name}: client {} {kind:?} @{window:#x} bytes under denial",
+                    got.client
+                );
+                continue;
+            }
+            let moved = row
+                .moved
+                .iter()
+                .find(|m| m.client == got.client && m.window == window && kind == Kind::Core)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: client {} {kind:?} @{window:#x} is moved by the denial and has no literal",
+                        got.client
+                    )
+                });
+            assert_eq!(
+                frame,
+                literal_moved(row.drive.pressed(), got.order, got.sequence, moved).as_slice(),
+                "{name}: client {} moved frame @{window:#x}",
+                got.client
+            );
+            moved_seen += 1;
+        }
+    }
+    assert_eq!(moved_seen, row.moved.len(), "{name}: moved frames written");
+}
