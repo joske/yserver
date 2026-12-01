@@ -1148,3 +1148,96 @@ const K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW: Row = Row {
 fn k15_allowed_natural_raw_leg_skips_the_grab_window_check() {
     check_row(&K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW);
 }
+
+// ---- XI1 router (plan 2, task 5) -------------------------------------------
+
+const XI1_KEY_PRESS_CALL: CallKind =
+    CallKind::Batch(&[Named::Xi1(crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET as u16)]);
+const XI1_KEY_RELEASE_CALL: CallKind = CallKind::Batch(&[Named::Xi1(
+    crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET as u16,
+)]);
+
+fn xi1_key_class(offset: u8) -> u32 {
+    (u32::from(DEVICEID_XTEST_KEYBOARD) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
+}
+
+fn setup_k16(f: &mut NotifyFixture) {
+    tree(f);
+    let class = xi1_key_class(crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET);
+    select_xi1(f, A, CHILD, &[class]);
+    select_xi1(f, B, FOCUS, &[class]);
+}
+
+const K16: Row = Row {
+    name: "k16_xi1_focused_key_denial_advances_the_focus_walk",
+    setup: setup_k16,
+    drive: Drive::Entry {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+    },
+    deny: &[(A, XI1_KEY_PRESS_CALL, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), CHILD)],
+        calls: &[(A, XI1_KEY_PRESS_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+        calls: &[
+            (A, XI1_KEY_PRESS_CALL, CHILD),
+            (B, XI1_KEY_PRESS_CALL, FOCUS),
+        ],
+    },
+    denied_grab: None,
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
+};
+
+/// XTEST keyboard origin; X selects the XI1 `DeviceKeyPress` on C (the pointer
+/// window, under focus F), Y on F. X's copy denied: the focus walk goes on and
+/// Y gets it at F. Mutation: a denied XI1 selector stops the walk.
+#[test]
+fn k16_xi1_focused_key_denial_advances_the_focus_walk() {
+    check_row(&K16);
+}
+
+fn setup_k17(f: &mut NotifyFixture) {
+    tree(f);
+    let class = xi1_key_class(crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET);
+    select_xi1(f, A, CHILD, &[class]);
+    select_xi1(f, B, FOCUS, &[class]);
+    set_detectable_repeat(f, A);
+}
+
+const K17: Row = Row {
+    name: "k17_xi1_detectable_repeat_release_stops_without_a_check",
+    setup: setup_k17,
+    drive: Drive::After {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: false,
+        master: false,
+        synthetic: true,
+    },
+    deny: &[(A, XI1_KEY_RELEASE_CALL, CHILD)],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied_grab: None,
+    moved: &[],
+};
+
+/// A synthetic repeat release to a detectable-repeat client gets no copy but
+/// stops the walk: nothing is written, X is not asked, Y is not reached.
+/// Mutation: X is asked (a call) or the walk goes past it (Y gets a frame).
+#[test]
+fn k17_xi1_detectable_repeat_release_stops_without_a_check() {
+    check_row(&K17);
+}

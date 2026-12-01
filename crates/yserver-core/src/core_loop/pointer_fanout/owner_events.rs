@@ -242,13 +242,15 @@ pub(super) fn xi2_motion_targets_for_source(
 #[derive(Clone, Copy)]
 pub(super) enum Xi1SelectionFilter {
     Unrestricted,
-    Client(ClientId),
+    /// The grab owner's XI1 copy, decided at this window by the XI2 route.
+    Client(ClientId, ResourceId),
     Suppress,
 }
 
 pub(super) fn xi1_selection_filter_for_slave_grab(
     state: &ServerState,
     q: &crate::server::Xi1QueuedEvent,
+    receive: &mut ReceiveMemo,
 ) -> (
     Xi1SelectionFilter,
     Option<(crate::server::ActivePointerGrab, OwnerEventsRoute)>,
@@ -280,7 +282,7 @@ pub(super) fn xi1_selection_filter_for_slave_grab(
             0,
             Some(evtype),
             Some(class),
-            None,
+            Some(receive),
             false,
         )
     } else {
@@ -292,8 +294,9 @@ pub(super) fn xi1_selection_filter_for_slave_grab(
         match route {
             OwnerEventsRoute::Natural {
                 protocol: OwnerProtocol::Xi1,
+                window,
                 ..
-            } => Xi1SelectionFilter::Client(grab.owner),
+            } => Xi1SelectionFilter::Client(grab.owner, window),
             OwnerEventsRoute::Natural { .. } | OwnerEventsRoute::Fallback => {
                 Xi1SelectionFilter::Suppress
             }

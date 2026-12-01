@@ -2152,7 +2152,8 @@ fn pointer_event_fanout_to_state_inner(
                 xi1_routed,
             ));
         }
-        let extras = xi1_route_device_event(state, q, true, slave_press_delivery.as_ref());
+        let extras =
+            xi1_route_device_event(state, q, true, slave_press_delivery.as_ref(), &mut receive);
         merge_dropped(&mut dropped, extras);
     }
 
@@ -3286,6 +3287,7 @@ pub(crate) fn xi1_route_device_event(
     q: crate::server::Xi1QueuedEvent,
     allow_freeze: bool,
     slave_press_delivery: Option<&SlavePressDelivery>,
+    receive: &mut ReceiveMemo,
 ) -> Vec<ClientId> {
     use crate::xinput::{
         XI_DEVICE_BUTTON_PRESS_OFFSET, XI_DEVICE_BUTTON_RELEASE_OFFSET, XI_DEVICE_KEY_PRESS_OFFSET,
@@ -3364,15 +3366,20 @@ pub(crate) fn xi1_route_device_event(
 
     // 2. Active grab.
     if let Some(grab) = state.xi1_active_grabs.get(&q.deviceid).copied() {
-        // owner_events: natural delivery when the natural target's
-        // selection walk would report to the grab owner anyway.
-        let natural = compute_xi1_route_targets(state, &q);
-        let (targets, event_window) = match natural {
-            Some((clients, w)) if grab.owner_events && clients.contains(&grab.owner) => {
-                (vec![grab.owner], w)
-            }
-            _ => (vec![grab.owner], grab.grab_window),
+        // owner_events: natural delivery at the first window whose copy the
+        // owner receives, unless a foreign allowed copy comes first. The
+        // grab-window copy is its own attempt with one fresh check, made before
+        // the implicit device-mask gate (`dix/events.c:4388-4398`); a denial
+        // counts as delivered.
+        let natural_window = if grab.owner_events {
+            xi1_owner_events_window(state, &q, grab.owner, receive)
+        } else {
+            None
         };
+        let event_window = natural_window.unwrap_or(grab.grab_window);
+        let copy_allowed = natural_window.is_some()
+            || xi1_grab_window_copy_allowed(state, &q, grab.owner, grab.grab_window);
+        let targets = vec![grab.owner];
         log::debug!(
             "xi1_route: evcode={} GRAB owner={} window=0x{:x} detail={}",
             q.evcode,
@@ -3380,7 +3387,8 @@ pub(crate) fn xi1_route_device_event(
             event_window.0,
             q.detail,
         );
-        let deliver = !grab.implicit || grab.device_mask & xi1_event_mask_bit(q.evcode) != 0;
+        let deliver = copy_allowed
+            && (!grab.implicit || grab.device_mask & xi1_event_mask_bit(q.evcode) != 0);
         let dropped = if deliver {
             xi1_fan_device_event(state, &targets, event_window, &q)
         } else {
@@ -3440,7 +3448,13 @@ pub(crate) fn xi1_route_device_event(
                     g.other_mode == 0,
                 );
             }
-            let dropped = xi1_fan_device_event(state, &[g.owner], g.grab_window, &q);
+            // The activating write is a grab-window copy: one fresh check; a
+            // denial still activates and freezes with the stored press.
+            let dropped = if xi1_grab_window_copy_allowed(state, &q, g.owner, g.grab_window) {
+                xi1_fan_device_event(state, &[g.owner], g.grab_window, &q)
+            } else {
+                Vec::new()
+            };
             if allow_freeze {
                 let sync = state.xi1_frozen.entry(q.deviceid).or_default();
                 if sync.state == crate::server::Xi1SyncState::FrozenNoEvent {
@@ -3455,7 +3469,8 @@ pub(crate) fn xi1_route_device_event(
     // 4. Selection delivery, gated by the device-focus route
     // (DeliverFocusedEvent for keyboard devices; plain walk for
     // pointer devices).
-    let (selection_filter, _direct_grab_route) = xi1_selection_filter_for_slave_grab(state, &q);
+    let (selection_filter, _direct_grab_route) =
+        xi1_selection_filter_for_slave_grab(state, &q, receive);
     let mut dropped = Vec::new();
     let hit = if is_button_press
         && let Some(delivery) = slave_press_delivery
@@ -3468,12 +3483,10 @@ pub(crate) fn xi1_route_device_event(
     } else {
         match selection_filter {
             Xi1SelectionFilter::Suppress => None,
-            Xi1SelectionFilter::Unrestricted => compute_xi1_route_targets(state, &q),
-            Xi1SelectionFilter::Client(client) => {
-                compute_xi1_route_targets(state, &q).and_then(|(targets, window)| {
-                    targets.contains(&client).then_some((vec![client], window))
-                })
-            }
+            Xi1SelectionFilter::Unrestricted => compute_xi1_route_targets(state, &q, Some(receive)),
+            // The XI2 route already decided this owner copy with the dispatch
+            // memo: write it at that window, no second walk.
+            Xi1SelectionFilter::Client(client, window) => Some((vec![client], window)),
         }
     };
     let xi1_implicit_press = is_button_press
@@ -3538,31 +3551,126 @@ pub(crate) fn xi1_route_device_event(
     dropped
 }
 
+/// The windows the XI1 selection walk visits, in order: unbounded walk,
+/// walk bounded at the focus window, focus-window-only, or none.
+fn xi1_route_windows(state: &ServerState, q: &crate::server::Xi1QueuedEvent) -> Vec<ResourceId> {
+    let stop_at = match q.focus_route {
+        crate::server::Xi1FocusRoute::Walk => None,
+        crate::server::Xi1FocusRoute::WalkUpTo(stop) => Some(stop),
+        crate::server::Xi1FocusRoute::WindowOnly(w) => return vec![w],
+        crate::server::Xi1FocusRoute::Drop => return Vec::new(),
+    };
+    let mut windows = Vec::new();
+    let mut window = q.natural_target;
+    loop {
+        windows.push(window);
+        if window == ROOT_WINDOW || stop_at == Some(window) {
+            break;
+        }
+        match state.resources.window(window).map(|w| w.parent) {
+            Some(parent) if parent != window => window = parent,
+            _ => break,
+        }
+    }
+    windows
+}
+
+/// True when `client` selected this event but gets no copy of it: a synthetic
+/// repeat release to a detectable-repeat client. Receive is not asked for it.
+fn xi1_gets_no_copy(
+    state: &ServerState,
+    q: &crate::server::Xi1QueuedEvent,
+    client: ClientId,
+) -> bool {
+    q.synthetic_repeat
+        && q.evcode == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET
+        && state
+            .xkb_clients
+            .get(&client.0)
+            .is_some_and(|flags| flags.wants_detectable_auto_repeat())
+}
+
+/// The selectors at `window` that stop the walk there: those whose copy is
+/// allowed, plus the no-copy ones (they stop it with no call). With no memo
+/// every selector counts (today's selection-only walk).
+fn xi1_allowed_selectors(
+    state: &ServerState,
+    window: ResourceId,
+    q: &crate::server::Xi1QueuedEvent,
+    receive: Option<&mut ReceiveMemo>,
+) -> Vec<ClientId> {
+    let mut selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
+    if let Some(memo) = receive {
+        let batch = xi1_batch(q.evcode);
+        let events = EventBatch::new(&batch);
+        selectors.retain(|client| {
+            xi1_gets_no_copy(state, q, *client)
+                || memo.allows(state, *client, EventSubject::Window(window), &events)
+        });
+    }
+    selectors
+}
+
 /// Apply the event's [`Xi1FocusRoute`] to find selection-delivery
 /// targets — the XI1 analogue of Xorg `DeliverFocusedEvent`
-/// (dix/events.c:4202): unbounded walk, walk bounded at the focus
-/// window, focus-window-only, or none (focus = None).
+/// (dix/events.c:4202). A window with no allowed selector does not stop the
+/// walk (a denied copy is a non-delivery); with `WindowOnly` it ends it.
 fn compute_xi1_route_targets(
     state: &ServerState,
     q: &crate::server::Xi1QueuedEvent,
+    mut receive: Option<&mut ReceiveMemo>,
 ) -> Option<(Vec<ClientId>, ResourceId)> {
-    match q.focus_route {
-        crate::server::Xi1FocusRoute::Walk => {
-            compute_xi1_targets_bounded(state, q.natural_target, q.evcode, q.deviceid, None)
+    xi1_route_windows(state, q).into_iter().find_map(|window| {
+        let targets = xi1_allowed_selectors(state, window, q, receive.as_deref_mut());
+        (!targets.is_empty()).then_some((targets, window))
+    })
+}
+
+/// owner_events grab: the window whose copy the grab owner receives naturally.
+/// At each window the owner qualifies first (its copy allowed, or no copy);
+/// only if it does not are the foreign selectors evaluated (no short-circuit),
+/// and an allowed one sends the event to the grab window. `None` = grab window.
+fn xi1_owner_events_window(
+    state: &ServerState,
+    q: &crate::server::Xi1QueuedEvent,
+    owner: ClientId,
+    receive: &mut ReceiveMemo,
+) -> Option<ResourceId> {
+    let batch = xi1_batch(q.evcode);
+    let events = EventBatch::new(&batch);
+    for window in xi1_route_windows(state, q) {
+        let selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
+        if selectors.is_empty() {
+            continue;
         }
-        crate::server::Xi1FocusRoute::WalkUpTo(stop) => {
-            compute_xi1_targets_bounded(state, q.natural_target, q.evcode, q.deviceid, Some(stop))
+        let mut copy_allowed = |client: ClientId| {
+            xi1_gets_no_copy(state, q, client)
+                || receive.allows(state, client, EventSubject::Window(window), &events)
+        };
+        if selectors.contains(&owner) && copy_allowed(owner) {
+            return Some(window);
         }
-        crate::server::Xi1FocusRoute::WindowOnly(w) => {
-            let targets = xi1_window_selectors(state, w, q.evcode, q.deviceid);
-            if targets.is_empty() {
-                None
-            } else {
-                Some((targets, w))
-            }
+        let mut rejected = false;
+        for client in selectors.iter().filter(|c| **c != owner) {
+            rejected |= copy_allowed(*client);
         }
-        crate::server::Xi1FocusRoute::Drop => None,
+        if rejected {
+            return None;
+        }
     }
+    None
+}
+
+/// The grab-window copy of an XI1 event is its own attempt: one fresh check in
+/// the XI1 form. An owner that gets no copy is not asked.
+fn xi1_grab_window_copy_allowed(
+    state: &ServerState,
+    q: &crate::server::Xi1QueuedEvent,
+    owner: ClientId,
+    grab_window: ResourceId,
+) -> bool {
+    !xi1_gets_no_copy(state, q, owner)
+        && grab_window_allows_batch(state, owner, grab_window, &xi1_batch(q.evcode))
 }
 
 /// The XI1 passive grab an XI1 press activates, if any (the replay floor
@@ -3699,12 +3807,7 @@ fn xi1_fan_device_event(
         targets
             .iter()
             .copied()
-            .filter(|client| {
-                !state
-                    .xkb_clients
-                    .get(&client.0)
-                    .is_some_and(|flags| flags.wants_detectable_auto_repeat())
-            })
+            .filter(|client| !xi1_gets_no_copy(state, q, *client))
             .collect()
     } else {
         targets.to_vec()
@@ -3862,7 +3965,7 @@ pub(crate) fn xi1_compute_freezes(
                 );
             }
             crate::server::QueuedInputEvent::Xi1Routed(event) => {
-                let _ = xi1_route_device_event(state, event, true, None);
+                let _ = xi1_route_device_event(state, event, true, None, &mut ReceiveMemo::new());
             }
             crate::server::QueuedInputEvent::RawKey(event) => {
                 let _ = crate::core_loop::key_fanout::deliver_raw_key_master(state, event);
@@ -4103,40 +4206,6 @@ pub(crate) fn xi1_device_grab_owner(state: &ServerState, deviceid: u16) -> Optio
     }
 }
 
-/// Find the clients receiving an XI 1.x device input event: starting
-/// at the hit target, walk up the ancestor chain; the first window
-/// where at least one client selected `(deviceid << 8) | evcode`
-/// becomes the event window, and all clients selecting there receive
-/// it. Mirrors core propagation (Xorg dix DeliverDeviceEvents); the
-/// XI1 dont-propagate list is not honoured yet.
-///
-/// `stop_at` is the last window checked (inclusive) — Xorg
-/// `DeliverDeviceEvents`'s `stopAt` argument, used when a focus window
-/// caps the walk (dix/events.c:4220).
-fn compute_xi1_targets_bounded(
-    state: &ServerState,
-    target: ResourceId,
-    evcode: u8,
-    deviceid: u16,
-    stop_at: Option<ResourceId>,
-) -> Option<(Vec<ClientId>, ResourceId)> {
-    let mut window = target;
-    loop {
-        let targets = xi1_window_selectors(state, window, evcode, deviceid);
-        if !targets.is_empty() {
-            return Some((targets, window));
-        }
-        if window == ROOT_WINDOW || stop_at == Some(window) {
-            return None;
-        }
-        let parent = state.resources.window(window).map(|w| w.parent)?;
-        if parent == window {
-            return None;
-        }
-        window = parent;
-    }
-}
-
 fn translate_host_event(
     state: &ServerState,
     xid_map: &HostXidMap,
@@ -4305,6 +4374,16 @@ fn grab_window_allows(
     grab_window: ResourceId,
     description: &EventDescription,
 ) -> bool {
+    grab_window_allows_batch(state, owner, grab_window, std::slice::from_ref(description))
+}
+
+/// `grab_window_allows` for a copy that is a batch of descriptions.
+fn grab_window_allows_batch(
+    state: &ServerState,
+    owner: ClientId,
+    grab_window: ResourceId,
+    descriptions: &[EventDescription],
+) -> bool {
     if !state.policies_installed() {
         return true;
     }
@@ -4313,7 +4392,7 @@ fn grab_window_allows(
             state,
             owner,
             EventSubject::Window(grab_window),
-            &EventBatch::new(std::slice::from_ref(description)),
+            &EventBatch::new(descriptions),
         )
 }
 

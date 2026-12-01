@@ -69,6 +69,14 @@ pub(super) enum Kind {
     /// An XI1 `DeviceButtonPress`: its device. The frame carries the button in
     /// its detail byte and the event window at byte 12, as a core frame does.
     Xi1(u16),
+    /// An XI1 `DeviceKeyPress` or `DeviceKeyRelease`: its device.
+    Xi1Key(u16),
+    /// An XI1 `DeviceMotionNotify` (the leading frame of a motion batch): its
+    /// device.
+    Xi1Motion(u16),
+    /// The `DeviceValuator` continuation of a motion batch: its device. It has
+    /// no event window; it decodes with window 0.
+    Xi1Valuator(u16),
     /// A raw key copy: its device, always on the root. A raw frame has no
     /// event window, so the grab-leg copy and the root-fanout copy decode the
     /// same; only the Receive trace tells them apart.
@@ -634,6 +642,29 @@ pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)
                 dec32(&frame[12..16], order),
             ))
         }
+        code if code
+            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET
+            || code
+                == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET =>
+        {
+            Some((
+                Kind::Xi1Key(u16::from(frame[31] & 0x7f)),
+                dec32(&frame[12..16], order),
+            ))
+        }
+        code if code
+            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET =>
+        {
+            Some((
+                Kind::Xi1Motion(u16::from(frame[31] & 0x7f)),
+                dec32(&frame[12..16], order),
+            ))
+        }
+        code if code
+            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_VALUATOR_OFFSET =>
+        {
+            Some((Kind::Xi1Valuator(u16::from(frame[1])), 0))
+        }
         35 if frame[1] == XI2_MAJOR_OPCODE => match dec16(&frame[8..10], order) {
             2..=6 => Some((
                 Kind::Xi2(dec16(&frame[10..12], order)),
@@ -767,7 +798,7 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
 /// The grab facts of a server state, in a fixed order: keyboard grab, master
 /// pointer grab, slave pointer grabs by device, XI1 grabs by device, then the
 /// master keyboard and pointer freezes.
-fn grab_facts(state: &ServerState) -> Vec<Grab> {
+pub(super) fn grab_facts(state: &ServerState) -> Vec<Grab> {
     let pointer = |grab: &crate::server::ActivePointerGrab| PointerGrab {
         owner: grab.owner.0,
         window: grab.grab_window.0,
@@ -850,7 +881,12 @@ pub(super) fn delivered(name: &str, run: &Run, detail: u32, wheel_press: bool) -
                     client.client
                 );
                 let keycode = match kind {
-                    Kind::Core | Kind::Xi1(_) => u32::from(frame[1]),
+                    Kind::Core | Kind::Xi1(_) | Kind::Xi1Key(_) | Kind::Xi1Motion(_) => {
+                        u32::from(frame[1])
+                    }
+                    // The valuator continuation has no detail byte (byte 1 is
+                    // the device).
+                    Kind::Xi1Valuator(_) => detail,
                     Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
                 // The smooth-scroll Motion of a wheel press carries no button.
@@ -995,6 +1031,12 @@ pub(super) fn check_row(row: &Row) {
             }
             // A core frame is pinned in full; an XI2 or raw frame is matched
             // by client and window only (its literal is not encoded here).
+            // The valuator continuation rides on its motion frame, which is the
+            // one the row pins.
+            if let Kind::Xi1Valuator(device) = kind {
+                assert_eq!(u16::from(frame[1]), device, "{name}: valuator device");
+                continue;
+            }
             let moved = row
                 .moved
                 .iter()
@@ -1035,6 +1077,40 @@ pub(super) fn check_row(row: &Row) {
                 expected[0] =
                     crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET;
                 expected[31] = device as u8;
+                assert_eq!(
+                    frame,
+                    expected.as_slice(),
+                    "{name}: client {} moved XI1 frame @{window:#x}",
+                    got.client
+                );
+            }
+            if let Kind::Xi1Key(device) | Kind::Xi1Motion(device) = kind {
+                // The core key or motion layout, with the XI1 event code and
+                // the device id (motion also carries MORE_EVENTS) at byte 31.
+                let (offset, last) = match kind {
+                    Kind::Xi1Motion(_) => (
+                        crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET,
+                        device as u8 | crate::xinput::XI1_MORE_EVENTS,
+                    ),
+                    _ if row.drive.ev() == 3 => {
+                        (crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET, device as u8)
+                    }
+                    _ => (crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET, device as u8),
+                };
+                let mut expected = literal_moved(
+                    row.drive.ev(),
+                    row.drive.detail(),
+                    got.order,
+                    got.sequence,
+                    moved,
+                );
+                expected[0] = crate::server::XI_FIRST_EVENT + offset;
+                expected[31] = last;
+                if let Drive::Pointer { to, .. } = row.drive {
+                    // The root position of the event (bytes 20..24).
+                    expected[20..22].copy_from_slice(&enc16(got.order, to.0 as u16));
+                    expected[22..24].copy_from_slice(&enc16(got.order, to.1 as u16));
+                }
                 assert_eq!(
                     frame,
                     expected.as_slice(),

@@ -1758,6 +1758,7 @@ fn deliver_xi1_focused_key(
         },
         true,
         None,
+        &mut crate::core_loop::fanout::ReceiveMemo::new(),
     )
 }
 

@@ -1808,21 +1808,32 @@ const P20B: Row = Row {
     moved: &[],
     allow: Expect {
         frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
-        calls: &[],
+        calls: &[(B, XI1_PRESS_CALL, FOCUS)],
     },
     denied: Expect {
         frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
-        calls: &[],
+        calls: &[(B, XI1_PRESS_CALL, FOCUS)],
     },
 };
 
 /// An XI1 passive grab takes the slave press, so the router never reaches the
 /// selection walk: A's selector copy is not written and Receive is not asked
-/// (the activating write is Task 5's). Mutation: the route asks the XI1
-/// selectors although a passive grab matches (`xi1_routed` ignores it).
+/// (the activating write is the grab owner's one fresh check). Mutation: the
+/// route asks the XI1 selectors although a passive grab matches (`xi1_routed`
+/// ignores it). With the owner denied the grab still activates and nobody gets
+/// the press; mutation: the activating write is unchecked.
 #[test]
 fn p20b_xi1_passive_activation_asks_no_selector() {
     check_row(&P20B);
+    check_row(&Row {
+        name: "p20b_xi1_passive_activation_owner_denied",
+        deny: &[(B, XI1_PRESS_CALL, FOCUS)],
+        denied: Expect {
+            frames: &[],
+            calls: &[(B, XI1_PRESS_CALL, FOCUS)],
+        },
+        ..P20B
+    });
 }
 
 /// The press over a root that nothing can hit (unmapped, as `unhit_root`
@@ -2178,4 +2189,386 @@ const P22_GRAB_PRESS_DENIED: Row = Row {
 fn p22_scroll_motion_grab_window_has_its_own_check() {
     check_row(&P22_GRAB_PRESS_DENIED);
     check_row(&P22_GRAB_MOTION_DENIED);
+}
+
+// ---- P24-P28: the XI1 router ----------------------------------------------
+
+/// The XI1 class of the slave's `DeviceMotionNotify`.
+fn xi1_slave_motion() -> u32 {
+    xi1_class(
+        DEVICEID_XTEST_POINTER,
+        crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET,
+    )
+}
+
+/// The Receive batch of an XI1 `DeviceMotionNotify` copy: the motion event and
+/// its `DeviceValuator` continuation are one batch (`dix/eventconvert.c:369`).
+const XI1_MOTION_CALL: CallKind = CallKind::Batch(&[
+    Named::Xi1(crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET as u16),
+    Named::Xi1(crate::xinput::XI_DEVICE_VALUATOR_OFFSET as u16),
+]);
+
+fn setup_p24(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_motion()]);
+    select_xi1(f, B, FOCUS, &[xi1_slave_motion()]);
+}
+
+const P24: Row = Row {
+    name: "p24_denied_xi1_selector_advances_the_walk",
+    setup: setup_p24,
+    drive: motion(XTEST_SLAVE),
+    deny: &[(A, XI1_MOTION_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: MOTION_EVENT_AT_P,
+    }],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), CHILD),
+            (A, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
+        ],
+        calls: &[(A, XI1_MOTION_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[
+            (B, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), FOCUS),
+            (B, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
+        ],
+        calls: &[(A, XI1_MOTION_CALL, CHILD), (B, XI1_MOTION_CALL, FOCUS)],
+    },
+};
+
+/// Slave motion over C: A selects XI1 `DeviceMotionNotify` on C, B on P. A's
+/// copy denied: the walk goes on and B gets it at P. Mutation: a denied XI1
+/// selector stops the walk (selection decides the window), so B gets nothing.
+#[test]
+fn p24_denied_xi1_selector_advances_the_walk() {
+    check_row(&P24);
+}
+
+fn setup_p25(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_motion()]);
+}
+
+const P25: Row = Row {
+    name: "p25_device_motion_and_valuator_are_one_batch",
+    setup: setup_p25,
+    drive: motion(XTEST_SLAVE),
+    deny: &[(A, XI1_MOTION_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), CHILD),
+            (A, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
+        ],
+        calls: &[(A, XI1_MOTION_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, XI1_MOTION_CALL, CHILD)],
+    },
+};
+
+/// The motion event and its valuator continuation are decided by one call with
+/// the two-description batch: denied writes neither frame. Mutation: the route
+/// or the write checks per event (two calls; the denied batch never matches
+/// either single-description call, so both frames are written).
+#[test]
+fn p25_device_motion_and_valuator_are_one_batch() {
+    check_row(&P25);
+}
+
+/// The XI1 `GrabDevice` of the slave pointer by `owner` on `window`.
+fn xi1_grab_device(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool) {
+    const XI_GRAB_DEVICE_XI1: u8 = 13;
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&0_u16.to_le_bytes()); // no event classes
+    body.extend_from_slice(&[1, 1, u8::from(owner_events)]); // async modes
+    body.push(DEVICEID_XTEST_POINTER as u8);
+    body.extend_from_slice(&[0, 0]);
+    let bytes = send_with_reply(f, owner, XI_MAJOR, XI_GRAB_DEVICE_XI1, &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[8]), (1, 0), "GrabDevice replies Success");
+}
+
+fn setup_p26_owner_events(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
+    xi1_grab_device(f, A, ROOT, true);
+}
+
+fn xi1_grab_fact(window: u32) -> Grab {
+    Grab::Xi1 {
+        device: DEVICEID_XTEST_POINTER,
+        owner: A,
+        window,
+    }
+}
+
+const P26_OWNER_DENIED: Row = Row {
+    name: "p26_xi1_grab_owner_denied_falls_to_the_grab_window",
+    setup: setup_p26_owner_events,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: ROOT,
+        child: FOCUS,
+        event: POINTER,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[
+            (A, XI1_PRESS_CALL, CHILD),
+            (B, XI1_PRESS_CALL, CHILD),
+            (A, XI1_PRESS_CALL, ROOT),
+        ],
+    },
+};
+
+fn setup_p26_not_owner_events(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
+    xi1_grab_device(f, A, ROOT, false);
+}
+
+const P26_NO_OWNER_EVENTS: Row = Row {
+    name: "p26_xi1_grab_without_owner_events_asks_only_the_grab_window",
+    setup: setup_p26_not_owner_events,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(A, XI1_PRESS_CALL, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, XI1_PRESS_CALL, ROOT)],
+    },
+};
+
+const P26_OWNER_ALLOWED: Row = Row {
+    name: "p26_xi1_grab_owner_allowed_asks_no_foreign_selector",
+    setup: setup_p26_owner_events,
+    deny: &[],
+    moved: &[],
+    denied: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD)],
+    },
+    ..P26_OWNER_DENIED
+};
+
+/// Slave origin, XI1 `GrabDevice` by A on G (the root). With `owner_events`
+/// and A's own copy on C allowed A gets it at C and the foreign selector B is
+/// not asked. With A denied, B (allowed) sends the event to G: A gets one fresh
+/// check there. Without `owner_events` the natural walk is not checked at all:
+/// only A's copy at G, and a denial there is a delivery (grab stays).
+/// Mutations: the owner copy is not checked in the route (selection decides);
+/// the foreign selector is asked before the owner; the grab-window copy is
+/// written unchecked or the natural walk is asked without `owner_events`.
+#[test]
+fn p26_xi1_grab() {
+    check_row(&P26_OWNER_DENIED);
+    check_row(&P26_OWNER_ALLOWED);
+    check_row(&P26_NO_OWNER_EVENTS);
+    for row in [&P26_OWNER_DENIED, &P26_NO_OWNER_EVENTS] {
+        assert_eq!(run(row, Some(row.deny)).grab, vec![xi1_grab_fact(ROOT)]);
+    }
+}
+
+fn setup_p27(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    grab_keyboard_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
+}
+
+const P27: Row = Row {
+    name: "p27_xi1_slave_grab_filter_agrees_with_the_xi2_route",
+    setup: setup_p27,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: ROOT,
+        child: FOCUS,
+        event: POINTER,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD), (A, CallKind::Xi2, ROOT)],
+    },
+};
+
+/// An XIGrabDevice on the slave with `owner_events` and ButtonPress in its
+/// mask; A selects the XI1 press on C. A's XI1 copy denied: the XI2 route
+/// falls back to the grab window and the XI1 selection path delivers nothing
+/// to A (one XI1 call, one XI2 grab-window call). Mutation: the filter is
+/// selection-only (A also gets the XI1 copy at C: double delivery), or the
+/// router asks again.
+#[test]
+fn p27_xi1_slave_grab_filter_agrees_with_the_xi2_route() {
+    check_row(&P27);
+}
+
+/// Drains every client and appends the frames the walks write.
+fn collect_frames(f: &mut NotifyFixture, frames: &mut Vec<(u32, Kind, u32)>) {
+    for id in [SEND_CLIENT, A, B] {
+        let order = f.state.clients[&id].byte_order;
+        let bytes = f.drain(ClientId(id));
+        for frame in split_frames(&bytes, order) {
+            if let Some((kind, window)) = decode(frame, order) {
+                frames.push((id, kind, window));
+            }
+        }
+    }
+}
+
+/// What the thaw replay of p28 left: Receive calls and frames per client.
+struct Replay {
+    calls: Vec<(u32, u32)>,
+    frames: Vec<(u32, Kind, u32)>,
+    grab: Vec<Grab>,
+}
+
+fn setup_p28(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(
+        f,
+        B,
+        CHILD,
+        &[xi1_slave_press(), xi1_grab_class(DEVICEID_XTEST_POINTER)],
+    );
+    // A sync `GrabDeviceButton` by the requester on P, any button and modifier.
+    f.state
+        .xi1_passive_grabs
+        .push(crate::server::Xi1PassiveGrab {
+            owner: ClientId(SEND_CLIENT),
+            deviceid: DEVICEID_XTEST_POINTER,
+            grab_window: ResourceId(FOCUS),
+            detail: 0,
+            modifiers: 0x8000,
+            owner_events: false,
+            this_mode: 0,
+            other_mode: 1,
+            is_key: false,
+        });
+}
+
+/// Runs p28: the press activates the sync grab and is stored, then the owner's
+/// `AllowDeviceEvents(ReplayThisDevice)` re-routes it. `denied` denies B's XI1
+/// press copy at C.
+fn replay_p28(denied: bool) -> Replay {
+    const XI_ALLOW_DEVICE_EVENTS_XI1: u8 = 19;
+    let mut f = NotifyFixture::new();
+    setup_p28(&mut f);
+    for id in [SEND_CLIENT, A, B] {
+        f.drain(ClientId(id));
+    }
+    let seen = f.install_policy(move |_, call| {
+        let hit = denied
+            && call.hook == ExtensionHook::Receive
+            && call.client.0 == B
+            && call.receive == Some(EventSubject::Window(ResourceId(CHILD)));
+        if hit { DENY } else { Decision::Allow }
+    });
+    drive(&mut f, press(XTEST_SLAVE));
+    let freeze = f
+        .state
+        .xi1_frozen
+        .get(&DEVICEID_XTEST_POINTER)
+        .expect("the sync grab froze the slave");
+    assert_eq!(freeze.state, Xi1SyncState::FrozenWithEvent);
+    let activation_calls = seen.lock().unwrap().len();
+    assert_eq!(activation_calls, 1, "the activating write: one fresh check");
+    let mut frames = Vec::new();
+    collect_frames(&mut f, &mut frames);
+    let mut body = Vec::new();
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&[2, DEVICEID_XTEST_POINTER as u8, 0, 0]); // ReplayThisDevice
+    send(
+        &mut f,
+        SEND_CLIENT,
+        XI_MAJOR,
+        XI_ALLOW_DEVICE_EVENTS_XI1,
+        &body,
+    );
+    let calls = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.hook == ExtensionHook::Receive)
+        .map(|call| {
+            let Some(EventSubject::Window(window)) = call.receive else {
+                panic!("Receive subject {:?}", call.receive);
+            };
+            (call.client.0, window.0)
+        })
+        .collect();
+    collect_frames(&mut f, &mut frames);
+    Replay {
+        calls,
+        frames,
+        grab: grab_facts(&f.state),
+    }
+}
+
+/// A sync `GrabDeviceButton` by the requester on P activates on the press and
+/// stores it; its `AllowDeviceEvents(ReplayThisDevice)` re-routes the press
+/// through the thaw with no decided delivery. Two XI1 press selectors on C; the
+/// one that also selected the grab class (B) is denied: the other (A) owns the
+/// XI1 implicit grab. Allow-all: B, the grab class holder. Mutation: the
+/// implicit owner is chosen among the selectors (the denied B owns the grab),
+/// or the replay walk is unchecked (B gets the copy).
+#[test]
+fn p28_thawed_xi1_press_picks_the_owner_from_allowed() {
+    let xi1 = |client| (client, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD);
+    let owner = |client| {
+        vec![Grab::Xi1 {
+            device: DEVICEID_XTEST_POINTER,
+            owner: client,
+            window: CHILD,
+        }]
+    };
+    let allow = replay_p28(false);
+    // The activating write first, then one call per selector (their order is
+    // the selection order, not part of the contract).
+    assert_eq!(allow.calls[0], (SEND_CLIENT, FOCUS));
+    let mut replay_calls = allow.calls[1..].to_vec();
+    replay_calls.sort_unstable();
+    assert_eq!(replay_calls, vec![(A, CHILD), (B, CHILD)]);
+    assert!(allow.frames.contains(&xi1(A)) && allow.frames.contains(&xi1(B)));
+    assert_eq!(allow.grab, owner(B));
+    let denied = replay_p28(true);
+    assert_eq!(
+        denied.calls, allow.calls,
+        "one call per recipient per attempt"
+    );
+    assert!(denied.frames.contains(&xi1(A)) && !denied.frames.contains(&xi1(B)));
+    assert_eq!(denied.grab, owner(A));
 }
