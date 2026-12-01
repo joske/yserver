@@ -1,19 +1,26 @@
 //! Receive decisions in the focused key walk and XI2-over-core shadowing
 //! (PR 4c part 2, plan 1, task 2).
 //!
-//! Each row builds its windows and selections through requests, pins the
-//! pointer and focus, drives one host key through a production key entry, and
-//! checks three runs: no policy, an explicit allow-all policy, and a policy
-//! that denies the listed (client, description, window) copies. The no-policy
-//! and allow-all runs must produce identical bytes. Each run is also checked
-//! against literal per-client frames and literal Receive calls. A denied run's
-//! bytes must be the allow-all bytes minus the denied key frames.
+//! Each row builds its windows, selections, detectable repeat and slave grab
+//! through requests, pins the pointer and focus, drives one host key through a
+//! production key entry, and checks three runs: no policy, an explicit
+//! allow-all policy, and a policy that denies the listed (client, check,
+//! window) Receive calls.
+//!
+//! Every run is checked against literal per-client frames (kind, XI2 device,
+//! event window, sequence, keycode) and literal per-client Receive calls. The
+//! no-policy and allow-all streams must be byte-identical. A frame that both
+//! the allow-all and the denied run write has the same bytes in both. A frame
+//! only the denied run writes (a denial moved the walk to another window) is
+//! pinned in full by the row's literal `moved` entry: child, event coordinates
+//! and state. Every such frame must have a `moved` entry, and every entry must
+//! be written.
 //!
 //! Receive calls are compared per client: `state.clients` is a HashMap, so the
 //! order across clients is not part of the contract.
 
 use super::{
-    access_notify_support::{DENY, NotifyFixture, dec16, dec32, split_frames},
+    access_notify_support::{DENY, NotifyFixture, dec16, dec32, enc16, enc32, split_frames},
     extensions::{ExtensionHook, RecordedExtensionCheck},
     xi2::xi_select_body,
 };
@@ -27,11 +34,10 @@ use crate::{
     host_x11::HostKeyEvent,
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
-    server::{ActiveKeyboardGrab, ActiveKeyboardGrabSource},
     xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_XTEST_KEYBOARD},
 };
 use std::{collections::BTreeMap, sync::atomic::Ordering};
-use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, ResourceId, SequenceNumber};
+use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
 
 const SEND_CLIENT: u32 = 1;
 /// The client that selects on the child window (A in the brief).
@@ -103,12 +109,25 @@ struct Expect {
     calls: &'static [Call],
 }
 
+/// A frame the denial moves to another window: the literal bytes the row pins.
+/// Core KeyPress/KeyRelease only; the event is the key's, so only its window,
+/// child and coordinates vary.
+#[derive(Clone, Copy)]
+struct Moved {
+    client: u32,
+    window: u32,
+    child: u32,
+    event: (i16, i16),
+}
+
 struct Row {
     name: &'static str,
     setup: fn(&mut NotifyFixture),
     drive: Drive,
     /// (client, check, window) Receive calls to deny.
     deny: &'static [Call],
+    /// Frames only the denied run writes, pinned in full.
+    moved: &'static [Moved],
     allow: Expect,
     denied: Expect,
 }
@@ -116,8 +135,15 @@ struct Row {
 // ---- request helpers -----------------------------------------------------
 
 /// Sends one request from `client` with the next sequence number of that
-/// client, and checks it was handled with no error and no writer failure.
-fn send(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
+/// client, checks it was handled with no writer failure, and returns the bytes
+/// the requester was sent (a reply, or nothing).
+fn send_with_reply(
+    f: &mut NotifyFixture,
+    client: u32,
+    opcode: u8,
+    data: u8,
+    body: &[u8],
+) -> Vec<u8> {
     let sequence = {
         let state = &f.state.clients[&client];
         let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
@@ -140,7 +166,15 @@ fn send(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
         client_io::failed_writers(&f.state.clients).is_empty(),
         "request queued a disconnect"
     );
-    assert!(f.drain(ClientId(client)).is_empty(), "requester got bytes");
+    f.drain(ClientId(client))
+}
+
+/// `send_with_reply` for a request that has no reply and no error.
+fn send(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
+    assert!(
+        send_with_reply(f, client, opcode, data, body).is_empty(),
+        "requester got bytes"
+    );
 }
 
 /// Two windows: FOCUS (100,100) 200x200 and CHILD inside it at (10,10), both
@@ -196,29 +230,71 @@ fn select_xi2(f: &mut NotifyFixture, client: u32, window: u32, device: u16, mask
     send(f, client, XI_MAJOR, XI_SELECT_EVENTS, &body);
 }
 
-/// `client` gets the core key form for both key events on `window` (the
-/// detectable-repeat client of the synthetic-release rows).
+/// Detectable autorepeat for `client`: XkbPerClientFlags with
+/// `XkbPCF_DetectableAutoRepeatMask`, after XkbUseExtension. Both go through the
+/// XKB request dispatcher (`handle_xkb_request`), as the XKB tests drive them.
 fn set_detectable_repeat(f: &mut NotifyFixture, client: u32) {
-    f.state
+    const XKB_MAJOR: u8 = 136;
+    const XKB_USE_EXTENSION: u8 = 0;
+    const XKB_PER_CLIENT_FLAGS: u8 = 21;
+    const DETECTABLE_AUTO_REPEAT: u32 = 1;
+    xkb_request(f, client, XKB_MAJOR, XKB_USE_EXTENSION, &[1, 0, 0, 0]);
+    let mut body = vec![0_u8; 24];
+    body[0..2].copy_from_slice(&0x0100_u16.to_le_bytes()); // XkbUseCoreKbd
+    body[4..8].copy_from_slice(&DETECTABLE_AUTO_REPEAT.to_le_bytes()); // change
+    body[8..12].copy_from_slice(&DETECTABLE_AUTO_REPEAT.to_le_bytes()); // value
+    xkb_request(f, client, XKB_MAJOR, XKB_PER_CLIENT_FLAGS, &body);
+    let flags = f
+        .state
         .xkb_clients
-        .entry(client)
-        .or_default()
-        .per_client_flags = 1;
+        .get(&client)
+        .copied()
+        .unwrap_or_default();
+    assert!(
+        flags.wants_detectable_auto_repeat(),
+        "XkbPerClientFlags set detectable repeat"
+    );
 }
 
-/// The slave keyboard's exact XI2 grab owned by `owner` on `grab_window`.
-fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
-    f.state.xi2_keyboard_grabs.insert(
-        DEVICEID_XTEST_KEYBOARD,
-        ActiveKeyboardGrab {
-            owner: ClientId(owner),
-            grab_window: ResourceId(grab_window),
-            source: ActiveKeyboardGrabSource::Explicit,
-            owner_events: false,
-            via_xi2: true,
-            xi2_mask: XI_KEY_PRESS,
+/// One XKB request through `handle_xkb_request`, with its reply drained.
+fn xkb_request(f: &mut NotifyFixture, client: u32, opcode: u8, minor: u8, body: &[u8]) {
+    let sequence = {
+        let state = &f.state.clients[&client];
+        let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
+        state.last_sequence.store(next, Ordering::Relaxed);
+        next
+    };
+    crate::core_loop::process_request::xkb::handle_xkb_request(
+        &mut f.state,
+        &mut f.backend,
+        None,
+        ClientId(client),
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode,
+            data: minor,
+            length_units: u32::try_from(1 + body.len().div_ceil(4)).expect("request length"),
         },
-    );
+        body,
+    )
+    .expect("XKB request through handle_xkb_request");
+    f.drain(ClientId(client));
+}
+
+/// The slave keyboard's exact XI2 grab owned by `owner` on `grab_window`, made
+/// with XIGrabDevice (asynchronous, not owner-events, KeyPress mask).
+fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
+    const XI_GRAB_DEVICE: u8 = 51;
+    let mut body = Vec::with_capacity(28);
+    body.extend_from_slice(&grab_window.to_le_bytes());
+    body.extend_from_slice(&[0; 8]); // CurrentTime, no cursor
+    body.extend_from_slice(&DEVICEID_XTEST_KEYBOARD.to_le_bytes());
+    body.extend_from_slice(&[1, 1, 0, 0]); // async modes, owner_events false
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
+    body.extend_from_slice(&XI_KEY_PRESS.to_le_bytes());
+    let bytes = send_with_reply(f, owner, XI_MAJOR, XI_GRAB_DEVICE, &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[8]), (1, 0), "XIGrabDevice replies Success");
 }
 
 // ---- run and decode ------------------------------------------------------
@@ -448,9 +524,29 @@ fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
     );
 }
 
-/// Runs one row under the three modes and checks it against its literal
-/// expectations, the byte identity of no-policy and allow-all, and the
-/// denied run's bytes as the allow-all bytes minus the denied key frames.
+/// The full 32 bytes of a core key frame the denial moved, with the row's
+/// press flag, the frame's sequence and the recipient's byte order.
+fn literal_moved(pressed: bool, order: ClientByteOrder, sequence: u16, moved: &Moved) -> Vec<u8> {
+    let mut bytes = vec![if pressed { 2 } else { 3 }, KEYCODE];
+    bytes.extend(enc16(order, sequence));
+    bytes.extend(enc32(order, TIME));
+    bytes.extend(enc32(order, ROOT_WINDOW.0));
+    bytes.extend(enc32(order, moved.window));
+    bytes.extend(enc32(order, moved.child));
+    bytes.extend(enc16(order, POINTER.0 as u16));
+    bytes.extend(enc16(order, POINTER.1 as u16));
+    bytes.extend(enc16(order, moved.event.0 as u16));
+    bytes.extend(enc16(order, moved.event.1 as u16));
+    bytes.extend(enc16(order, 0)); // state
+    bytes.extend([1, 0]); // same-screen, pad
+    assert_eq!(bytes.len(), 32);
+    bytes
+}
+
+/// Runs one row under the three modes and checks it: literal frames and Receive
+/// calls per run, byte identity of no-policy and allow-all, identical bytes for
+/// a frame both allow-all and denied write, and literal bytes for each frame
+/// only the denied run writes.
 fn check_row(row: &Row) {
     let name = row.name;
     let plain = run(row, None);
@@ -475,10 +571,13 @@ fn check_row(row: &Row) {
     let denied = run(row, Some(row.deny));
     check_run(row, &denied, &row.denied, "denial");
     assert_eq!(denied.state, allow.state, "{name}: denial changed state");
-    // A frame that exists in both runs has the same bytes. A denial can also
-    // add a frame the allow-all run did not write (the walk moved on), which
-    // the literal frame list above already pins.
-    for (got, allowed) in denied.clients.iter().zip(&allow.clients) {
+    let mut moved_seen = 0;
+    for got in &denied.clients {
+        let allowed = allow
+            .clients
+            .iter()
+            .find(|c| c.client == got.client)
+            .expect("allow-all stream for the client");
         let allowed_frames: Vec<(Kind, u32, &[u8])> = split_frames(&allowed.bytes, allowed.order)
             .into_iter()
             .filter_map(|frame| {
@@ -498,9 +597,28 @@ fn check_row(row: &Row) {
                     "{name}: client {} {kind:?} @{window:#x} bytes under denial",
                     got.client
                 );
+                continue;
             }
+            let moved = row
+                .moved
+                .iter()
+                .find(|m| m.client == got.client && m.window == window && kind == Kind::Core)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: client {} {kind:?} @{window:#x} is moved by the denial and has no literal",
+                        got.client
+                    )
+                });
+            assert_eq!(
+                frame,
+                literal_moved(row.drive.pressed(), got.order, got.sequence, moved).as_slice(),
+                "{name}: client {} moved frame @{window:#x}",
+                got.client
+            );
+            moved_seen += 1;
         }
     }
+    assert_eq!(moved_seen, row.moved.len(), "{name}: moved frames written");
 }
 
 // ---- rows ----------------------------------------------------------------
@@ -527,6 +645,12 @@ const K1: Row = Row {
         frames: &[(B, Kind::Core, FOCUS)],
         calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
     },
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
 };
 
 fn setup_k2(f: &mut NotifyFixture) {
@@ -552,6 +676,7 @@ const K2: Row = Row {
         frames: &[(B, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
     },
+    moved: &[],
 };
 
 /// A selects XI2 (master) and core on CHILD; B selects core on FOCUS.
@@ -578,6 +703,12 @@ const K3_XI2_DENIED: Row = Row {
         frames: &[(A, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
     },
+    moved: &[Moved {
+        client: A,
+        window: CHILD,
+        child: 0,
+        event: (10, 10),
+    }],
 };
 
 const K3_BOTH_DENIED: Row = Row {
@@ -600,6 +731,12 @@ const K3_BOTH_DENIED: Row = Row {
             (B, CallKind::Core, FOCUS),
         ],
     },
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
 };
 
 /// A selects XI2 on the master (3) and slave (5) keyboards and core on CHILD.
@@ -644,6 +781,7 @@ const K4_ALLOWED: Row = Row {
         ],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    moved: &[],
 };
 
 const K4_XI2_DENIED: Row = Row {
@@ -665,6 +803,12 @@ const K4_XI2_DENIED: Row = Row {
         frames: &[(A, Kind::Core, CHILD)],
         calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
     },
+    moved: &[Moved {
+        client: A,
+        window: CHILD,
+        child: 0,
+        event: (10, 10),
+    }],
 };
 
 /// Synthetic release: A selects only XI2 KeyRelease on CHILD; B core on FOCUS.
@@ -692,6 +836,7 @@ const K5_XI2_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    moved: &[],
 };
 
 /// Synthetic release with a detectable-repeat core selector on CHILD.
@@ -720,6 +865,7 @@ const K5_DETECTABLE_SUPPRESSED: Row = Row {
         frames: &[],
         calls: &[],
     },
+    moved: &[],
 };
 
 /// Slave origin with the master transition rejected: the core form is excluded
@@ -749,6 +895,37 @@ const K5B_EXCLUDED_FORM_STILL_STOPS: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    moved: &[],
+};
+
+/// Slave origin with the master transition rejected: A also selects the master
+/// XI2 form on CHILD, which the include flags exclude, so it stops the walk with
+/// no copy and no Receive call. B selects the slave form on FOCUS.
+fn setup_k5b_master(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_KEYBOARD, XI_KEY_PRESS);
+    select_xi2(f, B, FOCUS, DEVICEID_XTEST_KEYBOARD, XI_KEY_PRESS);
+}
+
+const K5B_EXCLUDED_MASTER_FORM_STILL_STOPS: Row = Row {
+    name: "k5b_excluded_master_form_still_stops",
+    setup: setup_k5b_master,
+    drive: Drive::After {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+        master: false,
+        synthetic: false,
+    },
+    deny: &[(A, CallKind::Xi2, CHILD)],
+    moved: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
 };
 
 /// The slave origin through its exact XI2 grab: the grab owner gets the copy.
@@ -775,6 +952,7 @@ const K5C_SLAVE_GRAB_OWNER: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, FOCUS)],
     },
+    moved: &[],
 };
 
 /// The slave origin through the slave focus path, with no grab.
@@ -801,6 +979,7 @@ const K5C_SLAVE_FOCUS_PATH: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Xi2, CHILD)],
     },
+    moved: &[],
 };
 
 /// A selects core on CHILD and FOCUS; B selects core on FOCUS.
@@ -831,6 +1010,12 @@ const K6A_ALL_DENIED_LANDS_ON_FOCUS: Row = Row {
             (B, CallKind::Core, FOCUS),
         ],
     },
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: (20, 20),
+    }],
 };
 
 /// Only A selects, on CHILD and FOCUS, and A is denied everywhere.
@@ -856,6 +1041,7 @@ const K6B_ATTEMPT_LANDS_ON_FOCUS: Row = Row {
         frames: &[],
         calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
     },
+    moved: &[],
 };
 
 #[test]
@@ -901,6 +1087,11 @@ fn k5_suppressed_detectable_core_release_stops_without_a_check() {
 #[test]
 fn k5b_form_excluded_by_the_include_flags_still_stops() {
     check_row(&K5B_EXCLUDED_FORM_STILL_STOPS);
+}
+
+#[test]
+fn k5b_excluded_master_form_still_stops() {
+    check_row(&K5B_EXCLUDED_MASTER_FORM_STILL_STOPS);
 }
 
 #[test]
