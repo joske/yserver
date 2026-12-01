@@ -344,6 +344,24 @@ pub(super) fn enc32(order: ClientByteOrder, value: u32) -> Vec<u8> {
     bytes
 }
 
+/// Decoding of one 16-bit field of a frame in `order`; the reader of `enc16`.
+pub(super) fn dec16(bytes: &[u8], order: ClientByteOrder) -> u16 {
+    let bytes: [u8; 2] = bytes.try_into().expect("u16 field bytes");
+    match order {
+        ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
+        ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
+    }
+}
+
+/// Decoding of one 32-bit field of a frame in `order`; the reader of `enc32`.
+pub(super) fn dec32(bytes: &[u8], order: ClientByteOrder) -> u32 {
+    let bytes: [u8; 4] = bytes.try_into().expect("u32 field bytes");
+    match order {
+        ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+        ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
+    }
+}
+
 fn assert_row_trace(
     row: &Row,
     expected: &[ExpectedReceive],

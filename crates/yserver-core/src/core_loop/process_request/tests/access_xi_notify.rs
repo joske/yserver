@@ -13,7 +13,7 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, FieldPins, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        check_row, enc16, enc32, receive_trace, request_opcodes, split_frames,
+        check_row, dec16, enc16, enc32, receive_trace, request_opcodes, split_frames,
     },
     extensions::ExtensionHook,
     xi_hotplug::{
@@ -312,7 +312,7 @@ fn xi_describe(
         35 => Some(EventDescription::extension(
             35,
             XI_MAJOR,
-            read_u16(&frame[8..10], order),
+            dec16(&frame[8..10], order),
         )),
         event if (first..first + 20).contains(&event) => Some(EventDescription::extension(
             event,
@@ -320,14 +320,6 @@ fn xi_describe(
             u16::from(event - first),
         )),
         _ => None,
-    }
-}
-
-fn read_u16(bytes: &[u8], order: ClientByteOrder) -> u16 {
-    let bytes: [u8; 2] = bytes.try_into().unwrap();
-    match order {
-        ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
-        ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
     }
 }
 
@@ -979,8 +971,8 @@ fn receive_xi_bootstrap_drops_only_the_denied_master() {
         .iter()
         .zip([(MASTER_POINTER, POINTER_ID), (MASTER_KEYBOARD, keyboard_id)])
     {
-        assert_eq!(read_u16(&frame[10..12], ClientByteOrder::BigEndian), master);
-        assert_eq!(read_u16(&frame[18..20], ClientByteOrder::BigEndian), slave);
+        assert_eq!(dec16(&frame[10..12], ClientByteOrder::BigEndian), master);
+        assert_eq!(dec16(&frame[18..20], ClientByteOrder::BigEndian), slave);
     }
 
     let (deny_trace, deny_bytes, _) = run(true);
@@ -996,14 +988,14 @@ fn receive_xi_bootstrap_drops_only_the_denied_master() {
 /// client's byte order: `num_classes` (header bytes 16..18) blocks, each sized by
 /// its own length field (class bytes 2..4, in 4-byte units), filling the frame.
 fn assert_class_blocks_walk(frame: &[u8], order: ClientByteOrder) {
-    let num_classes = read_u16(&frame[16..18], order);
+    let num_classes = dec16(&frame[16..18], order);
     let mut offset = 32;
     for _ in 0..num_classes {
         assert!(
             offset + 4 <= frame.len(),
             "class block at {offset} runs past the frame"
         );
-        let units = usize::from(read_u16(&frame[offset + 2..offset + 4], order));
+        let units = usize::from(dec16(&frame[offset + 2..offset + 4], order));
         assert!(units > 0, "class block at {offset} has no length");
         offset += 4 * units;
     }
@@ -1105,7 +1097,7 @@ fn receive_xi_mapping_no_policy_order_matches_control() {
             let bytes = fixture.drain(client);
             let got: Vec<(u8, u16)> = split_frames(&bytes, order)
                 .iter()
-                .map(|frame| (frame[0], read_u16(&frame[2..4], order)))
+                .map(|frame| (frame[0], dec16(&frame[2..4], order)))
                 .collect();
             assert_eq!(got, want, "{request:?}: {client:?} stream");
         }

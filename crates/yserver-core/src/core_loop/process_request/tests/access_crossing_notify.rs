@@ -13,7 +13,8 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, FieldPins, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        by_client, check_row, enc16, enc32, receive_trace, request_opcodes, split_frames,
+        by_client, check_row, dec16, dec32, enc16, enc32, receive_trace, request_opcodes,
+        split_frames,
     },
     extensions::{ExtensionHook, RecordedExtensionCheck},
     *,
@@ -497,13 +498,7 @@ fn xi2_describe(
     order: ClientByteOrder,
     frame: &[u8],
 ) -> Option<EventDescription> {
-    (frame[0] == 35 && frame[1] == XI_MAJOR).then(|| {
-        let bytes: [u8; 2] = frame[8..10].try_into().expect("evtype bytes");
-        xi2_event(match order {
-            ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
-            ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
-        })
-    })
+    (frame[0] == 35 && frame[1] == XI_MAJOR).then(|| xi2_event(dec16(&frame[8..10], order)))
 }
 
 /// XI1 events (the XI1 event range); the focus rows select no DeviceStateNotify.
@@ -713,8 +708,8 @@ const R1_MONITOR_ROOT: Row = row!(
 
 /// RRSetScreenSize. The root gets the StructureNotify copy (R2, to both root selectors
 /// because DENIED selects both root bits) and the parent SubstructureNotify copy (R4, for
-/// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED receives
-/// three copies, in that emitter order; ALLOWED receives R2.
+/// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED and ALLOWED
+/// each receive the three copies in that emitter order.
 fn resize_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     f.state
@@ -722,7 +717,10 @@ fn resize_setup(f: &mut NotifyFixture) {
         .materialize_cow_resource(WindowHandle::from_raw_for_test(COMPOSITE_OVERLAY_WINDOW.0));
     rx!(f, ALLOWED)
         .event_masks
-        .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
+        .insert(ROOT_WINDOW, STRUCTURE_NOTIFY | SUBSTRUCTURE_NOTIFY);
+    rx!(f, ALLOWED)
+        .event_masks
+        .insert(COMPOSITE_OVERLAY_WINDOW, STRUCTURE_NOTIFY);
     rx!(f, DENIED)
         .event_masks
         .insert(ROOT_WINDOW, STRUCTURE_NOTIFY | SUBSTRUCTURE_NOTIFY);
@@ -776,6 +774,8 @@ const R234_SCREEN_RESIZE: Row = row!(
             call(DENIED, request, ROOT_WINDOW, root),
             call(DENIED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(DENIED, request, ROOT_WINDOW, root),
+            call(ALLOWED, request, ROOT_WINDOW, root),
+            call(ALLOWED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(ALLOWED, request, ROOT_WINDOW, root),
         ]
     },
@@ -1052,23 +1052,25 @@ fn receive_crossing_sites() {
 /// event's (offset 24), in the receiver's byte order.
 fn frame_window(frame: &[u8], order: ClientByteOrder) -> u32 {
     let at = if frame[0] == 35 { 24 } else { 12 };
-    read_u32(&frame[at..at + 4], order)
+    dec32(&frame[at..at + 4], order)
 }
 
-fn read_u32(bytes: &[u8], order: ClientByteOrder) -> u32 {
-    let bytes: [u8; 4] = bytes.try_into().expect("u32 bytes");
-    match order {
-        ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
-        ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
-    }
-}
-
-/// (type, window, detail, mode) of every core crossing frame of `bytes`.
+/// (evtype, window, detail, mode) of every crossing frame of `bytes`: core Enter/Leave
+/// (7/8) and XI2 Enter/Leave (GenericEvent 35 with evtype 7/8).
 fn core_details(bytes: &[u8], order: ClientByteOrder) -> Vec<(u8, u32, u8, u8)> {
     split_frames(bytes, order)
         .into_iter()
-        .filter(|frame| matches!(frame[0], 7 | 8))
-        .map(|frame| (frame[0], frame_window(frame, order), frame[1], frame[30]))
+        .filter_map(|frame| match frame[0] {
+            7 | 8 => Some((frame[0], frame_window(frame, order), frame[1], frame[30])),
+            // XI2: evtype at 8, mode at 18, detail at 19.
+            35 if matches!(dec16(&frame[8..10], order), 7 | 8) => Some((
+                dec16(&frame[8..10], order) as u8,
+                frame_window(frame, order),
+                frame[19],
+                frame[18],
+            )),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1210,19 +1212,18 @@ fn receive_pointer_grab_chains_drop_only_the_denied_link() {
         );
         assert!(denied_f.state.active_pointer_grab.is_none());
 
-        if !xi2 {
-            // Core details: Leave of the child (detail 0), Enter of the parent (detail 2).
-            assert_eq!(
-                core_details(&allow_grab[0], order),
-                vec![(8, CROSS_CHILD.0, 0, 1), (7, CROSS_PARENT.0, 2, 1)],
-                "core grab frames: window, detail and mode"
-            );
-            assert_eq!(
-                core_details(&allow_ungrab[0], order),
-                vec![(8, CROSS_PARENT.0, 2, 2), (7, CROSS_CHILD.0, 0, 2)],
-                "core ungrab frames: window, detail and mode"
-            );
-        }
+        // Details: Leave of the child (detail 0), Enter of the parent (detail 2). XI2
+        // frames carry the same triple, so the XI2 run must yield its frames too.
+        assert_eq!(
+            core_details(&allow_grab[0], order),
+            vec![(8, CROSS_CHILD.0, 0, 1), (7, CROSS_PARENT.0, 2, 1)],
+            "xi2={xi2}: grab frames: window, detail and mode"
+        );
+        assert_eq!(
+            core_details(&allow_ungrab[0], order),
+            vec![(8, CROSS_PARENT.0, 2, 2), (7, CROSS_CHILD.0, 0, 2)],
+            "xi2={xi2}: ungrab frames: window, detail and mode"
+        );
     }
 }
 
@@ -1556,6 +1557,13 @@ fn receive_xi1_focus_and_state_batches_independent() {
 fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     let mut f = new_fixture();
     grab_setup(&mut f);
+    // ALLOWED selects XI2 focus on both windows, so a Receive check for it would show here.
+    let keyboard_focus = (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT);
+    for window in [CROSS_CHILD, CROSS_PARENT] {
+        rx!(f, ALLOWED)
+            .xi2_masks
+            .insert((window, MASTER_KEYBOARD), keyboard_focus);
+    }
     drain_all(&mut f);
     let calls = allow_all(&mut f);
     let mask = xi_grab_event_mask(MASTER_KEYBOARD);
@@ -1585,6 +1593,10 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     assert!(
         seen.iter().all(|c| c.client == DENIED),
         "the grab's notifications reach only the owner"
+    );
+    assert!(
+        !seen.iter().any(|c| c.client == ALLOWED),
+        "no Receive call names ALLOWED, though it selects the focus"
     );
     let denied: Vec<ExpectedReceive> = seen.into_iter().filter(|c| c.client == DENIED).collect();
     assert_eq!(
@@ -1679,7 +1691,7 @@ fn receive_xi_pointer_grab_chain_details() {
             .filter(|frame| frame[0] == 35)
             .map(|frame| {
                 (
-                    u16::from_be_bytes([frame[8], frame[9]]),
+                    dec16(&frame[8..10], ClientByteOrder::BigEndian),
                     frame_window(frame, order),
                     frame[19],
                     frame[18],
@@ -1760,7 +1772,7 @@ fn receive_core_cooked_pointer_unchecked() {
     let xi2_types: Vec<u16> = split_frames(&plain[0], ClientByteOrder::BigEndian)
         .into_iter()
         .filter(|frame| frame[0] == 35)
-        .map(|frame| u16::from_be_bytes([frame[8], frame[9]]))
+        .map(|frame| dec16(&frame[8..10], ClientByteOrder::BigEndian))
         .collect();
     assert_eq!(
         xi2_types,
@@ -1771,8 +1783,8 @@ fn receive_core_cooked_pointer_unchecked() {
     assert!(seen.is_empty(), "no Receive call for cooked pointer events");
 }
 
-/// A RRSetScreenSize copy carries its own window: DENIED's three copies name the root, the
-/// overlay and the root again, as event and window. A subject-only check cannot see a copy
+/// A RRSetScreenSize copy carries its own window: each receiver's three copies name the root,
+/// the overlay and the root again, as event and window. A subject-only check cannot see a copy
 /// whose window field is wrong.
 #[test]
 fn receive_resize_copies_carry_their_windows() {
@@ -1780,24 +1792,21 @@ fn receive_resize_copies_carry_their_windows() {
     resize_setup(&mut f);
     drain_all(&mut f);
     resize_drive(&mut f);
-    let order = f.state.clients[&DENIED.0].byte_order;
-    let copies: Vec<(u32, u32)> = split_frames(&f.drain(DENIED), order)
-        .into_iter()
-        .filter(|frame| frame[0] == 22)
-        .map(|frame| {
-            (
-                read_u32(&frame[4..8], order),
-                read_u32(&frame[8..12], order),
-            )
-        })
-        .collect();
-    assert_eq!(
-        copies,
-        vec![
-            (ROOT_WINDOW.0, ROOT_WINDOW.0),
-            (COMPOSITE_OVERLAY_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
-            (ROOT_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
-        ],
-        "R2 root, R3 overlay, R4 parent (the overlay as window)"
-    );
+    for client in [DENIED, ALLOWED] {
+        let order = f.state.clients[&client.0].byte_order;
+        let copies: Vec<(u32, u32)> = split_frames(&f.drain(client), order)
+            .into_iter()
+            .filter(|frame| frame[0] == 22)
+            .map(|frame| (dec32(&frame[4..8], order), dec32(&frame[8..12], order)))
+            .collect();
+        assert_eq!(
+            copies,
+            vec![
+                (ROOT_WINDOW.0, ROOT_WINDOW.0),
+                (COMPOSITE_OVERLAY_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+                (ROOT_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+            ],
+            "{client:?}: R2 root, R3 overlay, R4 parent (the overlay as window)"
+        );
+    }
 }
