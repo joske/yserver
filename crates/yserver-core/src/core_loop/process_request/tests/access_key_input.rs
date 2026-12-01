@@ -924,7 +924,10 @@ fn k11_denied_grab_window_copy_is_delivered() {
         Some(K11_GRAB_WINDOW_DENIAL_DELIVERS.deny),
     );
     assert!(
-        matches!(denied.grab, GrabState { active: true, .. }),
+        denied
+            .grab
+            .iter()
+            .any(|fact| matches!(fact, Grab::Keyboard { .. })),
         "the denied grab-window copy leaves the keyboard grab active"
     );
 }
@@ -936,14 +939,19 @@ fn k12_denied_activating_press_still_activates_and_freezes() {
         &K12_ACTIVATING_DENIAL_ACTIVATES,
         Some(K12_ACTIVATING_DENIAL_ACTIVATES.deny),
     );
-    assert_eq!(
-        denied.grab,
-        GrabState {
-            active: true,
-            pointer: None,
-            freeze: Some((Xi1SyncState::FrozenWithEvent, Some((true, KEYCODE)))),
-        },
-        "the denied activating press activates the grab and freezes with the press stored"
+    assert!(
+        denied
+            .grab
+            .iter()
+            .any(|fact| matches!(fact, Grab::Keyboard { .. })),
+        "the denied activating press activates the keyboard grab"
+    );
+    assert!(
+        denied.grab.contains(&Grab::KeyboardFreeze {
+            state: Xi1SyncState::FrozenWithEvent,
+            stored: Some((true, KEYCODE)),
+        }),
+        "the denied activating press freezes with the press stored"
     );
 }
 

@@ -49,20 +49,6 @@ const fn motion(origin: InputOrigin) -> Drive {
     }
 }
 
-/// A pointer grab with the given owner and window and no keyboard grab.
-const fn pointer_grab(owner: u32, window: u32, implicit: bool) -> Option<GrabState> {
-    Some(GrabState {
-        active: false,
-        freeze: None,
-        pointer: Some(PointerGrab {
-            owner,
-            window,
-            implicit,
-            passive: false,
-        }),
-    })
-}
-
 /// The event P (FOCUS) gives a copy of the pointer at root (120, 120).
 const P_EVENT: (i16, i16) = (20, 20);
 /// The event C (CHILD) gives a copy of the pointer at root (120, 120).
@@ -138,7 +124,13 @@ const P1: Row = Row {
     setup: setup_p1,
     drive: press(XTEST_MASTER),
     deny: &[(B, CallKind::Core, CHILD)],
-    denied_grab: pointer_grab(A, FOCUS, true),
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: A,
+        window: FOCUS,
+        implicit: true,
+        passive: false,
+        via_xi2: false,
+    })]),
     moved: &[Moved {
         client: A,
         window: FOCUS,
@@ -176,7 +168,13 @@ const P2: Row = Row {
     setup: setup_p2,
     drive: press(XTEST_MASTER),
     deny: &[(B, CallKind::Xi2, CHILD)],
-    denied_grab: pointer_grab(A, FOCUS, true),
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: A,
+        window: FOCUS,
+        implicit: true,
+        passive: false,
+        via_xi2: false,
+    })]),
     moved: &[Moved {
         client: A,
         window: FOCUS,
@@ -214,7 +212,13 @@ const P3: Row = Row {
     setup: setup_p3,
     drive: press(XTEST_MASTER),
     deny: &[(B, CallKind::Xi2, CHILD)],
-    denied_grab: pointer_grab(A, FOCUS, true),
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: A,
+        window: FOCUS,
+        implicit: true,
+        passive: false,
+        via_xi2: true,
+    })]),
     moved: &[Moved {
         client: A,
         window: FOCUS,
@@ -340,7 +344,13 @@ const P5_DENIED: Row = Row {
     setup: setup_p5,
     drive: press(XTEST_MASTER),
     deny: &[(A, CallKind::Xi2, CHILD)],
-    denied_grab: None,
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: A,
+        window: CHILD,
+        implicit: true,
+        passive: false,
+        via_xi2: false,
+    })]),
     moved: &[Moved {
         client: A,
         window: CHILD,
@@ -401,7 +411,13 @@ const P5B_XI2_DENIED: Row = Row {
     setup: setup_p5b,
     drive: press(XTEST_MASTER),
     deny: &[(A, CallKind::Xi2, FOCUS)],
-    denied_grab: None,
+    denied_grab: Some(&[Grab::Pointer(PointerGrab {
+        owner: A,
+        window: CHILD,
+        implicit: true,
+        passive: false,
+        via_xi2: false,
+    })]),
     moved: &[Moved {
         client: A,
         window: CHILD,
@@ -492,18 +508,27 @@ const P6_DENIED: Row = Row {
     setup: setup_p6,
     drive: press(XTEST_SLAVE),
     deny: &[(A, CallKind::Core, CHILD)],
-    denied_grab: None,
+    denied_grab: Some(&[Grab::SlavePointer {
+        device: DEVICEID_XTEST_POINTER,
+        grab: PointerGrab {
+            owner: A,
+            window: CHILD,
+            implicit: true,
+            passive: false,
+            via_xi2: true,
+        },
+    }]),
     moved: &[],
     allow: Expect {
         frames: &[
             (A, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
             (A, Kind::Core, CHILD),
         ],
-        calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Xi2, CHILD)],
     },
     denied: Expect {
         frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD)],
-        calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Xi2, CHILD)],
     },
 };
 
@@ -519,36 +544,23 @@ fn p6_deferred_core_copy_is_checked_at_admission() {
 
 /// A physical pointer holds button 1; the XTest slave then presses button 1,
 /// so the master form is not written and B's master XI2 copy is never checked.
+/// The physical press runs first, before B selects, so no grab exists when the
+/// second press routes: the master form's `master_accepted` is the only thing
+/// that keeps the natural call from happening.
 fn setup_p7(f: &mut NotifyFixture) {
     tree(f);
-    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
     register_physical_pointer(&mut f.state);
-    let dropped = pointer_event_fanout_to_state(
-        &mut f.state,
-        &mut f.backend,
-        &HostXidMap::new(),
-        HostPointerEvent {
+    drive(
+        f,
+        Drive::Pointer {
             origin: InputOrigin::Physical(InputSourceId(PHYSICAL_SOURCE)),
             kind: PointerEventKind::ButtonPress,
-            host_xid: 0,
-            detail: 1,
-            time: TIME,
-            root_x: POINTER.0,
-            root_y: POINTER.1,
-            event_x: POINTER.0,
-            event_y: POINTER.1,
-            state: 0,
-            crossing_mode: 0,
-            child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
-            device_axes: None,
-            tree_change: false,
+            button: 1,
+            to: POINTER,
+            delta: (0, 0),
         },
-        true,
-        false,
     );
-    assert!(dropped.is_empty(), "physical press queued a disconnect");
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
 }
 
 const P7: Row = Row {
@@ -556,7 +568,7 @@ const P7: Row = Row {
     setup: setup_p7,
     drive: press(XTEST_SLAVE),
     deny: &[(B, CallKind::Xi2, CHILD)],
-    denied_grab: None,
+    denied_grab: Some(&[]),
     moved: &[],
     allow: Expect {
         frames: &[],

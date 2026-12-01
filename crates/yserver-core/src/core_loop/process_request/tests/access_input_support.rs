@@ -22,8 +22,8 @@ use crate::{
     host_x11::{HostKeyEvent, HostPointerEvent, HostXidMap, PointerEventKind},
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
-    server::{QueuedInputEvent, Xi1SyncState},
-    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_XTEST_KEYBOARD},
+    server::{QueuedInputEvent, ServerState, Xi1SyncState},
+    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_MASTER_POINTER, DEVICEID_XTEST_KEYBOARD},
 };
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
@@ -76,11 +76,48 @@ pub(super) enum Kind {
 /// form, so it carries no device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CallKind {
+    /// One core description; its number is the row's event type.
     Core,
+    /// One XI2 description; its number is the row's event type.
     Xi2,
+    /// One raw key description; its number is the row's event type.
     Raw,
-    /// An XI1 device event (or batch), named by its offset from the XI base.
-    Xi1,
+    /// An ordered list of descriptions, each with its own numbering. A batch
+    /// is denied or traced as one call.
+    Batch(&'static [Named]),
+}
+
+/// One event description in its own numbering: core type, XI2 or raw event
+/// type, or the XI1 offset from the XI base (XI1 numbering is not XI2's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Named {
+    Core(u16),
+    Xi2(u16),
+    Raw(u16),
+    Xi1(u16),
+}
+
+/// A Receive call as traced: (client, ordered descriptions, subject window).
+pub(super) type Seen = (u32, Vec<Named>, u32);
+
+/// The traced form of an expected call. The shorthand kinds name one
+/// description with the row's event type.
+fn expected_call(call: &Call, ev: u16) -> Seen {
+    let (client, kind, window) = *call;
+    let names = match kind {
+        CallKind::Core => vec![Named::Core(ev)],
+        CallKind::Xi2 => vec![Named::Xi2(ev)],
+        CallKind::Raw => vec![Named::Raw(ev)],
+        CallKind::Batch(list) => list.to_vec(),
+    };
+    (client, names, window)
+}
+
+/// The number a named description carries, for the shorthand check.
+fn number(named: Named) -> u16 {
+    match named {
+        Named::Core(n) | Named::Xi2(n) | Named::Raw(n) | Named::Xi1(n) => n,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -175,9 +212,9 @@ pub(super) struct Row {
     /// (client, check, window) Receive calls to deny.
     pub(super) deny: &'static [Call],
     /// Frames only the denied run writes, pinned in full.
-    /// The denied run's grab state when it differs from allow-all; `None` means
+    /// The denied run's grab facts when they differ from allow-all; `None` means
     /// the same as allow-all.
-    pub(super) denied_grab: Option<GrabState>,
+    pub(super) denied_grab: Option<&'static [Grab]>,
     pub(super) moved: &'static [Moved],
     pub(super) allow: Expect,
     pub(super) denied: Expect,
@@ -492,41 +529,37 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
     assert!(dropped.is_empty(), "delivery queued a disconnect");
 }
 
-/// The (kind, event type) one description names: core 2..=6, XI2 2..=6 and
-/// 13/14 raw, and XI1 device events by offset. `None` for anything else.
-fn describe(description: &EventDescription) -> Option<(CallKind, u16)> {
+/// The traced name of one description: core 2..=6, XI2 2..=6, raw 13/14, and
+/// XI1 device events by offset. `None` for anything else.
+fn name_of(description: &EventDescription) -> Option<Named> {
     match description.extension {
         None if (2..=6).contains(&description.type_code) => {
-            Some((CallKind::Core, u16::from(description.type_code)))
+            Some(Named::Core(u16::from(description.type_code)))
         }
         Some(extension)
             if description.type_code == 35 && extension.major_opcode == XI2_MAJOR_OPCODE =>
         {
             match extension.event_type {
-                2..=6 => Some((CallKind::Xi2, extension.event_type)),
-                13 | 14 => Some((CallKind::Raw, extension.event_type)),
+                2..=6 => Some(Named::Xi2(extension.event_type)),
+                13 | 14 => Some(Named::Raw(extension.event_type)),
                 _ => None,
             }
         }
         Some(extension) if extension.major_opcode == XI2_MAJOR_OPCODE => {
-            Some((CallKind::Xi1, extension.event_type))
+            Some(Named::Xi1(extension.event_type))
         }
         _ => None,
     }
 }
 
-/// The (kind, event type) of a whole batch: every description must name the
-/// same one, so a batch is matched and denied as a unit. `None` otherwise.
-pub(super) fn event_call(events: &[EventDescription]) -> Option<(CallKind, u16)> {
-    let (first, rest) = events.split_first()?;
-    let named = describe(first)?;
-    rest.iter()
-        .all(|description| describe(description) == Some(named))
-        .then_some(named)
+/// The ordered names of a batch, or `None` when any description is unnamed.
+fn names_of(events: &[EventDescription]) -> Option<Vec<Named>> {
+    events.iter().map(name_of).collect()
 }
 
-/// Denies exactly the listed (client, kind, window) Receive checks, matched by
-/// hook, subject and batch. `ev` is the event type the row drives.
+/// Denies the listed (client, batch, window) Receive checks: a call is denied
+/// when some entry names its whole ordered list and subject. `ev` is the event
+/// type the row drives, used by the shorthand entries.
 pub(super) fn decide(denied: &[Call], ev: u16, call: &RecordedExtensionCheck) -> Decision {
     if call.hook != ExtensionHook::Receive {
         return Decision::Allow;
@@ -535,17 +568,14 @@ pub(super) fn decide(denied: &[Call], ev: u16, call: &RecordedExtensionCheck) ->
     else {
         return Decision::Allow;
     };
-    let Some((kind, named)) = event_call(events) else {
+    let Some(names) = names_of(events) else {
         return Decision::Allow;
     };
-    if named != ev {
-        return Decision::Allow;
-    }
-    if denied.contains(&(call.client.0, kind, window.0)) {
-        DENY
-    } else {
-        Decision::Allow
-    }
+    let hit = denied.iter().any(|entry| {
+        let (client, expected, subject) = expected_call(entry, ev);
+        client == call.client.0 && subject == window.0 && expected == names
+    });
+    if hit { DENY } else { Decision::Allow }
 }
 
 /// Decodes a frame the walks write: a core key, button or motion event (event
@@ -574,30 +604,47 @@ pub(super) struct ClientBytes {
     pub(super) bytes: Vec<u8>,
 }
 
-/// The keyboard grab and the master XI1 freeze after a run: whether an active
-/// keyboard grab exists, and the master freeze state with the stored press.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct GrabState {
-    pub(super) active: bool,
-    pub(super) freeze: Option<(Xi1SyncState, Option<(bool, u8)>)>,
-    pub(super) pointer: Option<PointerGrab>,
+/// One fact of the grab state after a run. A row states the facts its denied
+/// run must have; the no-policy and allow-all runs must have the same list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grab {
+    /// The active keyboard grab: owner and grab window.
+    Keyboard { owner: u32, window: u32 },
+    /// The active master pointer grab.
+    Pointer(PointerGrab),
+    /// A slave pointer's XI2 grab, keyed by the slave's device id.
+    SlavePointer { device: u16, grab: PointerGrab },
+    /// An XI1 device grab (implicit or explicit), keyed by device id.
+    Xi1 {
+        device: u16,
+        owner: u32,
+        window: u32,
+    },
+    /// The master keyboard's XI1 freeze and whether it holds a stored press.
+    KeyboardFreeze {
+        state: Xi1SyncState,
+        stored: Option<(bool, u8)>,
+    },
+    /// The master pointer's XI1 freeze and whether it holds a stored event.
+    PointerFreeze { state: Xi1SyncState, stored: bool },
 }
 
-/// The active pointer grab: its owner, grab window, and the implicit and
-/// passive flags.
+/// The active pointer grab: its owner, grab window, the implicit and passive
+/// flags, and whether it was established through XI2 (`via_xi2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PointerGrab {
     pub(super) owner: u32,
     pub(super) window: u32,
     pub(super) implicit: bool,
     pub(super) passive: bool,
+    pub(super) via_xi2: bool,
 }
 
 pub(super) struct Run {
     pub(super) clients: Vec<ClientBytes>,
-    pub(super) calls: Vec<Call>,
+    pub(super) calls: Vec<Seen>,
     pub(super) state: String,
-    pub(super) grab: GrabState,
+    pub(super) grab: Vec<Grab>,
 }
 
 pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
@@ -641,53 +688,89 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
                         EventSubject::Window(window) => window.0,
                         other => panic!("{}: key Receive subject {other:?}", row.name),
                     };
-                    let (kind, named) = event_call(call.events.as_deref()?)?;
-                    if kind != CallKind::Xi1 {
+                    let names = names_of(call.events.as_deref()?)?;
+                    if let [single] = names.as_slice()
+                        && !matches!(single, Named::Xi1(_))
+                    {
                         assert_eq!(
-                            named,
+                            number(*single),
                             row.drive.ev(),
                             "{}: Receive names another event",
                             row.name
                         );
                     }
-                    Some((call.client.0, kind, subject))
+                    Some((call.client.0, names, subject))
                 })
                 .collect()
         })
         .unwrap_or_default();
     let state = format!("{:?}", (f.state.core_focus.raw, f.state.keys_down));
-    let grab = GrabState {
-        pointer: f
-            .state
-            .active_pointer_grab
-            .as_ref()
-            .map(|grab| PointerGrab {
-                owner: grab.owner.0,
-                window: grab.grab_window.0,
-                implicit: grab.implicit,
-                passive: grab.passive,
-            }),
-        active: f.state.active_keyboard_grab.is_some(),
-        freeze: f
-            .state
-            .xi1_frozen
-            .get(&DEVICEID_MASTER_KEYBOARD)
-            .map(|freeze| {
-                let stored = match &freeze.stored {
-                    Some(QueuedInputEvent::HostKeyTransition(event, _, _)) => {
-                        Some((event.pressed, event.keycode))
-                    }
-                    _ => None,
-                };
-                (freeze.state, stored)
-            }),
-    };
+    let grab = grab_facts(&f.state);
     Run {
         clients,
         calls,
         state,
         grab,
     }
+}
+
+/// The grab facts of a server state, in a fixed order: keyboard grab, master
+/// pointer grab, slave pointer grabs by device, XI1 grabs by device, then the
+/// master keyboard and pointer freezes.
+fn grab_facts(state: &ServerState) -> Vec<Grab> {
+    let pointer = |grab: &crate::server::ActivePointerGrab| PointerGrab {
+        owner: grab.owner.0,
+        window: grab.grab_window.0,
+        implicit: grab.implicit,
+        passive: grab.passive,
+        via_xi2: grab.via_xi2,
+    };
+    let mut facts = Vec::new();
+    if let Some(grab) = state.active_keyboard_grab.as_ref() {
+        facts.push(Grab::Keyboard {
+            owner: grab.owner.0,
+            window: grab.grab_window.0,
+        });
+    }
+    if let Some(grab) = state.active_pointer_grab.as_ref() {
+        facts.push(Grab::Pointer(pointer(grab)));
+    }
+    let mut slaves: Vec<_> = state.xi2_pointer_grabs.iter().collect();
+    slaves.sort_by_key(|(device, _)| **device);
+    for (device, grab) in slaves {
+        facts.push(Grab::SlavePointer {
+            device: *device,
+            grab: pointer(grab),
+        });
+    }
+    let mut xi1: Vec<_> = state.xi1_active_grabs.iter().collect();
+    xi1.sort_by_key(|(device, _)| **device);
+    for (device, grab) in xi1 {
+        facts.push(Grab::Xi1 {
+            device: *device,
+            owner: grab.owner.0,
+            window: grab.grab_window.0,
+        });
+    }
+    if let Some(freeze) = state.xi1_frozen.get(&DEVICEID_MASTER_KEYBOARD) {
+        let stored = match &freeze.stored {
+            Some(QueuedInputEvent::HostKeyTransition(event, _, _)) => {
+                Some((event.pressed, event.keycode))
+            }
+            _ => None,
+        };
+        facts.push(Grab::KeyboardFreeze {
+            state: freeze.state,
+            stored,
+        });
+    }
+    if let Some(freeze) = state.xi1_frozen.get(&DEVICEID_MASTER_POINTER) {
+        facts.push(Grab::PointerFreeze {
+            state: freeze.state,
+            stored: freeze.stored.is_some(),
+        });
+    }
+    facts
 }
 
 pub(super) fn grouped<T: Clone>(
@@ -731,8 +814,15 @@ pub(super) fn delivered(name: &str, run: &Run, detail: u32) -> Vec<Frame> {
 pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
     let name = row.name;
     assert_eq!(
-        grouped(run.calls.iter().map(|&(c, kind, w)| (c, (kind, w)))),
-        grouped(expect.calls.iter().map(|&(c, kind, w)| (c, (kind, w)))),
+        grouped(
+            run.calls
+                .iter()
+                .map(|(c, names, w)| (*c, (names.clone(), *w)))
+        ),
+        grouped(expect.calls.iter().map(|call| {
+            let (c, names, w) = expected_call(call, row.drive.ev());
+            (c, (names, w))
+        })),
         "{name} [{mode}]: Receive calls per client"
     );
     assert_eq!(
@@ -803,9 +893,12 @@ pub(super) fn check_row(row: &Row) {
     let denied = run(row, Some(row.deny));
     check_run(row, &denied, &row.denied, "denial");
     assert_eq!(denied.state, allow.state, "{name}: denial changed state");
+    let expected_grab: Vec<Grab> = match row.denied_grab {
+        Some(facts) => facts.to_vec(),
+        None => allow.grab.clone(),
+    };
     assert_eq!(
-        denied.grab,
-        *row.denied_grab.as_ref().unwrap_or(&allow.grab),
+        denied.grab, expected_grab,
         "{name}: denied grab and freeze state"
     );
     let mut moved_seen = 0;
@@ -848,6 +941,23 @@ pub(super) fn check_row(row: &Row) {
                         got.client
                     )
                 });
+            if let Kind::Xi2(_) = kind {
+                // The XI2 device event: child (byte 28), event_x and event_y
+                // as FP16.16 at bytes 40 and 44 (the event window is byte 24).
+                let child = dec32(&frame[28..32], got.order);
+                let event_x = dec32(&frame[40..44], got.order) as i32 >> 16;
+                let event_y = dec32(&frame[44..48], got.order) as i32 >> 16;
+                assert_eq!(
+                    (child, event_x, event_y),
+                    (
+                        moved.child,
+                        i32::from(moved.event.0),
+                        i32::from(moved.event.1)
+                    ),
+                    "{name}: client {} moved XI2 frame @{window:#x}",
+                    got.client
+                );
+            }
             if kind == Kind::Core {
                 assert_eq!(
                     frame,
@@ -867,4 +977,30 @@ pub(super) fn check_row(row: &Row) {
         }
     }
     assert_eq!(moved_seen, row.moved.len(), "{name}: moved frames written");
+}
+
+#[cfg(test)]
+mod batch_naming {
+    use super::*;
+
+    /// Mutation: a batch is traced by its first description, or the shorthand
+    /// names a description with another event type than the row drives. The
+    /// list order and each description's own numbering are what decide and the
+    /// trace compare.
+    #[test]
+    fn a_batch_call_is_traced_as_its_ordered_list() {
+        const SMOOTH_STOP: &[Named] = &[Named::Xi2(6), Named::Xi2(6)];
+        let batch: Call = (A, CallKind::Batch(SMOOTH_STOP), CHILD);
+        assert_eq!(
+            expected_call(&batch, 4),
+            (A, vec![Named::Xi2(6), Named::Xi2(6)], CHILD)
+        );
+        let shorthand: Call = (A, CallKind::Xi2, CHILD);
+        assert_eq!(
+            expected_call(&shorthand, 6),
+            (A, vec![Named::Xi2(6)], CHILD)
+        );
+        let xi1: Call = (B, CallKind::Batch(&[Named::Xi1(6)]), FOCUS);
+        assert_eq!(expected_call(&xi1, 4), (B, vec![Named::Xi1(6)], FOCUS));
+    }
 }
