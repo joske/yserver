@@ -829,7 +829,7 @@ fn xi_unknown_minor_is_bad_request() {
     }
 }
 
-fn xi_select_body(window: u32, masks: &[(u16, &[u32])]) -> Vec<u8> {
+pub(super) fn xi_select_body(window: u32, masks: &[(u16, &[u32])]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&window.to_le_bytes());
     b.extend_from_slice(&u16::try_from(masks.len()).unwrap().to_le_bytes());

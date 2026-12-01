@@ -292,6 +292,20 @@ where
     fanout_event_to_clients_inner(state, client_ids, Some((subject, events)), encode)
 }
 
+/// Whether `client` may receive `events` for `subject`. Without an installed
+/// policy the answer is `true` and no policy is asked.
+pub(crate) fn receive_allows(
+    state: &ServerState,
+    client: ClientId,
+    subject: EventSubject,
+    events: &EventBatch<'_>,
+) -> bool {
+    !matches!(
+        state.check_receive(client, subject, events, state.receive_request),
+        Decision::Deny(_)
+    )
+}
+
 fn fanout_event_to_clients_inner<F>(
     state: &mut ServerState,
     client_ids: &[ClientId],

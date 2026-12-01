@@ -7,6 +7,7 @@ mod access_gc_font;
 mod access_glx;
 mod access_grabs;
 mod access_input;
+mod access_key_input;
 mod access_notify_egress;
 mod access_notify_exemptions;
 mod access_notify_lifecycle;
