@@ -4686,6 +4686,7 @@ fn hidden_cursor_allows_fullscreen_direct_scanout_without_unflip() {
 
     let direct = prepare_atomic_cursor_direct_present(&mut backend, 91);
     backend.pstate.scanout_m1.remove(direct.source_id);
+    backend.pstate.scanout_m0.interval_start = std::time::Instant::now();
     Backend::note_present_scanout_candidate(&mut backend, direct.candidate);
     assert_eq!(
         backend.pstate.scanout_m0.m1_probe_reject, 1,

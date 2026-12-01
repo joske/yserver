@@ -931,8 +931,13 @@ pub struct DrawableStore {
     /// scene-participation changes: whether a composed root readback is
     /// still current (`SceneCompositor::root_readback`).
     scene_damage_generation: u64,
-    /// Counts redirect-routing and scene-participation changes: what a
-    /// window's clip in a shared backing depends on beyond the tree.
+    /// Counts the binding and routing changes visibility reads: a
+    /// `Window` or `Root` xid binding being allocated, detached, rebound,
+    /// retired or destroyed; redirect routing; scene participation; and a
+    /// content-offset change on any drawable. Pixmap and cursor bindings
+    /// do not bump it. The shared-backing clip cache
+    /// (`portable/clip.rs`) reads only window-side state, so a pixmap
+    /// churn does not invalidate it.
     topology_generation: u64,
 }
 
@@ -1085,6 +1090,14 @@ impl DrawableStore {
         }
     }
 
+    /// Bump `topology_generation` only for a binding of `kind` that
+    /// visibility reads: a `Window` or `Root` drawable.
+    fn bump_topology_for(&mut self, kind: DrawableKind) {
+        if matches!(kind, DrawableKind::Window | DrawableKind::Root) {
+            self.topology_generation = self.topology_generation.wrapping_add(1);
+        }
+    }
+
     /// Allocate a fresh drawable. The caller has already built
     /// the `Storage` (via GpuCore in production, or
     /// `Storage::for_tests_null` in unit tests). Refcount
@@ -1126,7 +1139,7 @@ impl DrawableStore {
         };
         self.entries.insert(id, drawable);
         self.by_xid.insert(xid, id);
-        self.topology_generation = self.topology_generation.wrapping_add(1);
+        self.bump_topology_for(kind);
         Ok(id)
     }
 
@@ -1139,8 +1152,13 @@ impl DrawableStore {
     /// or a redirect backing, with the border width in force at that
     /// moment; see [`Drawable::content_offset`].
     pub fn set_content_offset(&mut self, id: DrawableId, offset: i32) {
+        let mut changed = false;
         if let Some(d) = self.entries.get_mut(&id) {
+            changed = d.content_offset != offset;
             d.content_offset = offset;
+        }
+        if changed {
+            self.topology_generation = self.topology_generation.wrapping_add(1);
         }
     }
 
@@ -1201,6 +1219,13 @@ impl DrawableStore {
         self.entries.get_mut(&id)
     }
 
+    /// `id`'s dormancy reason, if it is dormant. For tests that observe the
+    /// dormancy outcome of a paint or a structural change.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dormant_for_tests(&self, id: DrawableId) -> Option<DormantReason> {
+        self.entries.get(&id).and_then(|d| d.dormant)
+    }
+
     /// Set scanout-fenced `id`'s last-write fence directly.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests_set_scanout_write_fence(&mut self, id: DrawableId, fence: ScanoutWriteFence) {
@@ -1233,8 +1258,13 @@ impl DrawableStore {
     ///
     /// Idempotent: missing mappings are silently ignored.
     pub fn detach_xid(&mut self, xid: u32) {
-        self.by_xid.remove(&xid);
-        self.topology_generation = self.topology_generation.wrapping_add(1);
+        if let Some(kind) = self
+            .by_xid
+            .remove(&xid)
+            .and_then(|id| self.entries.get(&id).map(|d| d.kind))
+        {
+            self.bump_topology_for(kind);
+        }
     }
 
     /// Move drawable `id` from its xid to the free `xid`: storage prepared
@@ -1255,8 +1285,9 @@ impl DrawableStore {
             self.by_xid.remove(&drawable.xid);
         }
         drawable.xid = xid;
+        let kind = drawable.kind;
         self.by_xid.insert(xid, id);
-        self.topology_generation = self.topology_generation.wrapping_add(1);
+        self.bump_topology_for(kind);
         Ok(())
     }
 
@@ -1327,9 +1358,10 @@ impl DrawableStore {
             // here orphaned the window (`storage_extent_for_tests`
             // came back `None` and nothing sampled it again).
             let xid = drawable.xid;
+            let kind = drawable.kind;
             if self.by_xid.get(&xid).copied() == Some(id) {
                 self.by_xid.remove(&xid);
-                self.topology_generation = self.topology_generation.wrapping_add(1);
+                self.bump_topology_for(kind);
             }
             self.pending_retire.push(id);
             RetireDecision::PendingFence
@@ -1354,7 +1386,7 @@ impl DrawableStore {
         self.untrack_scanout_writes(id);
         if self.by_xid.get(&drawable.xid).copied() == Some(id) {
             self.by_xid.remove(&drawable.xid);
-            self.topology_generation = self.topology_generation.wrapping_add(1);
+            self.bump_topology_for(drawable.kind);
         }
         drawable.storage.destroy(gpu);
         // last_render_ticket drops here; its Rc inner refcount

@@ -3,9 +3,9 @@ use crate::kms::{
         region::Region,
         scene::{
             CarriedDamage, ComposeRenderTarget, CursorAssignment, CursorTransition, FailedSubmitBo,
-            FinishOutcome, FrameHandoff, FullReason, InFlightStage, OutputRoute, OutputSceneState,
-            OutputSink, OutputWalkReport, PendingAck, Repaint, RepaintPlan, ScalePass,
-            SceneCompositor, SceneCompositorInner, SceneError, SceneInput, TickOutcome,
+            FinishOutcome, FrameHandoff, FullReason, InFlightStage, KeptVisibility, OutputRoute,
+            OutputSceneState, OutputSink, OutputWalkReport, PendingAck, Repaint, RepaintPlan,
+            ScalePass, SceneCompositor, SceneCompositorInner, SceneError, SceneInput, TickOutcome,
             TickSkipReason, Visibility,
             build::build_scene_with,
             compose::{
@@ -19,8 +19,9 @@ use crate::kms::{
             damage::{clip_rect_to_output_extent, fan_out_carried_damage},
             damage_audit::{
                 audit_has_unretired_event, audit_idle_recompare_due, audit_overlay_pipeline,
-                audit_reference_scene, audit_sampled_pairs, damage_audit_enabled,
-                emit_damage_audit_heartbeat, run_damage_audit,
+                audit_reference_scene, audit_sampled_pairs, damage_audit_armed,
+                damage_audit_enabled, emit_damage_audit_heartbeat, note_validation_mismatch,
+                run_damage_audit, scene_build_diff,
             },
             flip::{
                 drain_pending_pool_releases, handle_scanout_render_completion_inner,
@@ -34,7 +35,7 @@ use crate::kms::{
         },
         scene_diff::structural_damage,
         store::{DamageSnapshot, DrawableStore},
-        telemetry::Telemetry,
+        telemetry::{BuildKind, Telemetry, WalkCause},
     },
     vk::{
         compositor::{CompositeScene, PresentError},
@@ -54,14 +55,15 @@ impl TickOutcome {
 
     /// True iff `build_scene` ran for this output (so its presented and
     /// pieces ids were recorded and its `last_pieces` refreshed). The
-    /// `PendingAcks`/`RetryDeadline`/`NothingPending` skips return BEFORE
-    /// the walk; everything else runs it. `tick` reconciles dormancy on any
-    /// tick where some output walked; the outputs that did not walk speak
-    /// through their retained `last_pieces` — see `dormancy_inputs`.
+    /// `PendingAcks`/`CursorCommitInFlight`/`RetryDeadline`/`NothingPending`
+    /// skips return BEFORE the walk; everything else runs it. `tick` reconciles
+    /// dormancy on any tick where some output walked; the outputs that did not
+    /// walk speak through their retained `last_pieces` — see `dormancy_inputs`.
     pub(super) fn walked(self) -> bool {
         !matches!(
             self,
             Self::Skipped(TickSkipReason::PendingAcks)
+                | Self::Skipped(TickSkipReason::CursorCommitInFlight)
                 | Self::Skipped(TickSkipReason::RetryDeadline)
                 | Self::Skipped(TickSkipReason::NothingPending)
         )
@@ -519,7 +521,9 @@ pub(super) fn skip_for_empty_damage(damage_empty: bool, first_frame: bool, owed:
 ///   routing, storage reallocation, cursor image or software-cursor position,
 ///   root overlay, output topology, direct-scanout transitions) calls
 ///   `wake_for_damage` or `mark_scene_structure_*`. A hardware-cursor move
-///   goes straight to the plane and correctly does not set it.
+///   goes straight to the plane and correctly does not set it. A protocol
+///   paint that calls `wake_for_paint` does not set it: its presentation damage
+///   reaches the walk through `pending_presentation` instead.
 /// - `pending_presentation` — an ARMED drawable painted, was not acked, and
 ///   can land on THIS output: see [`pending_presentation_for_output`]. Dormant
 ///   drawables (`DormantReason`) are excluded by design; a `HiddenDamage` one
@@ -546,13 +550,22 @@ pub(super) fn walk_needed(
     owed: bool,
     pending_structure: bool,
     audit_armed: bool,
-) -> bool {
-    structure_dirty
-        || pending_presentation
-        || first_frame
-        || owed
-        || pending_structure
-        || audit_armed
+) -> Option<WalkCause> {
+    if structure_dirty {
+        Some(WalkCause::Structure)
+    } else if pending_presentation {
+        Some(WalkCause::Presentation)
+    } else if first_frame {
+        Some(WalkCause::FirstFrame)
+    } else if owed {
+        Some(WalkCause::Owed)
+    } else if pending_structure {
+        Some(WalkCause::PendingStructure)
+    } else if audit_armed {
+        Some(WalkCause::Audit)
+    } else {
+        None
+    }
 }
 
 /// The two sets `DrawableStore::reconcile_offscreen_no_draw` needs, computed so
@@ -563,7 +576,8 @@ pub(super) fn walk_needed(
 /// walk and the drawable is not in its retained `last_pieces`. The second clause
 /// is what makes skipping safe: an output that did not walk (flip pending,
 /// retry deadline, nothing pending) has unchanged visibility since its last
-/// walk — every structural change forces a walk everywhere — so if the drawable
+/// walk — every structural change forces a tick everywhere, and a valid tick
+/// keeps the geometry — so if the drawable
 /// has pieces there, that output may present it once it walks, and its pre-walk
 /// predicate WILL walk it, because the drawable is armed and in its
 /// `last_pieces`. Until then it must stay armed. Returns `(keep_armed,
@@ -602,9 +616,10 @@ pub(super) fn dormancy_inputs(
 ///
 /// Why the sets are trustworthy without geometry: where a drawable is visible
 /// changes only through a structural change, and every structural change sets
-/// `scene_structure_dirty`, which forces the walk on its own. So whenever this
-/// function is the deciding input, the sets are from a walk of the current
-/// structure.
+/// `scene_structure_dirty`, which forces a tick on its own. That tick validates
+/// the output's kept visibility and walks if any of its inputs moved (#388 plan
+/// 2), so whenever this function is the deciding input, the sets are from a
+/// build of the current structure.
 ///
 /// Multi-output: a drawable spanning both outputs is in both sets ⇒ both walk.
 /// One on output 0 only ⇒ output 1 skips; its damage is captured by output 0's
@@ -676,6 +691,7 @@ fn tick_one_output(
     //    of the pipeline can fire at whatever cadence
     //    `maybe_composite` calls us — wasted cycles bounded
     //    here.
+    let walk_cause: WalkCause;
     {
         let vk = Arc::clone(&inner.vk);
         let s = inner.outputs.get_mut(output_idx).expect("range");
@@ -709,7 +725,7 @@ fn tick_one_output(
         // 0b. Pre-walk predicate. Everything `build_scene` could find is
         //     announced by one of these inputs; if none is set, walking would
         //     only end in the `EmptyDamage` skip below at the cost of the walk.
-        if !walk_needed(
+        match walk_needed(
             structure_dirty,
             pending_presentation,
             s.current_generation == 0,
@@ -718,9 +734,12 @@ fn tick_one_output(
                 || !s.pending_repaint_after_failed_submit.is_empty(),
             damage_audit_enabled(),
         ) {
-            record_tick_skip(s, output_idx, TickSkipReason::NothingPending, 0);
-            telemetry.record_tick_skip_nothing_pending();
-            return Ok(TickOutcome::Skipped(TickSkipReason::NothingPending));
+            None => {
+                record_tick_skip(s, output_idx, TickSkipReason::NothingPending, 0);
+                telemetry.record_tick_skip_nothing_pending();
+                return Ok(TickOutcome::Skipped(TickSkipReason::NothingPending));
+            }
+            Some(cause) => walk_cause = cause,
         }
     }
 
@@ -730,6 +749,8 @@ fn tick_one_output(
     if transform.is_some() && inner.outputs[output_idx].intermediate.is_none() {
         return Err(SceneError::NoIntermediate(output_idx));
     }
+    // One count per build: the build starts below.
+    telemetry.record_walk_cause(output_idx, walk_cause);
 
     // 1. Snapshot live output state so we can fold cleanly
     //    into pending_ack later (codex round 2 point 2 —
@@ -764,7 +785,10 @@ fn tick_one_output(
     // `build_scene` returns, and this is the pass whose cost grows with the
     // window count. Timed on every tick that gets this far, composed or not.
     let build_scene_start = std::time::Instant::now();
-    let mut built = build_scene_with(
+    // The kept visibility leaves the output for the build and goes back after
+    // it, so the build never holds a borrow of the output (#388 plan 2).
+    let mut kept = std::mem::take(&mut inner.outputs[output_idx].kept);
+    let (mut built, mut build_kind) = build_scene_with(
         input,
         store,
         output_idx,
@@ -775,7 +799,51 @@ fn tick_one_output(
         hw_can_run,
         Visibility::On,
         elsewhere,
+        Some(&mut kept),
     );
+    // Damage audit (#388 plan 2): a valid tick must equal a fresh `On` walk over
+    // the same live state, and an unresolved kept source must be counted. On a
+    // difference the full walk's result is used and replaces the kept geometry.
+    if damage_audit_armed(inner) {
+        if built.replay_fell_back {
+            note_validation_mismatch(inner, output_idx, "unresolved-source");
+        } else if build_kind == BuildKind::Valid {
+            let (fresh, _) = build_scene_with(
+                input,
+                store,
+                output_idx,
+                sink,
+                inner.cursor.clone(),
+                cursor_prev_pos_before,
+                cow_host_xid,
+                hw_can_run,
+                Visibility::On,
+                elsewhere,
+                None,
+            );
+            if let Some(field) = scene_build_diff(&fresh, &built) {
+                note_validation_mismatch(inner, output_idx, &field);
+                kept = KeptVisibility::default();
+                let (full, _) = build_scene_with(
+                    input,
+                    store,
+                    output_idx,
+                    sink,
+                    inner.cursor.clone(),
+                    cursor_prev_pos_before,
+                    cow_host_xid,
+                    hw_can_run,
+                    Visibility::On,
+                    elsewhere,
+                    Some(&mut kept),
+                );
+                built = full;
+                build_kind = BuildKind::Full;
+            }
+        }
+    }
+    inner.outputs[output_idx].kept = kept;
+    telemetry.record_scene_build_kind(output_idx, build_kind);
     telemetry.record_build_scene_ns(
         u64::try_from(build_scene_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
     );
@@ -798,6 +866,11 @@ fn tick_one_output(
         // fails, the old HW sprite remains the sole visible cursor; if it
         // succeeds, retirement forces a later SW repaint.
         built.omit_software_cursor_for_hide();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        inner.outputs[output_idx].last_tick_build =
+            Some(super::for_tests::SceneBuildObservation::of(&built));
     }
 
     // Idle free-run fix (cut 2b): record the sampled sources whose pending

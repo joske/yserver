@@ -5,9 +5,9 @@ use crate::kms::{
         gpu::FenceTicket,
         scanout_damage::ScanoutDamage,
         scene::{
-            BufferAgeRing, DeferredSceneRelease, FailedSubmitBo, OutputCursorMode, OutputLayout,
-            OutputSceneState, OutputSink, PreparedOutputs, SceneCompositor, SceneCompositorInner,
-            SceneError,
+            BufferAgeRing, DeferredSceneRelease, FailedSubmitBo, KeptVisibility, OutputCursorMode,
+            OutputLayout, OutputSceneState, OutputSink, PreparedOutputs, SceneCompositor,
+            SceneCompositorInner, SceneError,
             cursor::{reset_cursor_mode_for_lifecycle, reset_cursor_retry_for_lifecycle},
             damage_audit::build_output_damage_audit,
             output_transform,
@@ -137,6 +137,7 @@ impl SceneCompositor {
             outputs,
             damage_audit_ledger: VecDeque::new(),
             damage_audit_next_event_id: 0,
+            validation_mismatches: 0,
             cursor: None,
             root_readbacks: Vec::new(),
         };
@@ -204,6 +205,9 @@ impl SceneCompositor {
             // shaped `missing` vector — see the plan's 3.4.
             prev_presented: Vec::new(),
             last_pieces: std::collections::HashSet::new(),
+            kept: KeptVisibility::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            last_tick_build: None,
             presented_epochs: std::collections::HashMap::new(),
             intermediate: None,
             transform: layout.transform.clone(),

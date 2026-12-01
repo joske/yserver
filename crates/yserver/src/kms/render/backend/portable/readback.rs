@@ -117,7 +117,7 @@ impl<P: Platform> XBackend<P> {
         if any {
             self.telemetry.record_paint_submit();
             self.trace_simple(SubmitKind::CopyArea, dst_target.backing_id(), 1);
-            self.scene.wake_for_damage();
+            self.scene.wake_for_paint();
         }
         Ok(true)
     }
@@ -164,6 +164,8 @@ impl<P: Platform> XBackend<P> {
             &outputs,
             self.platform.fb_size(),
             &hw_cursor_suppressed,
+            self.windows.generation(),
+            self.shape_generation,
         );
         match self.scene.root_readback(
             &input,
@@ -214,6 +216,8 @@ impl<P: Platform> XBackend<P> {
             &outputs,
             self.platform.fb_size(),
             &hw_cursor_suppressed,
+            self.windows.generation(),
+            self.shape_generation,
         );
         if let Err(e) = self.scene.prime_transform_intermediates(
             &input,

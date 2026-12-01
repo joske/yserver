@@ -61,6 +61,7 @@ use crate::kms::cpu_types::Rectangle16;
 use ash::vk;
 use yserver_protocol::x11::ResourceId;
 
+use super::window_geometry::TrackedGeometry;
 pub(crate) use super::window_geometry::WindowGeometry;
 pub(super) use super::window_geometry::WindowsMap;
 
@@ -105,17 +106,53 @@ pub(crate) struct InputOnlyPointerHost {
     origin: (i16, i16),
 }
 
-/// [`WindowsMap`] counting its mutable borrows, so a clip computed from
-/// it can tell it is still current ([`KmsBackend::subwindow_mode_clip`]).
+/// [`WindowsMap`] with a generation that counts changes to what its readers
+/// read, so a clip or scene state computed from it can tell it is still
+/// current ([`KmsBackend::subwindow_mode_clip`], the scene's kept visibility).
+///
+/// The generation tracks a [`TrackedGeometry`] per window, not the whole
+/// `WindowGeometry`: a change to a field no reader reads (background, border
+/// colour or tile, cursor) does not bump it.
+///
+/// Every mutable borrow only marks the map possibly changed. The next
+/// [`TrackedWindows::generation`] read compares the projection of the map with
+/// a snapshot taken at the previous resolution and bumps only when they differ.
+/// Contract: two reads return the same value only if every key and every
+/// projected field is equal at both. The converse does not hold: a change and
+/// its reversal with a read in between (A, then B, then A) bumps twice and
+/// gives different values with equal contents.
 #[derive(Debug, Default)]
 pub(crate) struct TrackedWindows {
     map: WindowsMap,
-    generation: u64,
+    /// The projection of `map` as of the last resolution in
+    /// [`TrackedWindows::generation`].
+    snapshot: RefCell<HashMap<u32, TrackedGeometry>>,
+    /// Set by every mutable borrow; cleared by the next resolution.
+    dirty: std::cell::Cell<bool>,
+    generation: std::cell::Cell<u64>,
+}
+
+/// Replace `snapshot` with the projection of `map`, reusing its allocation.
+fn refresh_projection(snapshot: &mut HashMap<u32, TrackedGeometry>, map: &WindowsMap) {
+    snapshot.clear();
+    snapshot.extend(map.iter().map(|(xid, g)| (*xid, g.tracked_geometry())));
 }
 
 impl TrackedWindows {
     pub(crate) fn generation(&self) -> u64 {
-        self.generation
+        if self.dirty.replace(false) {
+            let mut snapshot = self.snapshot.borrow_mut();
+            let unchanged = snapshot.len() == self.map.len()
+                && self
+                    .map
+                    .iter()
+                    .all(|(xid, g)| snapshot.get(xid) == Some(&g.tracked_geometry()));
+            if !unchanged {
+                self.generation.set(self.generation.get().wrapping_add(1));
+                refresh_projection(&mut snapshot, &self.map);
+            }
+        }
+        self.generation.get()
     }
 }
 
@@ -136,7 +173,7 @@ impl<'a> IntoIterator for &'a TrackedWindows {
 
 impl std::ops::DerefMut for TrackedWindows {
     fn deref_mut(&mut self) -> &mut WindowsMap {
-        self.generation = self.generation.wrapping_add(1);
+        self.dirty.set(true);
         &mut self.map
     }
 }
@@ -149,6 +186,8 @@ pub(super) fn scene_input<'a>(
     outputs: &'a [crate::kms::render::scene::OutputLayout],
     fb_size: (u16, u16),
     hw_cursor_suppressed: &'a [bool],
+    windows_generation: u64,
+    shape_generation: u64,
 ) -> crate::kms::render::scene::SceneInput<'a> {
     crate::kms::render::scene::SceneInput {
         window_id: core.window_id,
@@ -161,6 +200,8 @@ pub(super) fn scene_input<'a>(
         outputs,
         fb_size,
         hw_cursor_suppressed,
+        windows_generation,
+        shape_generation,
     }
 }
 
@@ -438,7 +479,7 @@ pub struct XBackend<P: seam::Platform> {
     /// redirect routing and of the shapes, and what it was.
     subwindow_clip_cache: std::cell::RefCell<Option<SubwindowClipCacheEntry>>,
     /// Counts SHAPE changes, for that cache.
-    shape_generation: u64,
+    pub(crate) shape_generation: u64,
 
     /// Set while a RENDER op repeats itself on a destination's inferiors
     /// ([`KmsBackend::include_inferiors_dst_fanout`]), so the repeats do

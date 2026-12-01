@@ -90,6 +90,8 @@ fn compose_right(b: &mut KmsBackend) -> Vec<u8> {
         &outputs,
         b.platform.fb_dimensions(),
         &hw_cursor_suppressed,
+        b.windows.generation(),
+        b.shape_generation,
     );
     b.scene
         .compose_transformed_for_tests(&input, &mut b.store, &b.platform, 1)
@@ -408,6 +410,8 @@ fn the_cursor_is_software_on_every_output_and_scales_with_the_content() {
             &outputs,
             b.platform.fb_dimensions(),
             &hw_cursor_suppressed,
+            b.windows.generation(),
+            b.shape_generation,
         );
         let assignment =
             b.scene
@@ -476,6 +480,8 @@ fn root_reads_never_see_the_software_cursor() {
         &outputs,
         b.platform.fb_dimensions(),
         &hw_cursor_suppressed,
+        b.windows.generation(),
+        b.shape_generation,
     );
     let (bo, read) = b
         .scene

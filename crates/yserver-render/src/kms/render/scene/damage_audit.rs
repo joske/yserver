@@ -286,14 +286,31 @@ impl SceneCompositor {
     }
 
     pub(super) fn damage_audit_active(&self) -> bool {
-        damage_audit_enabled()
-            && self.inner.as_ref().is_some_and(|inner| {
-                inner
-                    .outputs
-                    .iter()
-                    .any(|output| output.damage_audit.is_some())
-            })
+        self.inner.as_ref().is_some_and(damage_audit_armed)
     }
+}
+
+/// [`SceneCompositor::damage_audit_active`] for code that holds the inner state.
+pub(super) fn damage_audit_armed(inner: &SceneCompositorInner) -> bool {
+    damage_audit_enabled()
+        && inner
+            .outputs
+            .iter()
+            .any(|output| output.damage_audit.is_some())
+}
+
+/// Counts a validation mismatch of the kept visibility (#388 plan 2) and logs
+/// it. `field` names the first differing field, or the fallback that fired.
+pub(super) fn note_validation_mismatch(
+    inner: &mut SceneCompositorInner,
+    output_idx: usize,
+    field: &str,
+) {
+    inner.validation_mismatches = inner.validation_mismatches.saturating_add(1);
+    log::warn!(
+        "damage-audit\tvalidation-mismatch\toutput={output_idx}\tfield={field}\ttotal={}",
+        inner.validation_mismatches
+    );
 }
 
 pub(super) fn damage_audit_enabled() -> bool {
@@ -1216,4 +1233,50 @@ impl ComposeRenderTarget for DamageAuditTarget {
             );
         }
     }
+}
+
+/// The first differing field of two builds, by name, cursor results first.
+/// Covers the complete pre-repaint build: the audit check (#388 plan 2) uses the
+/// same comparison.
+pub(super) fn scene_build_diff(a: &SceneBuild, b: &SceneBuild) -> Option<String> {
+    if a.cursor_assignment != b.cursor_assignment {
+        return Some("cursor_assignment".to_string());
+    }
+    if a.new_cursor_rect != b.new_cursor_rect {
+        return Some("new_cursor_rect".to_string());
+    }
+    if a.cursor_record_version != b.cursor_record_version {
+        return Some("cursor_record_version".to_string());
+    }
+    if a.software_cursor_tail != b.software_cursor_tail {
+        return Some("software_cursor_tail".to_string());
+    }
+    if format!("{:?}", a.scene.draws) != format!("{:?}", b.scene.draws) {
+        return Some("draws".to_string());
+    }
+    if a.participants != b.participants {
+        return Some("participants".to_string());
+    }
+    if a.sampled_ids != b.sampled_ids {
+        return Some("sampled_ids".to_string());
+    }
+    if a.pieces_ids != b.pieces_ids {
+        return Some("pieces_ids".to_string());
+    }
+    if a.presented_ids != b.presented_ids {
+        return Some("presented_ids".to_string());
+    }
+    if format!("{:?}", a.snapshots) != format!("{:?}", b.snapshots) {
+        return Some("snapshots".to_string());
+    }
+    if format!("{:?}", a.carried) != format!("{:?}", b.carried) {
+        return Some("carried".to_string());
+    }
+    if format!("{:?}", a.projected_damage) != format!("{:?}", b.projected_damage) {
+        return Some("projected_damage".to_string());
+    }
+    if a.stats != b.stats {
+        return Some("stats".to_string());
+    }
+    None
 }

@@ -1027,6 +1027,8 @@ impl TestCore {
             outputs,
             fb_size: (800, 600),
             hw_cursor_suppressed: &[],
+            windows_generation: 0,
+            shape_generation: 0,
         }
     }
 }

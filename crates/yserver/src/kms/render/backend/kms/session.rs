@@ -430,6 +430,8 @@ impl KmsBackend {
             &outputs,
             self.platform.fb_dimensions(),
             &hw_cursor_suppressed,
+            self.windows.generation(),
+            self.shape_generation,
         );
         let skip_outputs: Vec<_> = (0..self.platform.outputs.len())
             .map(|output_idx| self.output_is_direct(output_idx))

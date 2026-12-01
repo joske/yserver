@@ -32,7 +32,7 @@ use yserver_core::backend::{Backend, CrtcConfigToken, ModeSpec};
 
 /// Every modeset and disable the backend issues, as `(kind, crtc)`.
 #[derive(Default)]
-struct PowerLog(RefCell<Vec<(&'static str, u32)>>);
+pub(super) struct PowerLog(RefCell<Vec<(&'static str, u32)>>);
 
 impl PowerLog {
     fn entries(&self) -> Vec<(&'static str, u32)> {
@@ -83,7 +83,7 @@ impl OutputPowerExecutor for RejectModeset {
     }
 }
 
-const MODE_800: ModeSpec = ModeSpec {
+pub(super) const MODE_800: ModeSpec = ModeSpec {
     width: 800,
     height: 600,
     vrefresh: 60,
@@ -107,7 +107,7 @@ pub(super) fn use_same_device_route(backend: &mut KmsBackend) -> ScanoutRoute {
     route
 }
 
-fn install_power_log(backend: &mut KmsBackend) -> Rc<PowerLog> {
+pub(super) fn install_power_log(backend: &mut KmsBackend) -> Rc<PowerLog> {
     let log = Rc::new(PowerLog::default());
     backend
         .platform
@@ -115,7 +115,7 @@ fn install_power_log(backend: &mut KmsBackend) -> Rc<PowerLog> {
     log
 }
 
-fn output_id(backend: &mut KmsBackend, connector: &str) -> u32 {
+pub(super) fn output_id(backend: &mut KmsBackend, connector: &str) -> u32 {
     Backend::randr_outputs_and_modes(backend)
         .0
         .into_iter()

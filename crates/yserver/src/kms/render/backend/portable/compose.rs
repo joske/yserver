@@ -115,6 +115,8 @@ impl<P: Platform> XBackend<P> {
                 &outputs,
                 self.platform.fb_size(),
                 &hw_cursor_suppressed,
+                self.windows.generation(),
+                self.shape_generation,
             );
             match self.scene.tick(
                 &input,

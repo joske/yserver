@@ -26,7 +26,9 @@ fn build_with_elsewhere(
         false,
         mode,
         elsewhere,
+        None,
     )
+    .0
 }
 
 // ── Step 1 stage C: content damage clipped to visibility ─────────────
@@ -1030,4 +1032,94 @@ fn walk_bench() {
         }
         eprintln!("walk_bench: {mode:?}: best of 5 runs = {best:.1} µs/walk");
     }
+}
+
+/// `cargo test --release -p yserver-render --lib -- --ignored tick_build_bench --nocapture`
+///
+/// The tick's own build function on the same e16-like scene: a valid tick (the
+/// kept geometry of a walk over the same state, replayed) against a full walk
+/// (no kept state). Measurement only; it asserts nothing about the timings.
+#[test]
+#[ignore = "bench: prints µs per tick build, run in release with --nocapture"]
+fn tick_build_bench() {
+    use crate::kms::render::{
+        scene::{KeptVisibility, build::build_scene_with},
+        telemetry::BuildKind,
+    };
+    let (core, mut store, windows) = e16_like_fixture();
+    let outputs = [layout_at((0, 0, 2560u32, 1440u32))];
+    let sink = TestSink::new();
+    let elsewhere = std::collections::HashSet::new();
+    let input = core.input(&windows, &outputs);
+    let mut kept = KeptVisibility::default();
+    let (_, recorded) = build_scene_with(
+        &input,
+        &mut store,
+        0,
+        &sink,
+        None,
+        None,
+        None,
+        false,
+        Visibility::On,
+        &elsewhere,
+        Some(&mut kept),
+    );
+    assert_eq!(recorded, BuildKind::Full, "the first build walks");
+    let (_, replayed) = build_scene_with(
+        &input,
+        &mut store,
+        0,
+        &sink,
+        None,
+        None,
+        None,
+        false,
+        Visibility::On,
+        &elsewhere,
+        Some(&mut kept),
+    );
+    assert_eq!(replayed, BuildKind::Valid, "the second build replays");
+    let mut best_valid = f64::MAX;
+    let mut best_full = f64::MAX;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            let b = build_scene_with(
+                &input,
+                &mut store,
+                0,
+                &sink,
+                None,
+                None,
+                None,
+                false,
+                Visibility::On,
+                &elsewhere,
+                Some(&mut kept),
+            );
+            std::hint::black_box(&b);
+        }
+        best_valid = best_valid.min(start.elapsed().as_secs_f64() * 1e6 / 1000.0);
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            let b = build_scene_with(
+                &input,
+                &mut store,
+                0,
+                &sink,
+                None,
+                None,
+                None,
+                false,
+                Visibility::On,
+                &elsewhere,
+                None,
+            );
+            std::hint::black_box(&b);
+        }
+        best_full = best_full.min(start.elapsed().as_secs_f64() * 1e6 / 1000.0);
+    }
+    eprintln!("tick_build_bench: Valid: best of 5 runs = {best_valid:.1} µs/tick build");
+    eprintln!("tick_build_bench: Full: best of 5 runs = {best_full:.1} µs/tick build");
 }

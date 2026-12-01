@@ -139,6 +139,10 @@ fn inner_place_rects(
     }
 }
 
+/// Every store-side input read here must move
+/// `DrawableStore::topology_generation()` when it changes, or
+/// `KeptVisibility::matches` (scene.rs) keeps replaying a stale walk. Nothing
+/// enforces this mechanically.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide_node(
     host_xid: u32,
@@ -425,8 +429,6 @@ pub(super) fn decide_node(
         let source_id = layout_source_id.unwrap_or(id);
         let source = store.get(source_id);
         let source_view_null = source.is_none_or(|s| s.storage.image_view == vk::ImageView::null());
-        let source_view = source.map_or(vk::ImageView::null(), |s| s.storage.sample_view);
-        let source_extent = source.map_or(vk::Extent2D::default(), |s| s.storage.extent);
 
         // Audit #3 (2026-05-19) — emit-or-skip is governed by
         // "is this window's storage where paint actually lands?"
@@ -484,8 +486,6 @@ pub(super) fn decide_node(
             d_view_null: d.storage.image_view == vk::ImageView::null(),
             source_id,
             source_view_null,
-            source_view,
-            source_extent,
             has_own_redirected_target,
             paint_target_is_self,
             skip_reason,
@@ -1038,48 +1038,38 @@ pub(super) fn visit_window_subtree(
         //
         // `src` denominators: under `Off` the host window size, which is
         // what the pre-step-1 emitter divided by; under `On` the SAMPLED
-        // source's extent. They differ only for a redirected window whose
-        // backing is larger than its host geometry (the bordered extent
-        // carries the ring; #143 made `redirected_backing_can_fit` exact,
-        // so a resize no longer leaves an oversized backing behind),
-        // where the window's content sits at the backing's origin
-        // (`resolve_paint_target` routes with offset (0,0)) and dividing by
-        // the host size stretches it — the pre-step-1 behaviour, kept under
-        // `Off` only so the audit's reference stays comparable frame for
-        // frame.
-        let (denom_w, denom_h) = match mode {
-            Visibility::Off => (node.win_w, node.win_h),
-            Visibility::On => (
-                i32::try_from(s.source_extent.width).unwrap_or(i32::MAX),
-                i32::try_from(s.source_extent.height).unwrap_or(i32::MAX),
-            ),
+        // source's extent, read live by `emit_with_pieces`. They differ only
+        // for a redirected window whose backing is larger than its host
+        // geometry (the bordered extent carries the ring; #143 made
+        // `redirected_backing_can_fit` exact, so a resize no longer leaves an
+        // oversized backing behind), where the window's content sits at the
+        // backing's origin (`resolve_paint_target` routes with offset (0,0))
+        // and dividing by the host size stretches it — the pre-step-1
+        // behaviour, kept under `Off` only so the audit's reference stays
+        // comparable frame for frame.
+        // Identity is the host drawable, so a redirect swap is a resample
+        // rather than a replacement.
+        let participant = ParticipantId {
+            role: SceneRole::Window,
+            xid: host_xid,
+            generation: s.d_id.as_u64(),
         };
-        let out = emit_node(
+        let emitted = emit_node(
             sink,
             mode,
             if is_leaf { universe } else { &mine },
             &node.place,
             node.dx,
             node.dy,
-            denom_w,
-            denom_h,
-            s.source_view,
+            (node.win_w, node.win_h),
             under_cow_subtree,
             s.source_id,
+            participant,
             store,
             layout_w,
             layout_h,
         );
-        // Identity is the host drawable, so a redirect swap is a resample
-        // rather than a replacement.
-        emitted_presence = Some((
-            out,
-            ParticipantId {
-                role: SceneRole::Window,
-                xid: host_xid,
-                generation: s.d_id.as_u64(),
-            },
-        ));
+        emitted_presence = emitted.map(|out| (out, participant));
     }
 
     // Step 5: claim from the caller's universe. An opaque node takes its whole
