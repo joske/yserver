@@ -665,10 +665,10 @@ fn put_image_rop_wake_is_scheduled_by_its_own_damage() {
     f.finish();
 }
 
-const CW_BACK_PIXMAP: u32 = 0x1;
+pub(super) const CW_BACK_PIXMAP: u32 = 0x1;
 pub(super) const CW_BACK_PIXEL: u32 = 0x2;
-const CW_BORDER_PIXMAP: u32 = 0x4;
-const CW_BORDER_PIXEL: u32 = 0x8;
+pub(super) const CW_BORDER_PIXMAP: u32 = 0x4;
+pub(super) const CW_BORDER_PIXEL: u32 = 0x8;
 
 /// ChangeWindowAttributes with the value mask `mask` and its values in bit order.
 pub(super) fn change_window_attributes(

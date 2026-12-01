@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct WindowGeometry {
     pub x: i16,
     pub y: i16,
@@ -41,6 +41,45 @@ pub struct WindowGeometry {
     /// cursor arrives through `Backend::define_cursor`, which core
     /// calls for a CWA cursor change as well).
     pub cursor: Option<u32>,
+}
+
+impl WindowGeometry {
+    /// The fields the windows generation compares: the ones the scene walk
+    /// (`scene/walk.rs`, `scene/build.rs`) and the subwindow clip cache
+    /// (`portable/clip.rs`, `paint_target.rs`) read. A change to any other
+    /// field (background, border colour or tile, cursor) leaves the projection
+    /// equal and does not invalidate kept visibility.
+    pub fn tracked_geometry(&self) -> TrackedGeometry {
+        TrackedGeometry {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            mapped: self.mapped,
+            viewable: self.viewable,
+            parent: self.parent,
+            stack_rank: self.stack_rank,
+            border_width: self.border_width,
+        }
+    }
+}
+
+/// The part of a [`WindowGeometry`] that the windows generation tracks: the
+/// fields read by the scene walk and by the subwindow clip cache. Two
+/// projections are equal iff those fields are equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedGeometry {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    depth: u8,
+    mapped: bool,
+    viewable: bool,
+    parent: Option<u32>,
+    stack_rank: u64,
+    border_width: u16,
 }
 
 pub type WindowsMap = HashMap<u32, WindowGeometry>;

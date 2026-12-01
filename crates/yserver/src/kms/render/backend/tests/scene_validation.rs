@@ -5,8 +5,9 @@
 use super::{
     commit_identity::recording_scene::RecordingSceneFixture,
     paint_wake::{
-        CW_BACK_PIXEL, PaintIds, change_window_attributes, create_and_map, create_gc, put_image,
-        settle, store_id, two_output_paint_fixture,
+        CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BORDER_PIXEL, CW_BORDER_PIXMAP, PaintIds,
+        change_window_attributes, create_and_map, create_gc, put_image, settle, store_id,
+        two_output_paint_fixture,
     },
     *,
 };
@@ -23,6 +24,11 @@ const GC_PIXMAP: u32 = 0x0140_0242;
 const WINDOW: u32 = 0x0140_0243;
 const WINDOW_PLAIN: u32 = 0x0140_0244;
 const WINDOW_SHAPED: u32 = 0x0140_0245;
+const CURSOR: u32 = 0x0140_0246;
+const CURSOR_SOURCE: u32 = 0x0140_0247;
+const CHILD_1: u32 = 0x0140_0248;
+const CHILD_2: u32 = 0x0140_0249;
+const CW_CURSOR: u32 = 0x4000;
 
 fn u32s(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1402,85 +1408,111 @@ fn dead_source_walks_in_full_on_the_same_tick() {
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
 
-/// Plan 3: a rewrite of the background L already has (xterm's per-clear
-/// `ChangeWindowAttributes`) leaves the window map unchanged, so the next
-/// paint tick stays a valid tick.
+/// Create an InputOutput child of `parent` at (`x`, `y`), border width 0, and
+/// map it. The same request shape as [`create_plain_and_map`].
+fn create_child_and_map(
+    f: &mut RecordingSceneFixture,
+    xid: u32,
+    parent: u32,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+) {
+    let mut body = u32s(&[xid, parent]);
+    body.extend(x.to_le_bytes());
+    body.extend(y.to_le_bytes());
+    for v in [w, h, 0, 1] {
+        body.extend(v.to_le_bytes()); // width, height, border width, InputOutput
+    }
+    body.extend(u32s(&[0, 0])); // CopyFromParent, no value mask
+    dispatch_raw(&mut f.events.state, &mut f.events.backend, 1, 0, &body); // CreateWindow
+    map_window(f, xid);
+}
+
+/// CreateCursor of `CURSOR` from the depth-1 source `CURSOR_SOURCE`, with no
+/// mask and no colours. A cursor no window uses yet, so creating it moves no
+/// window state.
+fn create_cursor(f: &mut RecordingSceneFixture) {
+    create_pixmap(f, CURSOR_SOURCE, 1, 16, 16);
+    let mut body = u32s(&[CURSOR, CURSOR_SOURCE, 0]);
+    body.extend([0u8; 16]); // fore and back RGB, then the hotspot
+    dispatch_raw(&mut f.events.state, &mut f.events.backend, 93, 0, &body); // CreateCursor
+}
+
+/// DefineCursor on L: ChangeWindowAttributes with CWCursor (core windows.rs:1764).
+fn define_cursor_on_l(f: &mut RecordingSceneFixture, ids: &PaintIds) {
+    change_window_attributes(f, ids.l, CW_CURSOR, &[CURSOR]);
+}
+
+/// Plan 4, Task 1: a change to a window field that no reader of the windows
+/// generation reads (background, border colour or tile, cursor) leaves the next
+/// paint tick valid. Each row changes one such field on L, paints L, and ticks.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
-fn unchanged_attribute_rewrite_keeps_visibility_valid() {
+fn unread_window_fields_keep_visibility_valid() {
+    type Change = fn(&mut RecordingSceneFixture, &PaintIds);
+    let rows: [(&str, Change); 5] = [
+        ("CWBackPixel", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
+        }),
+        ("CWBackPixmap", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BACK_PIXMAP, &[ids.pixmap]);
+        }),
+        ("CWBorderPixel", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]);
+        }),
+        ("CWBorderPixmap", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]);
+        }),
+        ("DefineCursor", define_cursor_on_l),
+    ];
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
+    // The cursor is created and settled before the first measured tick, so no
+    // cursor work lands in one.
+    create_cursor(&mut f);
     settle(&mut f);
-    // `create_and_map` gives L CWBackPixel 0x0000_ff00.
-    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x0000_ff00]);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-    assert_valid_matches_fresh(&mut f);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (0, 1),
-        "rewriting an unchanged attribute leaves the next paint tick valid"
+    let mut failures = Vec::new();
+    for (name, change) in rows {
+        // Retire the previous row's flip, so this row's tick is the first to build.
+        settle(&mut f);
+        change(&mut f, &ids);
+        copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+        assert_valid_matches_fresh(&mut f);
+        let before = build_kinds(&f, 0);
+        tick(&mut f);
+        let after = build_kinds(&f, 0);
+        let delta = (after.0 - before.0, after.1 - before.1);
+        if delta != (0, 1) {
+            failures.push(format!(
+                "{name}: (full, valid) delta {delta:?}, expected (0, 1)"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unread fields invalidated visibility: {failures:?}"
     );
 }
 
-/// Plan 3: a real change walks in full, and a move followed by a no-op
-/// rewrite still walks in full. This pins the outcome only: the move's own
-/// dispatch already resolves the generation before the no-op, so it is not the
-/// witness for a snapshot refreshed per borrow. That mutation is pinned by
-/// `no_op_rewrite_does_not_hide_an_earlier_background_change`.
+/// Plan 4, review focus 1 witness: a change to a projected field (the stack
+/// rank of a child of L), followed by a later borrow that changes nothing
+/// (a no-op rewrite of L's background), must still walk in full. A snapshot
+/// refreshed on every mutable borrow hides the restack.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
-fn changed_attribute_then_move_walks_in_full() {
-    // (a) A real background change walks in full.
+fn projected_change_survives_a_later_borrow() {
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
+    create_child_and_map(&mut f, CHILD_1, ids.l, 0, 0, 40, 40);
+    create_child_and_map(&mut f, CHILD_2, ids.l, 60, 0, 40, 40);
     settle(&mut f);
-    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (1, 0),
-        "a changed background walks in full"
-    );
-
-    // (b) Move L, then a no-op rewrite of its current background. The move
-    // must still count, so the tick walks in full. The no-op value is the one
-    // L already has (0x0000_ff00), so only the move changed the map.
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    settle(&mut f);
-    move_window_x(&mut f, ids.l, 18);
+    restack_above(&mut f, CHILD_1); // stack_rank of CHILD_1 changes; nothing else
+    // L already has CWBackPixel 0x0000_ff00 (create_and_map): a no-op borrow.
     change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x0000_ff00]);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (1, 0),
-        "a move followed by a no-op rewrite still walks in full"
-    );
-}
-
-/// Plan 3, review focus 1 witness on the window map alone: a real background
-/// change followed by a no-op rewrite of the value it just set must still
-/// walk in full. A snapshot refreshed per borrow would hide the change.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn no_op_rewrite_does_not_hide_an_earlier_background_change() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    settle(&mut f);
-    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
-    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
     copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
     let before = build_kinds(&f, 0);
     tick(&mut f);
@@ -1488,6 +1520,6 @@ fn no_op_rewrite_does_not_hide_an_earlier_background_change() {
     assert_eq!(
         (after.0 - before.0, after.1 - before.1),
         (1, 0),
-        "a no-op rewrite after a real change walks in full"
+        "a restack followed by a no-op borrow still walks in full"
     );
 }

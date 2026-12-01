@@ -61,6 +61,7 @@ use crate::kms::cpu_types::Rectangle16;
 use ash::vk;
 use yserver_protocol::x11::ResourceId;
 
+use super::window_geometry::TrackedGeometry;
 pub(crate) use super::window_geometry::WindowGeometry;
 pub(super) use super::window_geometry::WindowsMap;
 
@@ -105,33 +106,50 @@ pub(crate) struct InputOnlyPointerHost {
     origin: (i16, i16),
 }
 
-/// [`WindowsMap`] with a generation that counts changes to its contents, so
-/// a clip or scene state computed from it can tell it is still current
-/// ([`KmsBackend::subwindow_mode_clip`], the scene's kept visibility).
+/// [`WindowsMap`] with a generation that counts changes to what its readers
+/// read, so a clip or scene state computed from it can tell it is still
+/// current ([`KmsBackend::subwindow_mode_clip`], the scene's kept visibility).
+///
+/// The generation tracks a [`TrackedGeometry`] per window, not the whole
+/// `WindowGeometry`: a change to a field no reader reads (background, border
+/// colour or tile, cursor) does not bump it.
 ///
 /// Every mutable borrow only marks the map possibly changed. The next
-/// [`TrackedWindows::generation`] read compares the map with a snapshot taken
-/// at the previous resolution and bumps only when they differ. Two reads
-/// return the same value iff every key and every `WindowGeometry` field is
-/// equal at both reads: a rewrite with the value a window already has
-/// (xterm's per-clear `ChangeWindowAttributes`) keeps the generation.
+/// [`TrackedWindows::generation`] read compares the projection of the map with
+/// a snapshot taken at the previous resolution and bumps only when they differ.
+/// Contract: two reads return the same value only if every key and every
+/// projected field is equal at both. The converse does not hold: a change and
+/// its reversal with a read in between (A, then B, then A) bumps twice and
+/// gives different values with equal contents.
 #[derive(Debug, Default)]
 pub(crate) struct TrackedWindows {
     map: WindowsMap,
-    /// The map as of the last resolution in [`TrackedWindows::generation`].
-    snapshot: RefCell<WindowsMap>,
+    /// The projection of `map` as of the last resolution in
+    /// [`TrackedWindows::generation`].
+    snapshot: RefCell<HashMap<u32, TrackedGeometry>>,
     /// Set by every mutable borrow; cleared by the next resolution.
     dirty: std::cell::Cell<bool>,
     generation: std::cell::Cell<u64>,
+}
+
+/// Replace `snapshot` with the projection of `map`, reusing its allocation.
+fn refresh_projection(snapshot: &mut HashMap<u32, TrackedGeometry>, map: &WindowsMap) {
+    snapshot.clear();
+    snapshot.extend(map.iter().map(|(xid, g)| (*xid, g.tracked_geometry())));
 }
 
 impl TrackedWindows {
     pub(crate) fn generation(&self) -> u64 {
         if self.dirty.replace(false) {
             let mut snapshot = self.snapshot.borrow_mut();
-            if *snapshot != self.map {
+            let unchanged = snapshot.len() == self.map.len()
+                && self
+                    .map
+                    .iter()
+                    .all(|(xid, g)| snapshot.get(xid) == Some(&g.tracked_geometry()));
+            if !unchanged {
                 self.generation.set(self.generation.get().wrapping_add(1));
-                snapshot.clone_from(&self.map);
+                refresh_projection(&mut snapshot, &self.map);
             }
         }
         self.generation.get()
