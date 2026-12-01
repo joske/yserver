@@ -666,12 +666,17 @@ fn put_image_rop_wake_is_scheduled_by_its_own_damage() {
 }
 
 const CW_BACK_PIXMAP: u32 = 0x1;
-const CW_BACK_PIXEL: u32 = 0x2;
+pub(super) const CW_BACK_PIXEL: u32 = 0x2;
 const CW_BORDER_PIXMAP: u32 = 0x4;
 const CW_BORDER_PIXEL: u32 = 0x8;
 
 /// ChangeWindowAttributes with the value mask `mask` and its values in bit order.
-fn change_window_attributes(f: &mut RecordingSceneFixture, xid: u32, mask: u32, values: &[u32]) {
+pub(super) fn change_window_attributes(
+    f: &mut RecordingSceneFixture,
+    xid: u32,
+    mask: u32,
+    values: &[u32],
+) {
     let mut body = u32s(&[xid, mask]);
     body.extend(u32s(values));
     dispatch_raw(&mut f.events.state, &mut f.events.backend, 2, 0, &body); // ChangeWindowAttributes

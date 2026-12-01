@@ -133,7 +133,9 @@ pub struct SceneInput<'a> {
     /// stream owns cursor visibility policy.
     pub hw_cursor_suppressed: &'a [bool],
     /// The generation of the window tree (`TrackedWindows::generation`):
-    /// bumped by every mutable borrow of it.
+    /// bumped when the window map's contents change, not by a borrow that
+    /// rewrites them unchanged. Two reads are equal iff every key and every
+    /// `WindowGeometry` field is equal at both.
     pub windows_generation: u64,
     /// The backend's SHAPE generation: bumped by every shape write.
     pub shape_generation: u64,

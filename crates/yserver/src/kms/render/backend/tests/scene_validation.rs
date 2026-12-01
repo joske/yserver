@@ -5,7 +5,8 @@
 use super::{
     commit_identity::recording_scene::RecordingSceneFixture,
     paint_wake::{
-        PaintIds, create_and_map, create_gc, put_image, settle, store_id, two_output_paint_fixture,
+        CW_BACK_PIXEL, PaintIds, change_window_attributes, create_and_map, create_gc, put_image,
+        settle, store_id, two_output_paint_fixture,
     },
     *,
 };
@@ -1399,4 +1400,91 @@ fn dead_source_walks_in_full_on_the_same_tick() {
     );
     settle(&mut f);
     assert!(!f.events.backend.store.has_pending_presentation_damage());
+}
+
+/// Plan 3: a rewrite of the background L already has (xterm's per-clear
+/// `ChangeWindowAttributes`) leaves the window map unchanged, so the next
+/// paint tick stays a valid tick.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn unchanged_attribute_rewrite_keeps_visibility_valid() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    // `create_and_map` gives L CWBackPixel 0x0000_ff00.
+    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x0000_ff00]);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    assert_valid_matches_fresh(&mut f);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "rewriting an unchanged attribute leaves the next paint tick valid"
+    );
+}
+
+/// Plan 3: a real change walks in full, and a later no-op must not hide an
+/// earlier real change (a move) from the next read.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn changed_attribute_then_move_walks_in_full() {
+    // (a) A real background change walks in full.
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 0),
+        "a changed background walks in full"
+    );
+
+    // (b) Move L, then a no-op rewrite of its current background. The move
+    // must still count, so the tick walks in full. The no-op value is the one
+    // L already has (0x0000_ff00), so only the move changed the map.
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    move_window_x(&mut f, ids.l, 18);
+    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x0000_ff00]);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 0),
+        "a move followed by a no-op rewrite still walks in full"
+    );
+}
+
+/// Plan 3, review focus 1 witness on the window map alone: a real background
+/// change followed by a no-op rewrite of the value it just set must still
+/// walk in full. A snapshot refreshed per borrow would hide the change.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn no_op_rewrite_does_not_hide_an_earlier_background_change() {
+    let Some((mut f, ids)) = two_output_paint_fixture() else {
+        return;
+    };
+    settle(&mut f);
+    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
+    change_window_attributes(&mut f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+    let before = build_kinds(&f, 0);
+    tick(&mut f);
+    let after = build_kinds(&f, 0);
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (1, 0),
+        "a no-op rewrite after a real change walks in full"
+    );
 }

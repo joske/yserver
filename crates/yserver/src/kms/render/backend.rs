@@ -105,17 +105,36 @@ pub(crate) struct InputOnlyPointerHost {
     origin: (i16, i16),
 }
 
-/// [`WindowsMap`] counting its mutable borrows, so a clip computed from
-/// it can tell it is still current ([`KmsBackend::subwindow_mode_clip`]).
+/// [`WindowsMap`] with a generation that counts changes to its contents, so
+/// a clip or scene state computed from it can tell it is still current
+/// ([`KmsBackend::subwindow_mode_clip`], the scene's kept visibility).
+///
+/// Every mutable borrow only marks the map possibly changed. The next
+/// [`TrackedWindows::generation`] read compares the map with a snapshot taken
+/// at the previous resolution and bumps only when they differ. Two reads
+/// return the same value iff every key and every `WindowGeometry` field is
+/// equal at both reads: a rewrite with the value a window already has
+/// (xterm's per-clear `ChangeWindowAttributes`) keeps the generation.
 #[derive(Debug, Default)]
 pub(crate) struct TrackedWindows {
     map: WindowsMap,
-    generation: u64,
+    /// The map as of the last resolution in [`TrackedWindows::generation`].
+    snapshot: RefCell<WindowsMap>,
+    /// Set by every mutable borrow; cleared by the next resolution.
+    dirty: std::cell::Cell<bool>,
+    generation: std::cell::Cell<u64>,
 }
 
 impl TrackedWindows {
     pub(crate) fn generation(&self) -> u64 {
-        self.generation
+        if self.dirty.replace(false) {
+            let mut snapshot = self.snapshot.borrow_mut();
+            if *snapshot != self.map {
+                self.generation.set(self.generation.get().wrapping_add(1));
+                snapshot.clone_from(&self.map);
+            }
+        }
+        self.generation.get()
     }
 }
 
@@ -136,7 +155,7 @@ impl<'a> IntoIterator for &'a TrackedWindows {
 
 impl std::ops::DerefMut for TrackedWindows {
     fn deref_mut(&mut self) -> &mut WindowsMap {
-        self.generation = self.generation.wrapping_add(1);
+        self.dirty.set(true);
         &mut self.map
     }
 }
