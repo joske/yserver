@@ -2378,6 +2378,26 @@ const P26_OWNER_ALLOWED: Row = Row {
     ..P26_OWNER_DENIED
 };
 
+fn setup_p26_foreign_rejects(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, A, FOCUS, &[xi1_slave_press()]);
+    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
+    xi1_grab_device(f, A, ROOT, true);
+}
+
+/// O denied on C, F allowed on C: F's copy rejects the walk, so O does not
+/// reach its own selector on P: it gets the event at G.
+const P26_FOREIGN_REJECTS: Row = Row {
+    name: "p26_xi1_grab_foreign_copy_rejects_the_walk",
+    setup: setup_p26_foreign_rejects,
+    allow: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+        calls: &[(A, XI1_PRESS_CALL, CHILD)],
+    },
+    ..P26_OWNER_DENIED
+};
+
 /// Slave origin, XI1 `GrabDevice` by A on G (the root). With `owner_events`
 /// and A's own copy on C allowed A gets it at C and the foreign selector B is
 /// not asked. With A denied, B (allowed) sends the event to G: A gets one fresh
@@ -2391,7 +2411,12 @@ fn p26_xi1_grab() {
     check_row(&P26_OWNER_DENIED);
     check_row(&P26_OWNER_ALLOWED);
     check_row(&P26_NO_OWNER_EVENTS);
-    for row in [&P26_OWNER_DENIED, &P26_NO_OWNER_EVENTS] {
+    check_row(&P26_FOREIGN_REJECTS);
+    for row in [
+        &P26_OWNER_DENIED,
+        &P26_NO_OWNER_EVENTS,
+        &P26_FOREIGN_REJECTS,
+    ] {
         assert_eq!(run(row, Some(row.deny)).grab, vec![xi1_grab_fact(ROOT)]);
     }
 }
@@ -2446,6 +2471,45 @@ fn collect_frames(f: &mut NotifyFixture, frames: &mut Vec<(u32, Kind, u32)>) {
             }
         }
     }
+}
+
+fn setup_p27_later_window(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, A, FOCUS, &[xi1_slave_press()]);
+    grab_keyboard_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
+}
+
+/// B's foreign XI1 copy on C is denied, A's own is on P. Allow-all: B's copy
+/// rejects the walk, A gets the XI2 grab-window copy. Denied: the route reaches
+/// A's selector on P and the router writes it there, though a selection-only
+/// walk would stop at B's selector on C and give A nothing. Mutation: the
+/// router walks the selectors again without the memo.
+const P27_LATER_WINDOW: Row = Row {
+    name: "p27_xi1_slave_grab_filter_writes_at_the_route_window",
+    setup: setup_p27_later_window,
+    drive: press(XTEST_SLAVE),
+    deny: &[(B, XI1_PRESS_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: A,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(B, XI1_PRESS_CALL, CHILD), (A, CallKind::Xi2, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+        calls: &[(B, XI1_PRESS_CALL, CHILD), (A, XI1_PRESS_CALL, FOCUS)],
+    },
+};
+
+#[test]
+fn p27_xi1_slave_grab_filter_writes_at_the_route_window() {
+    check_row(&P27_LATER_WINDOW);
 }
 
 /// What the thaw replay of p28 left: Receive calls and frames per client.
