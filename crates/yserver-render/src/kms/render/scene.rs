@@ -134,7 +134,7 @@ pub struct SceneInput<'a> {
     pub hw_cursor_suppressed: &'a [bool],
     /// The generation of the window tree (`TrackedWindows::generation`),
     /// which tracks each window's `TrackedGeometry` projection: the fields the
-    /// walk reads. Two reads that return the same value have every key and
+    /// walk or the subwindow clip cache reads. Two reads that return the same value have every key and
     /// every projected field equal at both; the converse does not hold. A
     /// change to an unread field (background, border colour, cursor) does not
     /// bump it.

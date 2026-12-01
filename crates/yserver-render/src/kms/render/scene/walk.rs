@@ -139,6 +139,10 @@ fn inner_place_rects(
     }
 }
 
+/// Every store-side input read here must move
+/// `DrawableStore::topology_generation()` when it changes, or
+/// `KeptVisibility::matches` (scene.rs) keeps replaying a stale walk. Nothing
+/// enforces this mechanically.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide_node(
     host_xid: u32,
