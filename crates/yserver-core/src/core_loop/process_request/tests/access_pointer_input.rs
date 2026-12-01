@@ -38,21 +38,30 @@ const fn press(origin: InputOrigin) -> Drive {
     }
 }
 
-/// A move from the pointer's place to (125, 125), still over C.
+/// The root position of the motion rows: still over C.
+const MOTION_TO: (i16, i16) = (125, 125);
+
+/// A move from the pointer's place to `MOTION_TO`.
 const fn motion(origin: InputOrigin) -> Drive {
     Drive::Pointer {
         origin,
         kind: PointerEventKind::MotionNotify,
         button: 0,
-        to: (125, 125),
+        to: MOTION_TO,
         delta: (5, 5),
     }
 }
 
-/// The event P (FOCUS) gives a copy of the pointer at root (120, 120).
-const P_EVENT: (i16, i16) = (20, 20);
-/// The event C (CHILD) gives a copy of the pointer at root (120, 120).
-const C_EVENT: (i16, i16) = (10, 10);
+/// The root origins of P (FOCUS) and C (CHILD) in the tree.
+const P_ORIGIN: (i16, i16) = (100, 100);
+const C_ORIGIN: (i16, i16) = (110, 110);
+
+/// The event P gives a copy of the pointer at the press position (`POINTER`).
+const P_EVENT: (i16, i16) = (POINTER.0 - P_ORIGIN.0, POINTER.1 - P_ORIGIN.1);
+/// The event C gives a copy of the pointer at the press position (`POINTER`).
+const C_EVENT: (i16, i16) = (POINTER.0 - C_ORIGIN.0, POINTER.1 - C_ORIGIN.1);
+/// The event P gives a copy of the pointer at the motion target (`MOTION_TO`).
+const MOTION_EVENT_AT_P: (i16, i16) = (MOTION_TO.0 - P_ORIGIN.0, MOTION_TO.1 - P_ORIGIN.1);
 
 /// Registers a physical pointer source with the XI registry.
 fn register_physical_pointer(state: &mut ServerState) {
@@ -288,7 +297,7 @@ const P4_DENIED: Row = Row {
         client: A,
         window: FOCUS,
         child: CHILD,
-        event: P_EVENT,
+        event: MOTION_EVENT_AT_P,
     }],
     allow: Expect {
         frames: &[
@@ -467,7 +476,7 @@ const P5C_DENIED: Row = Row {
         client: A,
         window: FOCUS,
         child: CHILD,
-        event: P_EVENT,
+        event: MOTION_EVENT_AT_P,
     }],
     allow: Expect {
         frames: &[
