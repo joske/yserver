@@ -549,7 +549,7 @@ fn deliver_routed_key_with_master_status(
                 grab.via_xi2,
                 device_id,
                 synthetic_repeat,
-                true,
+                OwnerWrite::FreshCheck,
             );
             merge_dropped(
                 &mut dropped,
@@ -615,8 +615,6 @@ fn deliver_routed_key_with_master_status(
             } else {
                 None
             };
-            // A natural target was already decided by `key_grabbed_natural_target`
-            // (unchecked write). The grab-window copy is a fresh check.
             let mut dropped = if let Some(target) = natural {
                 deliver_key_to_grab_owner(
                     state,
@@ -626,7 +624,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
-                    false,
+                    OwnerWrite::Decided,
                 )
             } else {
                 deliver_key_to_grab_owner(
@@ -637,7 +635,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
-                    true,
+                    OwnerWrite::FreshCheck,
                 )
             };
             // XI1 leg runs under grabs too — the router handles its
@@ -918,6 +916,41 @@ fn write_key_copies(
     dropped
 }
 
+/// How the grab owner's copy is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerWrite {
+    /// The natural target: `key_grabbed_natural_target` already asked Receive
+    /// for this copy at this window. The write does not ask again.
+    Decided,
+    /// A fresh write at the grab window (owner_events false, the activating
+    /// press, the fallback, the slave exact grab): Receive is asked here.
+    FreshCheck,
+}
+
+/// Writes the owner's copy through `write`'s policy. The encoder is shared.
+fn fanout_to_grab_owner<F>(
+    state: &mut ServerState,
+    owner: ClientId,
+    grab_window: ResourceId,
+    description: EventDescription,
+    write: OwnerWrite,
+    encode: F,
+) -> Vec<ClientId>
+where
+    F: Fn(&mut Vec<u8>, SequenceNumber, ClientByteOrder),
+{
+    match write {
+        OwnerWrite::Decided => fanout_event_to_clients(state, &[owner], encode),
+        OwnerWrite::FreshCheck => fanout_event_to_clients_with_receive(
+            state,
+            &[owner],
+            EventSubject::Window(grab_window),
+            &EventBatch::new(&[description]),
+            encode,
+        ),
+    }
+}
+
 /// Deliver a key event to the grab owner client, addressed to the
 /// grab window. When a passive (or explicit) keyboard grab is active,
 /// X11 delivers to the *grab owner* using the grab's event mask, not
@@ -940,7 +973,6 @@ fn write_key_copies(
 ///   state — observed as "can't type in the Cinnamon keyring dialog"
 ///   (x11trace: keycode delivered as both core KeyPress and XI2
 ///   XI_KeyPress to the same window).
-#[allow(clippy::too_many_arguments)]
 fn deliver_key_to_grab_owner(
     state: &mut ServerState,
     event: &HostKeyEvent,
@@ -949,63 +981,54 @@ fn deliver_key_to_grab_owner(
     via_xi2: bool,
     device_id: u16,
     synthetic_repeat: bool,
-    checked: bool,
+    write: OwnerWrite,
 ) -> Vec<ClientId> {
     if grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat) {
         return Vec::new();
     }
     let fields = key_window_fields(state, event, grab_window);
-    let subject = EventSubject::Window(grab_window);
     let description = grab_owner_description(event, via_xi2);
-    // `checked` is false only for a natural target whose owner copy
-    // `key_grabbed_natural_target` already decided: the write then skips Receive.
     if via_xi2 {
         let source_id =
             resolve_key_xi_source(state, event.origin).map_or(device_id, |source| source.sourceid);
-        let encode = |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
-            encode_key_xi2_for_device(
-                buf,
-                order,
-                seq,
-                event,
-                fields,
-                device_id,
-                source_id,
-                synthetic_repeat,
-            );
-        };
-        if checked {
-            fanout_event_to_clients_with_receive(
-                state,
-                &[owner],
-                subject,
-                &EventBatch::new(&[description]),
-                encode,
-            )
-        } else {
-            fanout_event_to_clients(state, &[owner], encode)
-        }
+        fanout_to_grab_owner(
+            state,
+            owner,
+            grab_window,
+            description,
+            write,
+            |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+                encode_key_xi2_for_device(
+                    buf,
+                    order,
+                    seq,
+                    event,
+                    fields,
+                    device_id,
+                    source_id,
+                    synthetic_repeat,
+                );
+            },
+        )
     } else {
-        let encode = |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
-            x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
-        };
-        if checked {
-            fanout_event_to_clients_with_receive(
-                state,
-                &[owner],
-                subject,
-                &EventBatch::new(&[description]),
-                encode,
-            )
-        } else {
-            fanout_event_to_clients(state, &[owner], encode)
-        }
+        fanout_to_grab_owner(
+            state,
+            owner,
+            grab_window,
+            description,
+            write,
+            |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+                x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
+            },
+        )
     }
 }
 
 /// The grab owner's copy is not written: a synthetic XI2 release, or a
-/// synthetic core release to a detectable-repeat owner (Xorg suppresses the
-/// same copies, dix/events.c). The suppressed copy is never asked of Receive.
+/// synthetic core release to a detectable-repeat owner. The core case follows
+/// Xorg's fake repeat release, which only clients without detectable
+/// autorepeat get (dix/events.c:2102-2116); the XI2 case is a yserver rule.
+/// The suppressed copy is never asked of Receive.
 fn grab_owner_copy_suppressed(
     state: &ServerState,
     event: &HostKeyEvent,
@@ -1063,12 +1086,14 @@ fn foreign_selection_rejects(
     synthetic_repeat: bool,
 ) -> bool {
     let subject = EventSubject::Window(window);
+    // Every foreign client is evaluated, with no short-circuit: the set of
+    // Receive calls must not depend on the iteration order of `state.clients`.
     state
         .clients
         .keys()
         .map(|id| ClientId(*id))
         .filter(|client| *client != owner)
-        .any(|client| {
+        .map(|client| {
             client_key_plan(
                 state,
                 event,
@@ -1083,6 +1108,7 @@ fn foreign_selection_rejects(
             )
             .stops
         })
+        .fold(false, |rejects, stops| rejects | stops)
 }
 
 fn xi2_evtype_for(event: &HostKeyEvent) -> u16 {

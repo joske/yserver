@@ -1384,6 +1384,80 @@ const K13_DETECTABLE_CORE_RELEASE_SUPPRESSED: Row = Row {
     moved: &[],
 };
 
+/// A grabs with owner_events on the root. A, B and SEND_CLIENT select core
+/// press on CHILD. A is denied there; B and SEND_CLIENT are allowed. Every
+/// foreign selector is asked, and A falls back to the root grab window.
+fn setup_k9b(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, B, CHILD, KEY_PRESS);
+    select_core(f, SEND_CLIENT, CHILD, KEY_PRESS);
+}
+
+const K9B_EVERY_FOREIGN_SELECTOR_IS_CHECKED: Row = Row {
+    name: "k9b_every_foreign_selector_is_checked",
+    setup: setup_k9b,
+    drive: Drive::Entry {
+        origin: InputOrigin::NestedHost,
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[(A, Kind::Core, CHILD)],
+        calls: &[(A, CallKind::Core, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[
+            (A, CallKind::Core, CHILD),
+            (B, CallKind::Core, CHILD),
+            (SEND_CLIENT, CallKind::Core, CHILD),
+            (A, CallKind::Core, ROOT),
+        ],
+    },
+    moved: &[Moved {
+        client: A,
+        window: ROOT,
+        child: FOCUS,
+        event: (120, 120),
+    }],
+};
+
+/// A grabs with owner_events on the root and has detectable repeat. A selects
+/// core release on CHILD and B selects core release on FOCUS. A's synthetic
+/// release is suppressed in the grab's protocol, so A qualifies at CHILD with
+/// no Receive call, the walk stops there, and nothing is written. The denial
+/// of A at CHILD changes nothing, because no copy is checked.
+fn setup_k13_natural(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    set_detectable_repeat(f, A);
+    select_core(f, A, CHILD, KEY_RELEASE);
+    select_core(f, B, FOCUS, KEY_RELEASE);
+}
+
+const K13_SUPPRESSED_OWNER_QUALIFIES_ON_THE_NATURAL_WALK: Row = Row {
+    name: "k13_suppressed_owner_qualifies_on_the_natural_walk",
+    setup: setup_k13_natural,
+    drive: Drive::After {
+        origin: InputOrigin::NestedHost,
+        pressed: false,
+        master: true,
+        synthetic: true,
+    },
+    deny: &[(A, CallKind::Core, CHILD)],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    moved: &[],
+};
+
 #[test]
 fn k1_denied_pointer_window_selector_advances_the_focus_walk() {
     check_row(&K1);
@@ -1482,6 +1556,14 @@ fn k10_suppressed_foreign_selector_still_rejects() {
 #[test]
 fn k11_denied_grab_window_copy_is_delivered() {
     check_row(&K11_GRAB_WINDOW_DENIAL_DELIVERS);
+    let denied = run(
+        &K11_GRAB_WINDOW_DENIAL_DELIVERS,
+        Some(K11_GRAB_WINDOW_DENIAL_DELIVERS.deny),
+    );
+    assert!(
+        matches!(denied.grab, GrabState { active: true, .. }),
+        "the denied grab-window copy leaves the keyboard grab active"
+    );
 }
 
 #[test]
@@ -1509,4 +1591,14 @@ fn k13_synthetic_xi2_release_to_a_grab_owner_is_suppressed() {
 #[test]
 fn k13_synthetic_detectable_core_release_to_a_grab_owner_is_suppressed() {
     check_row(&K13_DETECTABLE_CORE_RELEASE_SUPPRESSED);
+}
+
+#[test]
+fn k9b_every_foreign_selector_is_checked() {
+    check_row(&K9B_EVERY_FOREIGN_SELECTOR_IS_CHECKED);
+}
+
+#[test]
+fn k13_suppressed_owner_qualifies_on_the_natural_walk() {
+    check_row(&K13_SUPPRESSED_OWNER_QUALIFIES_ON_THE_NATURAL_WALK);
 }
