@@ -188,39 +188,6 @@ fn nothing_pending_skip_did_not_walk() {
     assert!(TickOutcome::Composed.walked());
 }
 
-/// Each input of the pre-walk predicate alone forces a walk; with none set
-/// the tick may skip before walking. The dormant-only case is the one the
-/// predicate exists for: `has_pending_presentation_damage` already
-/// excludes dormant drawables, so it arrives here as `false`.
-#[test]
-fn walk_needed_for_each_input_alone_and_not_otherwise() {
-    assert!(walk_needed(false, false, false, false, false, false).is_none());
-    assert!(
-        walk_needed(true, false, false, false, false, false).is_some(),
-        "structure dirty"
-    );
-    assert!(
-        walk_needed(false, true, false, false, false, false).is_some(),
-        "armed damage"
-    );
-    assert!(
-        walk_needed(false, false, true, false, false, false).is_some(),
-        "first frame"
-    );
-    assert!(
-        walk_needed(false, false, false, true, false, false).is_some(),
-        "owed repaint"
-    );
-    assert!(
-        walk_needed(false, false, false, false, true, false).is_some(),
-        "structure rects"
-    );
-    assert!(
-        walk_needed(false, false, false, false, false, true).is_some(),
-        "audit armed"
-    );
-}
-
 /// Over all 64 input combinations the predicate reports the first true input
 /// in its order (structure, presentation, first frame, owed, pending
 /// structure, audit), or `None` when none is set.

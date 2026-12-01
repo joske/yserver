@@ -44,7 +44,7 @@ const O: u32 = 0x0140_0204;
 const GC_O: u32 = 0x0140_0214;
 const ROOT_DEPTH: u8 = 24;
 
-fn u32s(values: &[u32]) -> Vec<u8> {
+pub(super) fn u32s(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -276,12 +276,22 @@ fn fixture_settles_with_nothing_pending() {
     f.finish();
 }
 
-fn copy_area(f: &mut RecordingSceneFixture, src: u32, dst: u32, gc: u32, w: u16, h: u16) {
+/// CopyArea of `src` into `dst` at (`dst_x`, `dst_y`), `w`x`h`, from the origin of `src`.
+pub(super) fn copy_area_at(
+    f: &mut RecordingSceneFixture,
+    src: u32,
+    dst: u32,
+    gc: u32,
+    dst_x: i16,
+    dst_y: i16,
+    w: u16,
+    h: u16,
+) {
     let mut body = u32s(&[src, dst, gc]);
     body.extend(0i16.to_le_bytes()); // source x
     body.extend(0i16.to_le_bytes()); // source y
-    body.extend(0i16.to_le_bytes()); // destination x
-    body.extend(0i16.to_le_bytes()); // destination y
+    body.extend(dst_x.to_le_bytes());
+    body.extend(dst_y.to_le_bytes());
     body.extend(w.to_le_bytes());
     body.extend(h.to_le_bytes());
     dispatch_raw(&mut f.events.state, &mut f.events.backend, 62, 0, &body); // CopyArea
@@ -320,7 +330,7 @@ fn set_clip(f: &mut RecordingSceneFixture, gc: u32, x: i16, y: i16, w: u16, h: u
 }
 
 /// One scheduled tick, with the GPU work it submitted waited for.
-fn tick(f: &mut RecordingSceneFixture) {
+pub(super) fn tick(f: &mut RecordingSceneFixture) {
     Backend::maybe_composite(&mut f.events.backend).expect("paint tick");
     f.events.wait_for_submitted_gpu_work();
 }
@@ -340,61 +350,20 @@ fn copy_area_on_one_output_builds_only_that_output() {
         return;
     };
     assert_no_flip_pending(&f);
-    copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
+    let presentation_before = build_cause(&f, 0, WalkCause::Presentation);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(built, [1, 0], "a CopyArea into L builds only output 0");
-    settle(&mut f);
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "the paint's presentation damage is acked once the flip retires"
-    );
-    f.finish();
-}
-
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn put_image_on_one_output_builds_only_that_output() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_clip(&mut f, ids.gc_r, 0, 0, 50, 50);
-    assert_no_flip_pending(&f);
-    put_image(&mut f, ids.r, ids.gc_r, 50, 50, 0, 0);
-    let built = builds_per_output(&mut f, tick);
-    assert_eq!(
-        built,
-        [0, 1],
-        "a clipped PutImage into R builds only output 1"
-    );
-    settle(&mut f);
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "the PutImage's presentation damage is acked once the flip retires"
-    );
-    f.finish();
-}
-
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn paint_build_is_counted_as_presentation() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    let before: Vec<u64> = (0..2)
-        .map(|o| CAUSES.iter().map(|&c| build_cause(&f, o, c)).sum())
-        .collect();
-    let presentation_before = build_cause(&f, 0, WalkCause::Presentation);
-    assert_no_flip_pending(&f);
-    copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
-    tick(&mut f);
     assert_eq!(
         build_cause(&f, 0, WalkCause::Presentation),
         presentation_before + 1,
         "the paint's build on output 0 is a presentation build"
     );
-    let after1: u64 = CAUSES.iter().map(|&c| build_cause(&f, 1, c)).sum();
-    assert_eq!(after1, before[1], "output 1 is not built by a paint into L");
     settle(&mut f);
+    assert!(
+        !f.events.backend.store.has_pending_presentation_damage(),
+        "the paint's presentation damage is acked once the flip retires"
+    );
     f.finish();
 }
 
@@ -406,7 +375,7 @@ fn paint_on_a_spanning_window_ticks_both_outputs() {
     };
     // S spans x=800; this paint lands on its output-0 half only.
     assert_no_flip_pending(&f);
-    copy_area(&mut f, ids.pixmap, ids.s, ids.gc_s, 50, 50);
+    copy_area_at(&mut f, ids.pixmap, ids.s, ids.gc_s, 0, 0, 50, 50);
     let built = builds_per_output(&mut f, tick);
     assert_eq!(
         built,
@@ -486,7 +455,7 @@ fn audit_paint_still_raises_structure() {
         !f.events.backend.scene.scene_structure_dirty,
         "the scene is structurally clean before the paint"
     );
-    copy_area(&mut f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
+    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50);
     assert!(
         f.events.backend.scene.scene_structure_dirty,
         "with the damage audit on, a paint still raises the structure flag"
@@ -546,123 +515,186 @@ fn assert_no_flip_pending(f: &RecordingSceneFixture) {
     );
 }
 
-/// Settles the fixture, then checks that `paint` alone makes the scene want a
-/// compose: the structure flag is clear and nothing else is pending before it,
-/// and the paint's own damage is what makes the compose wanted. The paint must
-/// then compose and leave no presentation damage stranded.
-fn assert_paint_alone_wants_compose(
-    f: &mut RecordingSceneFixture,
-    paint: impl FnOnce(&mut RecordingSceneFixture),
-) {
-    settle(f);
-    assert!(
-        !f.events.backend.scene.scene_structure_dirty,
-        "the scene is structurally clean before the paint"
-    );
-    assert!(
-        !f.events.backend.for_tests_scene_wants_compose(),
-        "nothing wants a compose before the paint"
-    );
-    paint(f);
-    assert!(
-        !f.events.backend.scene.scene_structure_dirty,
-        "the paint does not raise the structure flag (audit off)"
-    );
-    assert!(
-        f.events.backend.for_tests_scene_wants_compose(),
-        "the paint's own presentation damage wants a compose"
-    );
-    settle(f);
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "the paint's damage is composed and acked"
-    );
+/// One paint site (#388 plan 1). `setup` runs on a fresh fixture, before the
+/// first settle; `paint` is the request under test; `builds` is what the tick
+/// after the paint must build, per output (a paint builds only the outputs it
+/// lands on); `wakes` says whether the paint must want a compose.
+struct PaintSite {
+    site: &'static str,
+    setup: fn(&mut RecordingSceneFixture, &PaintIds),
+    paint: fn(&mut RecordingSceneFixture, &PaintIds),
+    builds: [u64; 2],
+    wakes: bool,
 }
 
-/// `:1881`. Producer: `fill_copy.rs` `masked_copy_area`, `store.damage(dst, dst_rect)`.
+/// One row per paint site. Each row runs on a fresh fixture, because the setups
+/// change GC state. Its paint must wake the scene by its own damage alone (the
+/// structure flag stays clear), the tick after it must build exactly `builds`,
+/// and the presentation damage is acked once the flip retires. A row with
+/// `wakes: false` must leave the scene asleep and strand nothing.
+/// Producers: `fill_copy.rs` (masked blit, copy, solid fill, tiled fill),
+/// `put_get.rs` (PutImage, CPU ROP runs), `readback.rs:120` (root scanout),
+/// `windows.rs` (border ring and tile, root background pixel and pixmap).
 #[test]
 #[ignore = "needs live Vulkan ICD"]
-fn copy_masked_blit_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_clip_mask_pixmap(&mut f, ids.gc_l);
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        copy_area(f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
-    });
-    f.finish();
-}
-
-/// `:1990`, CPU runs (a non-Copy function is never GPU-fast). Producer:
-/// `put_get.rs` engine `put_image` (reached via `copy_area_rop_cpu`),
-/// `store.damage(target, dst_rect)`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn copy_pixmap_clip_runs_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_clip_mask_pixmap(&mut f, ids.gc_l);
-    set_gc_function(&mut f, ids.gc_l, 6); // GXxor: masked blit ineligible
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        copy_area(f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
-    });
-    f.finish();
-}
-
-/// `:2046`. Producer: `put_get.rs` engine `put_image` via `copy_area_rop_cpu`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn copy_cpu_rop_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_gc_function(&mut f, ids.gc_l, 6); // GXxor, no clip
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        copy_area(f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
-    });
-    f.finish();
-}
-
-/// `:2123`. Producer: `fill_copy.rs` `copy_area`, `store.damage(dst, dst_rect)`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn copy_plain_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        copy_area(f, ids.pixmap, ids.l, ids.gc_l, 50, 50);
-    });
-    f.finish();
-}
-
-/// `:2417`. Producer: `put_get.rs` engine `put_image` via `put_image_rop_cpu`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn put_image_clipped_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_clip(&mut f, ids.gc_r, 0, 0, 50, 50);
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0);
-    });
-    f.finish();
-}
-
-/// `:2438`. Producer: `put_get.rs` engine `put_image` via `put_image_rop_cpu`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn put_image_rop_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    set_gc_function(&mut f, ids.gc_r, 6); // GXxor, no clip
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0);
-    });
-    f.finish();
+fn each_paint_site_is_scheduled_by_its_own_damage() {
+    let sites = [
+        // `:1881`, the masked blit (clip-mask pixmap, depth-24 destination).
+        PaintSite {
+            site: "masked blit (:1881)",
+            setup: |f, ids| set_clip_mask_pixmap(f, ids.gc_l),
+            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `:1990`, the pixmap-clip runs: GXxor makes the masked blit ineligible.
+        PaintSite {
+            site: "pixmap clip runs (:1990)",
+            setup: |f, ids| {
+                set_clip_mask_pixmap(f, ids.gc_l);
+                set_gc_function(f, ids.gc_l, 6);
+            },
+            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `:2046`, the CPU ROP run (a non-Copy function is never GPU-fast).
+        PaintSite {
+            site: "CPU ROP (:2046)",
+            setup: |f, ids| set_gc_function(f, ids.gc_l, 6),
+            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `:2123`, the plain copy.
+        PaintSite {
+            site: "plain copy (:2123)",
+            setup: |_, _| {},
+            paint: |f, ids| copy_area_at(f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 50, 50),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `:2417`, PutImage through a clip that lands on R.
+        PaintSite {
+            site: "PutImage clipped (:2417)",
+            setup: |f, ids| set_clip(f, ids.gc_r, 0, 0, 50, 50),
+            paint: |f, ids| put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0),
+            builds: [0, 1],
+            wakes: true,
+        },
+        // `:2438`, PutImage with a non-Copy function (CPU ROP run).
+        PaintSite {
+            site: "PutImage ROP (:2438)",
+            setup: |f, ids| set_gc_function(f, ids.gc_r, 6),
+            paint: |f, ids| put_image(f, ids.r, ids.gc_r, 50, 50, 0, 0),
+            builds: [0, 1],
+            wakes: true,
+        },
+        // `windows.rs:1190`, the solid border ring of L.
+        PaintSite {
+            site: "border solid (windows.rs:1190)",
+            setup: |_, _| {},
+            paint: |f, ids| change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `windows.rs:1164`, the tiled border of L.
+        PaintSite {
+            site: "border tiled (windows.rs:1164)",
+            setup: |_, _| {},
+            paint: |f, ids| change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `readback.rs:120`, the root-scanout copy (source = root, IncludeInferiors).
+        PaintSite {
+            site: "root scanout copy (readback.rs:120)",
+            setup: |f, ids| {
+                // ChangeGC GCSubwindowMode = IncludeInferiors (0x8000, 1).
+                dispatch_raw(
+                    &mut f.events.state,
+                    &mut f.events.backend,
+                    56,
+                    0,
+                    &u32s(&[ids.gc_l, 0x8000, 1]),
+                );
+            },
+            paint: |f, ids| copy_area_at(f, ROOT_WINDOW.0, ids.l, ids.gc_l, 0, 0, 50, 50),
+            builds: [1, 0],
+            wakes: true,
+        },
+        // `windows.rs:2600`, the root background pixel: the root spans both outputs.
+        PaintSite {
+            site: "root bg pixel (windows.rs:2600)",
+            setup: |_, _| {},
+            paint: |f, _| change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXEL, &[0x0000_00ff]),
+            builds: [1, 1],
+            wakes: true,
+        },
+        // `windows.rs:2612`, the root background pixmap.
+        PaintSite {
+            site: "root bg pixmap (windows.rs:2612)",
+            setup: |_, _| {},
+            paint: |f, ids| {
+                change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXMAP, &[ids.pixmap])
+            },
+            builds: [1, 1],
+            wakes: true,
+        },
+        // `:2417` with a clip that misses L: the run loop writes nothing, yet the
+        // site still wakes. The scene must stay asleep and strand no damage.
+        PaintSite {
+            site: "clipped PutImage writes nothing (:2417)",
+            setup: |f, ids| set_clip(f, ids.gc_l, 500, 500, 10, 10),
+            paint: |f, ids| put_image(f, ids.l, ids.gc_l, 50, 50, 0, 0),
+            builds: [0, 0],
+            wakes: false,
+        },
+    ];
+    for site in sites {
+        let name = site.site;
+        let Some((mut f, ids)) = two_output_paint_fixture() else {
+            return;
+        };
+        (site.setup)(&mut f, &ids);
+        settle(&mut f);
+        assert!(
+            !f.events.backend.scene.scene_structure_dirty,
+            "{name}: the scene is structurally clean before the paint"
+        );
+        assert!(
+            !f.events.backend.for_tests_scene_wants_compose(),
+            "{name}: nothing wants a compose before the paint"
+        );
+        (site.paint)(&mut f, &ids);
+        assert!(
+            !f.events.backend.scene.scene_structure_dirty,
+            "{name}: the paint does not raise the structure flag (audit off)"
+        );
+        if site.wakes {
+            assert!(
+                f.events.backend.for_tests_scene_wants_compose(),
+                "{name}: the paint's own presentation damage wants a compose"
+            );
+        } else {
+            assert!(
+                !f.events.backend.scene_wants_scene(),
+                "{name}: the paint leaves the scene asleep"
+            );
+            assert!(
+                !f.events.backend.store.has_pending_presentation_damage(),
+                "{name}: the paint strands no presentation damage"
+            );
+        }
+        let built = builds_per_output(&mut f, tick);
+        assert_eq!(built, site.builds, "{name}: build routing per output");
+        settle(&mut f);
+        assert!(
+            !f.events.backend.store.has_pending_presentation_damage(),
+            "{name}: the paint's damage is composed and acked"
+        );
+        f.finish();
+    }
 }
 
 pub(super) const CW_BACK_PIXMAP: u32 = 0x1;
@@ -680,139 +712,6 @@ pub(super) fn change_window_attributes(
     let mut body = u32s(&[xid, mask]);
     body.extend(u32s(values));
     dispatch_raw(&mut f.events.state, &mut f.events.backend, 2, 0, &body); // ChangeWindowAttributes
-}
-
-/// `windows.rs:1190`, the solid border ring. A border pixel change on L paints
-/// only L's ring, which lies on output 0.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn border_paint_on_one_output_builds_only_that_output() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_no_flip_pending(&f);
-    change_window_attributes(&mut f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]);
-    let built = builds_per_output(&mut f, tick);
-    assert_eq!(
-        built,
-        [1, 0],
-        "a border pixel change on L builds only output 0"
-    );
-    settle(&mut f);
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "the border paint's presentation damage is acked once the flip retires"
-    );
-    f.finish();
-}
-
-/// `windows.rs:1190`. Producer: `fill_copy.rs` `fill_rect_batch`,
-/// `store.damage(target, r)`. Mutation: this site calls `wake_for_damage`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn border_solid_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]);
-    });
-    f.finish();
-}
-
-/// `windows.rs:1164`. Producer: `render_composite` (`composite.rs:1091`),
-/// `store.damage(dst_id, ..)`. Mutation: this site calls `wake_for_damage`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn border_tiled_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]);
-    });
-    f.finish();
-}
-
-/// `readback.rs:120`, the root-scanout CopyArea (source = root). Producer:
-/// `put_get.rs` engine `put_image`, `store.damage(target, dst_rect)`.
-/// Mutation: this site calls `wake_for_damage`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn root_scanout_copy_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    // The scanout path needs GCSubwindowMode = IncludeInferiors (0x8000, 1).
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        56,
-        0,
-        &u32s(&[ids.gc_l, 0x8000, 1]),
-    ); // ChangeGC
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        copy_area(f, ROOT_WINDOW.0, ids.l, ids.gc_l, 50, 50);
-    });
-    f.finish();
-}
-
-/// `windows.rs:2600`, the root background pixel. The setter's root fill is the
-/// only write; the background change alone must not raise the structure flag.
-/// Producer: `fill_copy.rs` `fill_rect_batch`. Mutation: this site calls
-/// `wake_for_damage`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn root_bg_pixel_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, _ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXEL, &[0x0000_00ff]);
-    });
-    f.finish();
-}
-
-/// `windows.rs:2612`, the root background pixmap. Producer: `render_composite`
-/// (`composite.rs:1091`) tiling the root. Mutation: this site calls
-/// `wake_for_damage`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn root_bg_pixmap_wake_is_scheduled_by_its_own_damage() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    assert_paint_alone_wants_compose(&mut f, |f| {
-        change_window_attributes(f, ROOT_WINDOW.0, CW_BACK_PIXMAP, &[ids.pixmap]);
-    });
-    f.finish();
-}
-
-/// `:2417` with a clip that misses the destination: the run loop writes
-/// nothing, yet the site still wakes. The wake must leave the scene quiet and
-/// strand no presentation damage. Mutation: `wake_for_paint` raises
-/// `scene_structure_dirty`.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn clipped_paint_leaves_the_scene_quiet() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    // L is 200x200 at (10,10); a clip at (500,500) misses it entirely.
-    set_clip(&mut f, ids.gc_l, 500, 500, 10, 10);
-    assert_no_flip_pending(&f);
-    put_image(&mut f, ids.l, ids.gc_l, 50, 50, 0, 0);
-    assert!(
-        !f.events.backend.scene_wants_scene(),
-        "a PutImage that writes nothing leaves the scene asleep"
-    );
-    assert!(
-        !f.events.backend.store.has_pending_presentation_damage(),
-        "a PutImage that writes nothing strands no presentation damage"
-    );
-    let built = builds_per_output(&mut f, tick);
-    assert_eq!(built, [0, 0], "a clipped-away paint builds nothing");
-    f.finish();
 }
 
 /// Tick, then drain every output's accepted flips through the cursor fixture's

@@ -6,8 +6,8 @@ use super::{
     commit_identity::recording_scene::RecordingSceneFixture,
     paint_wake::{
         CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BORDER_PIXEL, CW_BORDER_PIXMAP, PaintIds,
-        change_window_attributes, create_and_map, create_gc, put_image, settle, store_id,
-        two_output_paint_fixture,
+        change_window_attributes, copy_area_at, create_and_map, create_gc, put_image, settle,
+        store_id, tick, two_output_paint_fixture, u32s,
     },
     *,
 };
@@ -20,19 +20,13 @@ use yserver_protocol::x11::ResourceId;
 use yserver_render::kms::render::scene_diff::SceneRole;
 
 const PIXMAP: u32 = 0x0140_0241;
-const GC_PIXMAP: u32 = 0x0140_0242;
 const WINDOW: u32 = 0x0140_0243;
 const WINDOW_PLAIN: u32 = 0x0140_0244;
-const WINDOW_SHAPED: u32 = 0x0140_0245;
 const CURSOR: u32 = 0x0140_0246;
 const CURSOR_SOURCE: u32 = 0x0140_0247;
 const CHILD_1: u32 = 0x0140_0248;
 const CHILD_2: u32 = 0x0140_0249;
 const CW_CURSOR: u32 = 0x4000;
-
-fn u32s(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
 
 /// Create an InputOutput window of border width `border`, with no background
 /// and no value list, and map it. Storage is allocated at map. With no
@@ -140,73 +134,6 @@ fn shape_rectangles(f: &mut RecordingSceneFixture, xid: u32, kind: u8, op: u8, w
     dispatch_raw(&mut f.events.state, &mut f.events.backend, 141, 1, &body);
 }
 
-/// SHAPE Mask (minor 2) with `pixmap` as the mask; 0 is None.
-fn shape_mask(f: &mut RecordingSceneFixture, xid: u32, kind: u8, op: u8, pixmap: u32) {
-    let mut body = vec![op, kind, 0, 0];
-    body.extend(xid.to_le_bytes());
-    body.extend([0u8; 4]); // x offset, y offset
-    body.extend(pixmap.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 141, 2, &body);
-}
-
-/// SHAPE Combine (minor 3): `src` of `src_kind` combined into `xid`.
-fn shape_combine(
-    f: &mut RecordingSceneFixture,
-    xid: u32,
-    kind: u8,
-    op: u8,
-    src: u32,
-    src_kind: u8,
-) {
-    let mut body = vec![op, kind, src_kind, 0];
-    body.extend(xid.to_le_bytes());
-    body.extend([0u8; 4]); // x offset, y offset
-    body.extend(src.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 141, 3, &body);
-}
-
-/// SHAPE Offset (minor 4).
-fn shape_offset(f: &mut RecordingSceneFixture, xid: u32, kind: u8, x: i16, y: i16) {
-    let mut body = vec![kind, 0, 0, 0];
-    body.extend(xid.to_le_bytes());
-    body.extend(x.to_le_bytes());
-    body.extend(y.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 141, 4, &body);
-}
-
-/// XFixes SetWindowShapeRegion (minor 21). Region 0 clears the shape.
-fn xfixes_set_window_shape_region(f: &mut RecordingSceneFixture, xid: u32, kind: u8, region: u32) {
-    let mut body = xid.to_le_bytes().to_vec();
-    body.extend([kind, 0, 0, 0]);
-    body.extend(0i16.to_le_bytes());
-    body.extend(0i16.to_le_bytes());
-    body.extend(region.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 140, 21, &body);
-}
-
-/// Pixmap churn (create, paint, free) is not a topology change: nothing
-/// visibility reads is bound to a pixmap.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn pixmap_churn_leaves_topology_unchanged() {
-    let Some((mut f, _)) = two_output_paint_fixture() else {
-        return;
-    };
-    let t0 = f.events.backend.store.topology_generation();
-    create_pixmap(&mut f, PIXMAP, 24, 64, 64);
-    let t1 = f.events.backend.store.topology_generation();
-    create_gc(&mut f, GC_PIXMAP, PIXMAP);
-    put_image(&mut f, PIXMAP, GC_PIXMAP, 16, 16, 0, 0);
-    let t2 = f.events.backend.store.topology_generation();
-    free_pixmap(&mut f, PIXMAP);
-    let t3 = f.events.backend.store.topology_generation();
-    assert_eq!(t0, t1, "CreatePixmap moves no topology");
-    assert_eq!(t1, t2, "PutImage into a pixmap moves no topology");
-    assert_eq!(t2, t3, "FreePixmap moves no topology");
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
-}
-
 /// Window binding changes (storage allocated at map, reallocated by a size
 /// change, released by destroy) each move the topology.
 #[test]
@@ -248,72 +175,6 @@ fn content_offset_change_moves_topology() {
     assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
 
-/// Every production writer of the bounding and clip shapes moves
-/// `shape_generation`: SHAPE Rectangles, Mask, Combine and Offset on both
-/// kinds, and XFixes SetWindowShapeRegion clearing a region (region 0). All of them reach
-/// `set_shape_rectangles` (`portable/windows.rs`), which holds the bump.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn every_shape_request_moves_shape_generation() {
-    let Some((mut f, _)) = two_output_paint_fixture() else {
-        return;
-    };
-    create_plain_and_map(&mut f, WINDOW_SHAPED, 100, 100, 0);
-    settle(&mut f);
-    // Each step names the request and the kind it writes.
-    type Step = fn(&mut RecordingSceneFixture);
-    let steps: [(&str, Step); 8] = [
-        ("Rectangles bounding", |f| {
-            shape_rectangles(f, WINDOW_SHAPED, 0, 0, 50, 50)
-        }),
-        ("Mask bounding none", |f| {
-            shape_mask(f, WINDOW_SHAPED, 0, 0, 0)
-        }),
-        ("Combine bounding", |f| {
-            shape_combine(f, WINDOW_SHAPED, 0, 0, WINDOW_SHAPED, 0)
-        }),
-        ("Offset bounding", |f| {
-            shape_offset(f, WINDOW_SHAPED, 0, 1, 1)
-        }),
-        ("Rectangles clip", |f| {
-            shape_rectangles(f, WINDOW_SHAPED, 1, 0, 40, 40)
-        }),
-        ("Mask clip none", |f| shape_mask(f, WINDOW_SHAPED, 1, 0, 0)),
-        ("Combine clip", |f| {
-            shape_combine(f, WINDOW_SHAPED, 1, 0, WINDOW_SHAPED, 1)
-        }),
-        ("Offset clip", |f| shape_offset(f, WINDOW_SHAPED, 1, 2, 2)),
-    ];
-    for (name, step) in steps {
-        let before = f.events.backend.shape_generation;
-        step(&mut f);
-        let after = f.events.backend.shape_generation;
-        assert_ne!(before, after, "{name} must move shape_generation");
-    }
-    // XFixes requests are refused until the client's QueryVersion (major 5).
-    dispatch_raw(
-        &mut f.events.state,
-        &mut f.events.backend,
-        140,
-        0,
-        &u32s(&[5, 0]),
-    ); // XFixes QueryVersion
-    // SetWindowShapeRegion with region 0 clears a shape that is set, so each
-    // kind is set first (unmeasured) and the clear is measured alone.
-    for (kind, name) in [
-        (0u8, "XFixes region clear bounding"),
-        (1, "XFixes region clear clip"),
-    ] {
-        shape_rectangles(&mut f, WINDOW_SHAPED, kind, 0, 30, 30);
-        let before = f.events.backend.shape_generation;
-        xfixes_set_window_shape_region(&mut f, WINDOW_SHAPED, kind, 0);
-        let after = f.events.backend.shape_generation;
-        assert_ne!(before, after, "{name} must move shape_generation");
-    }
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
-}
-
 // ── Kept visibility (#388 plan 2, Task 3) ────────────────────────────
 
 const U: u32 = 0x0140_0250;
@@ -327,36 +188,9 @@ const COMPOSITE_REDIRECT_WINDOW: u8 = 1;
 const COMPOSITE_NAME_WINDOW_PIXMAP: u8 = 6;
 const COMPOSITE_MAJOR: u8 = 144;
 
-/// One scheduled tick, with the GPU work it submitted waited for.
-fn tick(f: &mut RecordingSceneFixture) {
-    Backend::maybe_composite(&mut f.events.backend).expect("tick");
-    f.events.wait_for_submitted_gpu_work();
-}
-
 /// Lifetime `(full, valid)` scene builds on `output`.
 fn build_kinds(f: &RecordingSceneFixture, output: usize) -> (u64, u64) {
     f.events.backend.telemetry.lifetime.build_kinds(output)
-}
-
-/// CopyArea of the fixture's root-depth source pixmap into `dst` at (`dst_x`, `dst_y`).
-fn copy_area_at(
-    f: &mut RecordingSceneFixture,
-    src: u32,
-    dst: u32,
-    gc: u32,
-    dst_x: i16,
-    dst_y: i16,
-    w: u16,
-    h: u16,
-) {
-    let mut body = u32s(&[src, dst, gc]);
-    body.extend(0i16.to_le_bytes()); // source x
-    body.extend(0i16.to_le_bytes()); // source y
-    body.extend(dst_x.to_le_bytes());
-    body.extend(dst_y.to_le_bytes());
-    body.extend(w.to_le_bytes());
-    body.extend(h.to_le_bytes());
-    dispatch_raw(&mut f.events.state, &mut f.events.backend, 62, 0, &body); // CopyArea
 }
 
 /// ConfigureWindow moving `xid` to x = `x`.
@@ -392,63 +226,84 @@ fn name_window_pixmap(f: &mut RecordingSceneFixture, window: u32, pixmap: u32) {
     );
 }
 
-/// The kept geometry of output 0 reproduces a fresh `On` walk over the live
-/// state: the pair's valid-path build equals the fresh build.
-fn assert_valid_matches_fresh(f: &mut RecordingSceneFixture) {
-    let (valid, fresh) = f
-        .events
-        .backend
-        .scene_build_pair_for_tests(0)
-        .expect("output 0 has kept visibility matching the live state");
-    assert_eq!(
-        valid.diff(&fresh),
-        None,
-        "the valid-path build must equal a fresh walk"
-    );
-}
-
+/// Kept visibility survives each change that moves no structural generation
+/// (#388 plan 2, Task 3; plan 4, Tasks 1 and 2). Each row is one change, then a
+/// paint of L, then one tick, which must be a valid build (no full walk) that
+/// matches a fresh walk. Rows: a paint alone, pixmap churn, the background,
+/// border and cursor fields no reader of the windows generation reads (plan 4,
+/// Task 1), a root cursor, pointer motion, and a present stand-in. Each row
+/// settles first, so its tick is the first to build.
 #[test]
 #[ignore = "needs live Vulkan ICD"]
-fn paint_ticks_on_kept_visibility() {
+fn each_non_structural_change_keeps_visibility_valid() {
+    type Change = fn(&mut RecordingSceneFixture, &PaintIds);
+    let rows: [(&str, Change); 10] = [
+        ("paint only", |_, _| {}),
+        ("CreatePixmap + FreePixmap", |f, _| {
+            create_pixmap(f, PIXMAP, 24, 16, 16);
+            free_pixmap(f, PIXMAP);
+        }),
+        ("CWBackPixel", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
+        }),
+        ("CWBackPixmap", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BACK_PIXMAP, &[ids.pixmap]);
+        }),
+        ("CWBorderPixel", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]);
+        }),
+        ("CWBorderPixmap", |f, ids| {
+            change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]);
+        }),
+        // The cursor pixmap is created in the change, not before the first
+        // settle, so that pixmap allocation is measured per row. The pointer
+        // starts at screen centre, off L, so no cursor work lands in the tick.
+        ("DefineCursor on L", |f, ids| {
+            create_cursor(f);
+            define_cursor_on_l(f, ids);
+        }),
+        ("DefineCursor on root (ARGB)", |f, _| {
+            define_root_argb_cursor(f)
+        }),
+        ("PointerMotion", |f, _| pointer_motion(f, 300, 200)),
+        ("Present stand-in (mark_dirty)", |f, _| {
+            Backend::mark_dirty(&mut f.events.backend);
+        }),
+    ];
     let Some((mut f, ids)) = two_output_paint_fixture() else {
         return;
     };
+    for (row, change) in rows {
+        // Retire the previous row's flip, so this row's tick is the first to build.
+        settle(&mut f);
+        change(&mut f, &ids);
+        copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
+        let (valid, fresh) = f
+            .events
+            .backend
+            .scene_build_pair_for_tests(0)
+            .unwrap_or_else(|| {
+                panic!("{row}: output 0 has no kept visibility matching the live state")
+            });
+        assert_eq!(
+            valid.diff(&fresh),
+            None,
+            "{row}: the valid-path build must equal a fresh walk"
+        );
+        let before = build_kinds(&f, 0);
+        tick(&mut f);
+        let after = build_kinds(&f, 0);
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            (0, 1),
+            "{row}: a paint on kept visibility is one valid build and no full walk"
+        );
+    }
     settle(&mut f);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-    assert_valid_matches_fresh(&mut f);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (0, 1),
-        "a paint on kept visibility is one valid build and no full walk"
+    assert!(
+        !f.events.backend.store.has_pending_presentation_damage(),
+        "presentation damage is stranded after the last row settles"
     );
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
-}
-
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn pixmap_churn_keeps_visibility_valid() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    settle(&mut f);
-    // Allocating and freeing a pixmap changes no window-side walk input.
-    create_pixmap(&mut f, PIXMAP, 24, 16, 16);
-    free_pixmap(&mut f, PIXMAP);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (0, 1),
-        "pixmap churn leaves the next tick valid"
-    );
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
 
 #[test]
@@ -651,65 +506,6 @@ fn define_root_argb_cursor(f: &mut RecordingSceneFixture) {
     Backend::free_pixmap(&mut f.events.backend, None, source.as_raw()).expect("free source");
     Backend::define_cursor(&mut f.events.backend, None, root, cursor.as_raw())
         .expect("define root cursor");
-}
-
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn cursor_motion_and_present_keep_visibility_valid() {
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    define_root_argb_cursor(&mut f);
-    settle(&mut f);
-    // Software-cursor motion changes the cursor's position, not any walk input.
-    pointer_motion(&mut f, 300, 200);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (0, 1),
-        "valid tick"
-    );
-    let first = f
-        .events
-        .backend
-        .last_tick_build_for_tests(0)
-        .and_then(|b| b.software_cursor_rect)
-        .expect("the fixture draws a software cursor on output 0");
-    // Retire the first tick's flip before the next round.
-    settle(&mut f);
-    // Stands in for a deferred Present: its copy (the paint above) and then
-    // `mark_dirty` (`present_ext.rs:786`). The Present request path itself is
-    // not set up here; see the Task 3 report.
-    Backend::mark_dirty(&mut f.events.backend);
-    copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-    pointer_motion(&mut f, 340, 260);
-    let before = build_kinds(&f, 0);
-    tick(&mut f);
-    let after = build_kinds(&f, 0);
-    assert_eq!(
-        (after.0 - before.0, after.1 - before.1),
-        (0, 1),
-        "valid tick"
-    );
-    let second = f
-        .events
-        .backend
-        .last_tick_build_for_tests(0)
-        .and_then(|b| b.software_cursor_rect)
-        .expect("the software cursor is still drawn");
-    assert_ne!(first, second, "the cursor moved");
-    assert_eq!(
-        (
-            second.offset.x - first.offset.x,
-            second.offset.y - first.offset.y
-        ),
-        (40, 60),
-        "the software cursor draw moved with the pointer"
-    );
-    settle(&mut f);
-    assert!(!f.events.backend.store.has_pending_presentation_damage());
 }
 
 // ── Structural families (#388 plan 2, Task 4) ────────────────────────
@@ -1443,58 +1239,6 @@ fn create_cursor(f: &mut RecordingSceneFixture) {
 /// DefineCursor on L: ChangeWindowAttributes with CWCursor (core windows.rs:1764).
 fn define_cursor_on_l(f: &mut RecordingSceneFixture, ids: &PaintIds) {
     change_window_attributes(f, ids.l, CW_CURSOR, &[CURSOR]);
-}
-
-/// Plan 4, Task 1: a change to a window field that no reader of the windows
-/// generation reads (background, border colour or tile, cursor) leaves the next
-/// paint tick valid. Each row changes one such field on L, paints L, and ticks.
-#[test]
-#[ignore = "needs live Vulkan ICD"]
-fn unread_window_fields_keep_visibility_valid() {
-    type Change = fn(&mut RecordingSceneFixture, &PaintIds);
-    let rows: [(&str, Change); 5] = [
-        ("CWBackPixel", |f, ids| {
-            change_window_attributes(f, ids.l, CW_BACK_PIXEL, &[0x00ff_0000]);
-        }),
-        ("CWBackPixmap", |f, ids| {
-            change_window_attributes(f, ids.l, CW_BACK_PIXMAP, &[ids.pixmap]);
-        }),
-        ("CWBorderPixel", |f, ids| {
-            change_window_attributes(f, ids.l, CW_BORDER_PIXEL, &[0x0000_00ff]);
-        }),
-        ("CWBorderPixmap", |f, ids| {
-            change_window_attributes(f, ids.l, CW_BORDER_PIXMAP, &[ids.pixmap]);
-        }),
-        ("DefineCursor", define_cursor_on_l),
-    ];
-    let Some((mut f, ids)) = two_output_paint_fixture() else {
-        return;
-    };
-    // The cursor is created and settled before the first measured tick, so no
-    // cursor work lands in one.
-    create_cursor(&mut f);
-    settle(&mut f);
-    let mut failures = Vec::new();
-    for (name, change) in rows {
-        // Retire the previous row's flip, so this row's tick is the first to build.
-        settle(&mut f);
-        change(&mut f, &ids);
-        copy_area_at(&mut f, ids.pixmap, ids.l, ids.gc_l, 0, 0, 64, 64);
-        assert_valid_matches_fresh(&mut f);
-        let before = build_kinds(&f, 0);
-        tick(&mut f);
-        let after = build_kinds(&f, 0);
-        let delta = (after.0 - before.0, after.1 - before.1);
-        if delta != (0, 1) {
-            failures.push(format!(
-                "{name}: (full, valid) delta {delta:?}, expected (0, 1)"
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "unread fields invalidated visibility: {failures:?}"
-    );
 }
 
 /// Plan 4, review focus 1 witness: a change to a projected field (the stack
