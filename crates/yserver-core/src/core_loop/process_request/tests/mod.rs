@@ -16,6 +16,7 @@ mod access_notify_objects;
 mod access_notify_selection;
 mod access_notify_support;
 mod access_notify_windows;
+mod access_pointer_input;
 mod access_present;
 mod access_properties;
 mod access_randr;

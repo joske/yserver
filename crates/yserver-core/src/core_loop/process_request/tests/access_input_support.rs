@@ -98,11 +98,14 @@ pub(super) enum Drive {
     Raw { origin: InputOrigin, pressed: bool },
     /// `pointer_event_fanout_to_state` with `handle_grabs` and `!is_replay`.
     /// `button` is the detail of a button event and is ignored for motion.
-    #[allow(dead_code)] // constructed by the pointer scenarios (next commit)
     Pointer {
         origin: InputOrigin,
         kind: PointerEventKind,
         button: u8,
+        /// Root position of the event; the pointer sits at `POINTER` before it.
+        to: (i16, i16),
+        /// Relative motion the device reports (zero for a button event).
+        delta: (i32, i32),
     },
 }
 
@@ -447,6 +450,8 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
             origin,
             kind,
             button,
+            to,
+            delta,
         } => pointer_event_fanout_to_state(
             &mut f.state,
             &mut f.backend,
@@ -457,15 +462,15 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
                 host_xid: 0,
                 detail: button,
                 time: TIME,
-                root_x: POINTER.0,
-                root_y: POINTER.1,
-                event_x: POINTER.0,
-                event_y: POINTER.1,
+                root_x: to.0,
+                root_y: to.1,
+                event_x: to.0,
+                event_y: to.1,
                 state: 0,
                 crossing_mode: 0,
                 child: 0,
-                raw_dx: 0,
-                raw_dy: 0,
+                raw_dx: delta.0,
+                raw_dy: delta.1,
                 device_axes: None,
                 tree_change: false,
             },
