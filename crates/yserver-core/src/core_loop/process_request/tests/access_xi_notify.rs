@@ -1,10 +1,9 @@
 //! Receive checks on XI and XI2 notifications (sites X1–X10 of the PR 4c XI plan).
 //!
 //! Each row drives one site through its production entry under the shared
-//! runner (`access_notify_support::check_row`). Focused tests cover the four
+//! runner (`access_notify_support::check_row`). Focused tests cover the three
 //! places a caller has its own logic: the per-window loops of X1–X3 (one
-//! client, two windows), the X4 bootstrap, the no-policy mapping orders, and
-//! the XTEST DeviceChanged emitter, which has no production caller.
+//! client, two windows), the X4 bootstrap, and the no-policy mapping orders.
 //!
 //! Frames are pinned at the offsets the site chooses (device, subject-facing
 //! fields, request, keycode, property atom), in the recipient's byte order.
@@ -1111,79 +1110,4 @@ fn receive_xi_mapping_no_policy_order_matches_control() {
             assert_eq!(got, want, "{request:?}: {client:?} stream");
         }
     }
-}
-
-/// XTEST DeviceChanged (`emit_xi2_device_changed_slave_pointer`) has no production
-/// caller, so this test calls it directly; the named exception to the entries rule.
-#[test]
-fn receive_xtest_device_changed_checks_root_selectors() {
-    let mut fixture = NotifyFixture::new();
-    fixture.state.randr.screen_width = 800;
-    fixture.state.randr.screen_height = 600;
-    fixture.state.start_instant = std::time::Instant::now() + Duration::from_secs(30);
-    denied_big_endian(&mut fixture);
-    select_device_changed(&mut fixture, DENIED, DENIED_SEQ, ROOT_WINDOW, XTEST_POINTER);
-    select_device_changed(
-        &mut fixture,
-        ALLOWED,
-        ALLOWED_SEQ,
-        ROOT_WINDOW,
-        XTEST_POINTER,
-    );
-    for client in [SENDER, DENIED, ALLOWED] {
-        fixture.drain(client);
-    }
-    let calls = fixture.install_policy(|_, call| {
-        if call.hook == ExtensionHook::Receive && call.client == DENIED {
-            DENY
-        } else {
-            Decision::Allow
-        }
-    });
-    let before = xi_effects(&fixture);
-    assert!(
-        crate::core_loop::fanout::emit_xi2_device_changed_slave_pointer(&mut fixture.state, 137)
-            .is_empty(),
-        "policy denial is not a transport disconnect"
-    );
-    assert_eq!(
-        xi_effects(&fixture),
-        before,
-        "denial leaves the device state unchanged"
-    );
-    assert!(
-        crate::core_loop::client_io::failed_writers(&fixture.state.clients).is_empty(),
-        "denial does not fail a writer"
-    );
-    let root = |client| ExpectedReceive {
-        client,
-        request: None,
-        subject: EventSubject::Window(ROOT_WINDOW),
-        events: vec![device_changed_event()],
-    };
-    assert_eq!(
-        multiset(&receive_trace(
-            "XTEST DeviceChanged",
-            "policy",
-            &calls.lock().unwrap()
-        )),
-        multiset(&[root(DENIED), root(ALLOWED)]),
-        "the root selector of each receiver is checked"
-    );
-    assert!(
-        fixture.drain(DENIED).is_empty(),
-        "denied receiver gets nothing"
-    );
-    let allowed = fixture.drain(ALLOWED);
-    let frames = split_frames(&allowed, ClientByteOrder::LittleEndian);
-    assert_eq!(frames.len(), 1, "the other receiver gets its frame");
-    assert_eq!(
-        read_u16(&frames[0][2..4], ClientByteOrder::LittleEndian),
-        ALLOWED_SEQ
-    );
-    assert_eq!(frames[0][0], 35);
-    assert_eq!(
-        read_u16(&frames[0][8..10], ClientByteOrder::LittleEndian),
-        1
-    );
 }

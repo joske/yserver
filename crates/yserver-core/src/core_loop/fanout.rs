@@ -29,7 +29,6 @@ use crate::{
     host_x11::{HostExposeEvent, HostXidMap},
     resources::{MapState, ROOT_WINDOW},
     server::ServerState,
-    xinput::XI2_DEVICE_CHANGED_MASK,
 };
 
 /// Wire-frame classes emitted to clients while loop telemetry is enabled.
@@ -459,100 +458,6 @@ pub fn emit_xi2_focus_event_to_state(
                 detail,
             );
         },
-    )
-}
-
-/// `XIDeviceChange` reason (XI2.h:108) — the device's own classes/name
-/// changed (as opposed to `XISlaveSwitch`, which reports a master's
-/// active slave swap).
-const XI_REASON_DEVICE_CHANGE: u8 = 2;
-
-/// Emit an XI2 `XI_DeviceChanged` for the bootstrapped virtual XTEST
-/// pointer to clients that selected that device or `XIAllDevices`.
-/// Physical registry facets are never represented by device 4 here.
-/// The carried class set keeps the query-compatible button + 4 valuator
-/// + 2 scroll shape.
-///
-/// `XIAllMasterDevices` does not select this slave event. If no client
-/// selected, this is a no-op. Returns clients whose outbound
-/// buffer overflowed (for `ClientDisconnected` reporting).
-///
-/// `xi2_major_opcode` is the XI extension's runtime-assigned major
-/// opcode (137 in the current build).
-pub fn emit_xi2_device_changed_slave_pointer(
-    state: &mut ServerState,
-    xi2_major_opcode: u8,
-) -> Vec<ClientId> {
-    const XTEST_POINTER: u16 = crate::xinput::DEVICEID_XTEST_POINTER;
-
-    // Clients select on (window, deviceid). DeviceChanged is a
-    // hierarchy-wide event clients select on the ROOT window (the same
-    // window `process_request`'s XISelectEvents bootstrap requires before
-    // it sends the initial DeviceChanged). Match the root window only —
-    // matching any window would spuriously deliver to a client that
-    // selected DeviceChanged on some unrelated child. The XTEST device
-    // matches its exact selector and XIAllDevices(0); it is not a master,
-    // so XIAllMasterDevices(1) does not match.
-    let targets: Vec<ClientId> = state
-        .clients
-        .iter()
-        .filter_map(|(id, client)| {
-            let selected = client.xi2_masks.iter().any(|(&(window, dev), &mask)| {
-                window == ROOT_WINDOW
-                    && matches!(dev, XTEST_POINTER | 0)
-                    && (mask & u64::from(XI2_DEVICE_CHANGED_MASK)) != 0
-            });
-            selected.then_some(ClientId(*id))
-        })
-        .collect();
-    if targets.is_empty() {
-        return Vec::new();
-    }
-
-    let (classes, num_classes) = build_slave_pointer_class_block(state);
-    let time = state.timestamp_now();
-    let event_description = crate::xinput::xi2_event_description(1);
-    let events = EventBatch::new(std::slice::from_ref(&event_description));
-    fanout_event_to_clients_with_receive(
-        state,
-        &targets,
-        EventSubject::Window(ROOT_WINDOW),
-        &events,
-        |buf, seq, order| {
-            x11::encode_xi2_device_changed_event(
-                buf,
-                order,
-                seq,
-                xi2_major_opcode,
-                XTEST_POINTER,
-                time,
-                num_classes,
-                XTEST_POINTER, // sourceid = the XTEST device itself
-                XI_REASON_DEVICE_CHANGE,
-                &classes,
-            );
-        },
-    )
-}
-
-/// Build the XI2 device-class block for the virtual XTEST pointer.
-///
-/// The query encoder owns the shared button/valuator/scroll class layout;
-/// both XIQueryDevice and DeviceChanged use it so their class blocks remain
-/// byte-identical for little-endian clients.
-pub(crate) fn build_slave_pointer_class_block(state: &mut ServerState) -> (Vec<u8>, u16) {
-    build_pointer_class_block_for_device(state, crate::xinput::DEVICEID_XTEST_POINTER)
-}
-
-pub(crate) fn build_pointer_class_block_for_device(
-    state: &mut ServerState,
-    device_id: u16,
-) -> (Vec<u8>, u16) {
-    let class_data = pointer_class_data_for_device(state, device_id);
-    crate::xinput::query::build_pointer_classes(
-        ClientByteOrder::LittleEndian,
-        device_id,
-        class_data,
     )
 }
 
