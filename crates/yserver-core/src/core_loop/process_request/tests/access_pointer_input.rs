@@ -9,6 +9,7 @@
 use super::{
     access_input_support::*,
     access_notify_support::{DENY, NotifyFixture, split_frames},
+    access_xi_notify::xi1_class,
     extensions::ExtensionHook,
 };
 use crate::{
@@ -1468,11 +1469,6 @@ fn p14_deferred_master_part_asks_nothing_in_the_route() {
 
 // ---- P15-P20: implicit grabs and the slave press protocol -----------------
 
-/// The XI1 class a client selects: `device << 8 | evcode`.
-const fn xi1_class(device: u16, offset: u8) -> u32 {
-    ((device as u32) << 8) | (crate::server::XI_FIRST_EVENT + offset) as u32
-}
-
 /// The class value of an XI1 `DeviceButtonGrab` selection, which the router
 /// reads as "this input client selected the button grab" (the low byte is the
 /// class code, not an event code).
@@ -1480,10 +1476,13 @@ const fn xi1_grab_class(device: u16) -> u32 {
     ((device as u32) << 8) | crate::xinput::XI1_DEVICE_BUTTON_GRAB_CLASS as u32
 }
 
-const XI1_SLAVE_PRESS: u32 = xi1_class(
-    DEVICEID_XTEST_POINTER,
-    crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
-);
+/// The XI1 class of the slave's `DeviceButtonPress`.
+fn xi1_slave_press() -> u32 {
+    xi1_class(
+        DEVICEID_XTEST_POINTER,
+        crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+    )
+}
 
 /// The Receive batch of an XI1 `DeviceButtonPress` copy.
 const XI1_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Xi1(
@@ -1670,7 +1669,7 @@ fn p17_xi2_owner_preference_among_allowed() {
 fn setup_p18(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
-    select_xi1(f, B, CHILD, &[XI1_SLAVE_PRESS]);
+    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
 }
 
 const P18: Row = Row {
@@ -1706,8 +1705,8 @@ fn p18_denied_slave_xi2_falls_to_xi1() {
 
 fn setup_p19(f: &mut NotifyFixture) {
     tree(f);
-    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
-    select_xi1(f, B, FOCUS, &[XI1_SLAVE_PRESS]);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, B, FOCUS, &[xi1_slave_press()]);
 }
 
 const P19: Row = Row {
@@ -1742,12 +1741,12 @@ fn p19_denied_xi1_press_continues() {
 
 fn setup_p20(f: &mut NotifyFixture) {
     tree(f);
-    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
     select_xi1(
         f,
         B,
         CHILD,
-        &[XI1_SLAVE_PRESS, xi1_grab_class(DEVICEID_XTEST_POINTER)],
+        &[xi1_slave_press(), xi1_grab_class(DEVICEID_XTEST_POINTER)],
     );
 }
 
@@ -1784,7 +1783,7 @@ fn p20_xi1_implicit_owner_from_allowed() {
 
 fn setup_p20b(f: &mut NotifyFixture) {
     tree(f);
-    select_xi1(f, A, CHILD, &[XI1_SLAVE_PRESS]);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
     f.state
         .xi1_passive_grabs
         .push(crate::server::Xi1PassiveGrab {
@@ -1824,4 +1823,97 @@ const P20B: Row = Row {
 #[test]
 fn p20b_xi1_passive_activation_asks_no_selector() {
     check_row(&P20B);
+}
+
+/// The press over a root that nothing can hit (unmapped, as `unhit_root`
+/// makes it): there is no top level, so the XI2 fanout does not run while the
+/// XI1 router still does.
+const BARE_ROOT: (i16, i16) = (10, 10);
+
+fn unhit_root(f: &mut NotifyFixture) {
+    f.state
+        .resources
+        .window_mut(ResourceId(ROOT))
+        .expect("root")
+        .map_state = crate::resources::MapState::Unmapped;
+}
+
+const fn press_at_bare_root(origin: InputOrigin) -> Drive {
+    Drive::Pointer {
+        origin,
+        kind: PointerEventKind::ButtonPress,
+        button: 1,
+        to: BARE_ROOT,
+        delta: (0, 0),
+    }
+}
+
+fn setup_i1a(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer_at(f, BARE_ROOT);
+    unhit_root(f);
+    select_xi2(f, A, ROOT, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
+    select_xi1(f, B, ROOT, &[xi1_slave_press()]);
+}
+
+const I1A: Row = Row {
+    name: "i1a_bare_root_slave_xi2_is_not_asked",
+    setup: setup_i1a,
+    drive: press_at_bare_root(XTEST_SLAVE),
+    deny: &[(A, CallKind::Xi2, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[],
+        calls: &[],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[],
+    },
+};
+
+/// A selects the slave's XI2 press on the root, B its XI1 press, and the press
+/// is over the bare root: no XI2 copy is written, so Receive is not asked for
+/// A's, and a denial must not hand the press to B (nor give B an XI1 grab).
+/// Mutation: the XI2 leg is asked without the top-level condition.
+#[test]
+fn i1a_bare_root_slave_xi2_is_not_asked() {
+    check_row(&I1A);
+}
+
+fn setup_i1b(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer_at(f, BARE_ROOT);
+    unhit_root(f);
+    select_xi1(f, A, ROOT, &[xi1_slave_press()]);
+    select_xi1(f, B, ROOT, &[xi1_slave_press()]);
+}
+
+const I1B: Row = Row {
+    name: "i1b_bare_root_xi1_selectors_are_checked",
+    setup: setup_i1b,
+    drive: press_at_bare_root(XTEST_SLAVE),
+    deny: &[(A, XI1_PRESS_CALL, ROOT)],
+    denied_grab: Some(&[xi1_implicit(B, ROOT)]),
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT),
+            (B, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT),
+        ],
+        calls: &[(A, XI1_PRESS_CALL, ROOT), (B, XI1_PRESS_CALL, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(A, XI1_PRESS_CALL, ROOT), (B, XI1_PRESS_CALL, ROOT)],
+    },
+};
+
+/// Only XI1 selectors on the root, the press over the bare root: the router
+/// writes the XI1 form, so each selector is asked once and the denied one gets
+/// nothing. Mutation: the XI1 check is gated on the XI2 flag (here false).
+#[test]
+fn i1b_bare_root_xi1_selectors_are_checked() {
+    check_row(&I1B);
 }

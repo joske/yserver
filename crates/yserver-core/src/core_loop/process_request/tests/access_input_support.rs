@@ -318,12 +318,7 @@ pub(super) fn select_core(f: &mut NotifyFixture, client: u32, window: u32, mask:
 /// XI1 `SelectExtensionEvent` of `classes` (each `device << 8 | event code or
 /// class`) on `window` for `client`.
 pub(super) fn select_xi1(f: &mut NotifyFixture, client: u32, window: u32, classes: &[u32]) {
-    let mut body = window.to_le_bytes().to_vec();
-    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
-    body.extend_from_slice(&[0, 0]);
-    for class in classes {
-        body.extend_from_slice(&class.to_le_bytes());
-    }
+    let body = super::xi1_select_extension_event_body(window, classes);
     send(f, client, XI_MAJOR, 6, &body);
 }
 
@@ -978,6 +973,26 @@ pub(super) fn check_row(row: &Row) {
                         i32::from(moved.event.1)
                     ),
                     "{name}: client {} moved XI2 frame @{window:#x}",
+                    got.client
+                );
+            }
+            if let Kind::Xi1(device) = kind {
+                // A DeviceButtonPress has the core ButtonPress layout, except the
+                // event code and the device id in the last byte.
+                let mut expected = literal_moved(
+                    row.drive.ev(),
+                    row.drive.detail(),
+                    got.order,
+                    got.sequence,
+                    moved,
+                );
+                expected[0] =
+                    crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET;
+                expected[31] = device as u8;
+                assert_eq!(
+                    frame,
+                    expected.as_slice(),
+                    "{name}: client {} moved XI1 frame @{window:#x}",
                     got.client
                 );
             }

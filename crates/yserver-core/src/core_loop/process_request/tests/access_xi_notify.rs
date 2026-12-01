@@ -221,7 +221,7 @@ fn select_pair(f: &mut NotifyFixture, select: Select) {
 }
 
 /// Label-free XI1 selection of one event class on `device`.
-fn xi1_class(device_id: u16, event_offset: u8) -> u32 {
+pub(super) fn xi1_class(device_id: u16, event_offset: u8) -> u32 {
     (u32::from(device_id) << 8) | u32::from(crate::server::XI_FIRST_EVENT + event_offset)
 }
 

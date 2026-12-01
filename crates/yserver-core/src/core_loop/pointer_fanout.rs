@@ -2096,6 +2096,12 @@ fn pointer_event_fanout_to_state_inner(
     } else {
         target
     };
+    // The slave XI2 form is routed through the memo only when the XI2 fanout
+    // runs (a top level exists) and no grab owns or redirects the form.
+    let slave_form_checked = slave_form_emitted
+        && top_level_id_opt.is_some()
+        && owner_events_slave_route.is_none()
+        && !xi2_grab_delivery;
     let mut slave_press_delivery = None;
     if let Some(offset) = xi1_offset
         && replay_has_slave_form
@@ -2130,21 +2136,19 @@ fn pointer_event_fanout_to_state_inner(
             && !state.xi1_active_grabs.contains_key(&deviceid)
             && !state.xi2_pointer_grabs.contains_key(&deviceid)
         {
-            // The slave press route asks Receive for the copies this dispatch
-            // writes: the XI2 slave form when it is routed here (no grab owns
-            // or redirects it), and the XI1 form when the router reaches the
-            // selection walk (not frozen, no passive grab takes the press).
-            let xi2_routed =
-                slave_form_emitted && owner_events_slave_route.is_none() && !xi2_grab_delivery;
-            let xi1_routed = xi2_routed
-                && !xi1_device_frozen(state, deviceid)
+            // The XI1 selectors are asked exactly when the router reaches its
+            // selection walk with this delivery (device not frozen, which
+            // mirrors router step 1, and no passive grab takes the press),
+            // whatever the XI2 form does.
+            let xi1_routed = !xi1_device_frozen(state, deviceid)
                 && xi1_matching_passive_grab(state, &q).is_none();
             slave_press_delivery = Some(resolve_slave_press_delivery(
                 state,
                 target,
                 deviceid,
                 q.evcode,
-                xi2_routed.then_some(&mut receive),
+                &mut receive,
+                slave_form_checked,
                 xi1_routed,
             ));
         }
@@ -2198,8 +2202,6 @@ fn pointer_event_fanout_to_state_inner(
     // owner's copy is a fixed recipient, checked at the write), routes its
     // natural selectors by selection only. The slave press route decides its
     // XI2 recipients through the same memo, so they are written as they stand.
-    let slave_form_checked =
-        slave_form_emitted && owner_events_slave_route.is_none() && !xi2_grab_delivery;
     let master_grab_decided =
         master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let master_form_checked = master_form_emitted && !master_grab_decided;
@@ -3571,11 +3573,12 @@ fn resolve_slave_press_delivery(
     target: ResourceId,
     deviceid: u16,
     xi1_evcode: u8,
-    mut receive: Option<&mut ReceiveMemo>,
+    receive: &mut ReceiveMemo,
+    xi2_checked: bool,
     xi1_checked: bool,
 ) -> SlavePressDelivery {
     let xi1_description = xi1_batch(xi1_evcode);
-    let xi1_batch = EventBatch::new(&xi1_description);
+    let xi1_events = EventBatch::new(&xi1_description);
     let mut window = target;
     for _ in 0..256 {
         let xi2_recipients = xi2_form_targets_for_source(
@@ -3584,7 +3587,7 @@ fn resolve_slave_press_delivery(
             Xi2PointerForm::Slave,
             xi2_evtype(PointerEventKind::ButtonPress),
             Some(deviceid),
-            receive.as_deref_mut(),
+            xi2_checked.then_some(&mut *receive),
         );
         if !xi2_recipients.is_empty() {
             return SlavePressDelivery::Xi2 {
@@ -3594,9 +3597,9 @@ fn resolve_slave_press_delivery(
         }
 
         let mut xi1_recipients = xi1_window_selectors(state, window, xi1_evcode, deviceid);
-        if xi1_checked && let Some(memo) = receive.as_deref_mut() {
+        if xi1_checked {
             xi1_recipients.retain(|client| {
-                memo.allows(state, *client, EventSubject::Window(window), &xi1_batch)
+                receive.allows(state, *client, EventSubject::Window(window), &xi1_events)
             });
         }
         if !xi1_recipients.is_empty() {
