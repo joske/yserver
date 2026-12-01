@@ -183,9 +183,14 @@ pub(super) fn xi2_motion_targets_for_source(
             continue;
         }
 
-        let Some(window) =
-            xi2_route_window_for_source(state, target, form, XI_MOTION, source.slave_deviceid)
-        else {
+        let Some(window) = xi2_route_window_for_source(
+            state,
+            target,
+            form,
+            XI_MOTION,
+            source.slave_deviceid,
+            None,
+        ) else {
             continue;
         };
         let child = xi2_child_toward(state, window, target);
@@ -199,7 +204,7 @@ pub(super) fn xi2_motion_targets_for_source(
             )
         };
         for client in
-            xi2_form_targets_for_source(state, window, form, XI_MOTION, source.slave_deviceid)
+            xi2_form_targets_for_source(state, window, form, XI_MOTION, source.slave_deviceid, None)
         {
             targets.push(Xi2MotionTarget {
                 client,
@@ -401,7 +406,7 @@ pub(super) fn owner_events_route(
         let mut rejected = false;
         if let Some(evtype) = xi2_evtype {
             let subscribers =
-                xi2_form_targets_for_source(state, current, form, evtype, slave_deviceid);
+                xi2_form_targets_for_source(state, current, form, evtype, slave_deviceid, None);
             if !subscribers.is_empty() {
                 if subscribers.contains(&grab_client) {
                     return OwnerEventsRoute::Natural {

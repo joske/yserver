@@ -32,8 +32,8 @@ use yserver_protocol::x11::{self, ClientId, ResourceId, SequenceNumber};
 use crate::{
     access::{EventBatch, EventDescription, EventSubject},
     core_loop::fanout::{
-        client_target_id, fanout_event_to_clients, fanout_event_to_clients_with_receive,
-        pointer_propagation_target_by_id,
+        CoreWalk, ReceiveMemo, client_target_id, fanout_event_to_clients,
+        fanout_event_to_clients_with_receive, pointer_propagation_target_by_id, receive_allows,
     },
     host_x11::{HostPointerEvent, HostXidMap, PointerEventKind},
     nested::XI2_MAJOR_OPCODE,
@@ -1023,6 +1023,9 @@ fn pointer_event_fanout_to_state_inner(
     }
 
     let mut dropped = Vec::new();
+    // Every Receive result of this dispatch: a routing decision and the write
+    // that follows it share one. Nothing is stored when no policy is installed.
+    let mut receive = ReceiveMemo::new();
 
     // Step 1 — translate host-screen coords to ynest-root coords.
     let event = translate_host_event(state, xid_map, event);
@@ -1379,6 +1382,7 @@ fn pointer_event_fanout_to_state_inner(
             target_y,
             mask_bit,
             xi2_absorbing_evtype(event.kind),
+            None,
         )
         .map(|(_, _, _, c, _)| c)
         .unwrap_or_default();
@@ -1389,6 +1393,7 @@ fn pointer_event_fanout_to_state_inner(
             top_level_id,
             xi2_evt,
             xi_source.slave_deviceid,
+            None,
             None,
         );
         let label_clients = |cs: &[ClientId]| -> String {
@@ -1485,6 +1490,7 @@ fn pointer_event_fanout_to_state_inner(
                         target,
                         top_level_id_opt.unwrap_or(ROOT_WINDOW),
                         is_replay,
+                        true,
                     );
                     merge_dropped(&mut dropped, extras);
                     handled_core_via_grab = true;
@@ -1516,6 +1522,7 @@ fn pointer_event_fanout_to_state_inner(
                             target,
                             top_level_id_opt.unwrap_or(ROOT_WINDOW),
                             is_replay,
+                            true,
                         );
                         merge_dropped(&mut dropped, extras);
                     }
@@ -1546,6 +1553,7 @@ fn pointer_event_fanout_to_state_inner(
                     target,
                     top_level_id_opt.unwrap_or(ROOT_WINDOW),
                     is_replay,
+                    true,
                 );
                 merge_dropped(&mut dropped, extras);
             }
@@ -1711,6 +1719,7 @@ fn pointer_event_fanout_to_state_inner(
                     target,
                     top_level_id_opt.unwrap_or(ROOT_WINDOW),
                     is_replay,
+                    true,
                 );
                 merge_dropped(&mut dropped, extras);
                 delivered = true;
@@ -1794,14 +1803,83 @@ fn pointer_event_fanout_to_state_inner(
         } else {
             (target, target_x, target_y)
         };
-        let (nested_id, event_x, event_y, mut core_targets, propagation_child) = if is_crossing {
-            (
-                cross_start,
-                cross_x,
-                cross_y,
-                core_crossing_targets(state, cross_start, mask_bit),
-                ResourceId(0),
-            )
+        // The master XI2 form of this dispatch decides two things about the
+        // core copy: the one window where an XI2 selection absorbs it, and
+        // which clients it shadows. yserver shadows the core form per client
+        // when that client also gets the master XI2 copy. For crossings this is
+        // a yserver rule: Xorg dispatches core and XI2 separately
+        // (`dix/enterleave.c:596-607`). Other pointer kinds mirror
+        // `deliver_key_to_window`; without this, clients selecting both forms
+        // process clicks and motion twice. Skip the shadow on replay because the
+        // XI2 fanout below is skipped as well.
+        //
+        // Only the MASTER-pointer XI2 form duplicates the core event, so shadow
+        // core only for those clients (Chromium's Ozone X11 selects core + XI2
+        // on the master -> it must NOT get both). A client whose XI2 selection
+        // is a specific SLAVE device receives a distinct per-device event (Xorg
+        // delivers both core AND the slave XI2), so it must KEEP the core form.
+        // Enlightenment selects core ButtonPress on its canvas AND XI2 on the
+        // slave pointer; deduping it out of core left only the slave event (EFL
+        // routes that to its multi/touch handler as button 0), so no click ever
+        // registered on the e desktop.
+        //
+        // The master route resolves before the core walk. When the dispatch
+        // writes the master form (`master_form_written`, and no grab decides
+        // it), a selection counts only if its copy is allowed, so a denied XI2
+        // copy neither absorbs nor shadows. Crossings and a form that is not
+        // written keep the selection-only recipients.
+        let xi2_evt = xi2_evtype(event.kind);
+        // Dedup against the SAME window the core form is delivered to. For
+        // crossings that is the per-window `cross_start` (the XI2 fanout below
+        // also resolves crossings to that window); using the live deepest hit
+        // would compute the set for the wrong window and leak a double
+        // (core + XI2) crossing to a client selecting both on the window being
+        // left/entered.
+        let (dedup_target, _dedup_top_level) = if is_crossing {
+            (cross_start, state.top_level_for_target(cross_start))
+        } else {
+            (target, top_level_id)
+        };
+        let master_form_written = !is_crossing
+            && !is_replay
+            && replay_has_master_form
+            && (replay.is_some()
+                || xi_source.slave_deviceid.is_none()
+                || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID))
+            && !master_form_decided_by_grab(
+                state,
+                xi_source,
+                replay,
+                pointer_xi2_grab_delivery(state, handle_grabs, event.kind, xi_source),
+            );
+        let (master_route_window, shadowed) = if xi2_evt == 0 {
+            (None, Vec::new())
+        } else {
+            let window = xi2_route_window_for_source(
+                state,
+                dedup_target,
+                Xi2PointerForm::Master,
+                xi2_evt,
+                xi_source.slave_deviceid,
+                master_form_written.then_some(&mut receive),
+            );
+            let recipients = match window {
+                Some(window) if !is_replay => xi2_form_targets_for_source(
+                    state,
+                    window,
+                    Xi2PointerForm::Master,
+                    xi2_evt,
+                    xi_source.slave_deviceid,
+                    master_form_written.then_some(&mut receive),
+                ),
+                _ => Vec::new(),
+            };
+            (window, recipients)
+        };
+        let (nested_id, event_x, event_y, core_targets, propagation_child) = if is_crossing {
+            let mut core_targets = core_crossing_targets(state, cross_start, mask_bit);
+            core_targets.retain(|client| !shadowed.contains(client));
+            (cross_start, cross_x, cross_y, core_targets, ResourceId(0))
         } else {
             pointer_propagation_target_by_id(
                 state,
@@ -1810,65 +1888,15 @@ fn pointer_event_fanout_to_state_inner(
                 cross_y,
                 mask_bit,
                 xi2_absorbing_evtype(event.kind),
+                Some(CoreWalk {
+                    memo: &mut receive,
+                    absorbing_window: master_route_window,
+                    shadowed: &shadowed,
+                    event_type: core_pointer_event_type(event.kind),
+                }),
             )
             .unwrap_or((cross_start, cross_x, cross_y, Vec::new(), ResourceId(0)))
         };
-
-        // yserver shadows the core form per client when that client also gets
-        // XI2 on the same window. For crossings this is a yserver rule: Xorg
-        // dispatches core and XI2 separately (`dix/enterleave.c:596-607`).
-        // Other pointer kinds mirror `deliver_key_to_window`; without this,
-        // clients selecting both forms process clicks and motion twice. Skip
-        // on replay because the XI2 fanout below is skipped as well.
-        if !is_replay {
-            let xi2_evt = xi2_evtype(event.kind);
-            if xi2_evt != 0 {
-                // Dedup against the SAME window the core form was just
-                // delivered to. For crossings that is the per-window
-                // `cross_start` (the XI2 fanout below also resolves
-                // crossings to that window); using the live deepest hit
-                // here would compute the dedup set for the wrong window and
-                // leak a double (core + XI2) crossing to a client selecting
-                // both on the window being left/entered.
-                let (dedup_target, dedup_top_level) = if is_crossing {
-                    (cross_start, state.top_level_for_target(cross_start))
-                } else {
-                    (target, top_level_id)
-                };
-                let xi2_dedup = compute_xi2_targets_for_source(
-                    state,
-                    dedup_target,
-                    dedup_top_level,
-                    xi2_evt,
-                    xi_source.slave_deviceid,
-                    None,
-                );
-                // Only the MASTER-pointer XI2 form duplicates the core
-                // event, so shadow core only for those clients (Chromium's
-                // Ozone X11 selects core + XI2 on the master → it must NOT
-                // get both). A client whose XI2 selection is a specific
-                // SLAVE device receives a distinct per-device event (Xorg
-                // delivers both core AND the slave XI2), so it must KEEP
-                // the core form. Enlightenment selects core ButtonPress on
-                // its canvas AND XI2 on the slave pointer; deduping it out
-                // of core left only the slave event (EFL routes that to its
-                // multi/touch handler as button 0), so no click ever
-                // registered on the e desktop.
-                core_targets.retain(|c| {
-                    !xi2_dedup.contains(c)
-                        || xi_source.slave_deviceid.is_some_and(|slave_deviceid| {
-                            xi2_stamp_deviceid_for_source(
-                                state,
-                                *c,
-                                dedup_target,
-                                dedup_top_level,
-                                xi2_evt,
-                                Some(slave_deviceid),
-                            ) == slave_deviceid
-                        })
-                });
-            }
-        }
 
         if matches!(
             event.kind,
@@ -1908,6 +1936,7 @@ fn pointer_event_fanout_to_state_inner(
             target,
             top_level_id,
             is_replay,
+            false,
         );
         // Capture the core candidate. The final resolver compares it with
         // XI2 using Xorg's deepest-window, XI2-before-core ordering.
@@ -1976,13 +2005,7 @@ fn pointer_event_fanout_to_state_inner(
         _ => None,
     };
     let active_source_grab = active_grab_for_source(state, xi_source);
-    let xi2_grab_delivery = handle_grabs
-        && event.kind == PointerEventKind::ButtonPress
-        && active_source_grab.is_some_and(|grab| grab.passive)
-        && state
-            .xi1_frozen
-            .get(&source_device_id)
-            .is_some_and(|freeze| freeze.stored.is_some());
+    let xi2_grab_delivery = pointer_xi2_grab_delivery(state, handle_grabs, event.kind, xi_source);
     let owner_events_slave_route = if xi2_grab_delivery
         && let Some(grab) = grab_for_form(state, xi_source, Xi2PointerForm::Slave, replay)
         && grab.passive
@@ -2129,6 +2152,30 @@ fn pointer_event_fanout_to_state_inner(
     // every path window that selected it. Coalesce-safe: for the common
     // case the producer's window IS the deepest hit, so this is a no-op.
     // Clients reached only through the slave's earlier window.
+    //
+    // Which forms this dispatch writes through a memo-decided route. A form
+    // that is not written, or whose delivery a grab owns or redirects (its
+    // owner's copy is a fixed recipient, checked at the write), routes its
+    // natural selectors by selection only. The slave press route is converted
+    // in a later task, so its copies are checked at the write as well.
+    let xi2_crossing = matches!(
+        event.kind,
+        PointerEventKind::EnterNotify | PointerEventKind::LeaveNotify
+    );
+    let slave_form_checked = !xi2_crossing
+        && xi_source.slave_deviceid.is_some()
+        && replay_has_slave_form
+        && button_transition.source_accepted
+        && owner_events_slave_route.is_none()
+        && slave_press_delivery.is_none()
+        && !xi2_grab_delivery;
+    let master_form_checked = !xi2_crossing
+        && replay_has_master_form
+        && button_transition.master_accepted
+        && (replay.is_some()
+            || xi_source.slave_deviceid.is_none()
+            || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID))
+        && !master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let mut xi2_slave_only_targets: Vec<ClientId> = Vec::new();
     let mut xi2_targets = if matches!(
         event.kind,
@@ -2152,9 +2199,16 @@ fn pointer_event_fanout_to_state_inner(
             xi2_evtype,
             xi_source.slave_deviceid,
             slave_press_delivery.as_ref(),
+            Some(FormChecks {
+                memo: &mut receive,
+                slave: slave_form_checked,
+                master: master_form_checked,
+            }),
         );
         if slave_pass_target != target {
             // The slave's form is routed from the sprite's previous window.
+            // The master's copies were decided at the live target, so only the
+            // slave form uses the memo here.
             let earlier = compute_xi2_targets_for_source(
                 state,
                 slave_pass_target,
@@ -2162,6 +2216,11 @@ fn pointer_event_fanout_to_state_inner(
                 xi2_evtype,
                 xi_source.slave_deviceid,
                 slave_press_delivery.as_ref(),
+                Some(FormChecks {
+                    memo: &mut receive,
+                    slave: slave_form_checked,
+                    master: false,
+                }),
             );
             xi2_slave_only_targets = earlier
                 .iter()
@@ -2515,6 +2574,11 @@ fn pointer_event_fanout_to_state_inner(
             xi2_evtype,
             xi_source.slave_deviceid,
             slave_press_delivery.as_ref(),
+            Some(FormChecks {
+                memo: &mut receive,
+                slave: slave_form_checked,
+                master: master_form_checked,
+            }),
         );
         let wants_slave_at_target = wants_slave;
         if slave_pass_target != target {
@@ -2526,9 +2590,19 @@ fn pointer_event_fanout_to_state_inner(
                 xi2_evtype,
                 xi_source.slave_deviceid,
                 slave_press_delivery.as_ref(),
+                Some(FormChecks {
+                    memo: &mut receive,
+                    slave: slave_form_checked,
+                    master: false,
+                }),
             )
             .1;
         }
+        // The selection-decided answers, before a grab adds its owner: a copy
+        // is decided by the memo only when its form is checked and this
+        // client's selection made it a recipient.
+        let slave_copy_decided = slave_form_checked && wants_slave;
+        let master_copy_decided = master_form_checked && wants_master;
         // Exact slave grabs use their XI2 mask/device identity without a
         // separate XISelectEvents selection; detached sources have no master
         // cooked-event fallback.
@@ -2678,6 +2752,7 @@ fn pointer_event_fanout_to_state_inner(
                             form,
                             xi2_evtype,
                             xi_source.slave_deviceid,
+                            slave_copy_decided.then_some(&mut receive),
                         )
                         .unwrap_or(target),
                     }
@@ -2688,6 +2763,7 @@ fn pointer_event_fanout_to_state_inner(
                         form,
                         xi2_evtype,
                         xi_source.slave_deviceid,
+                        master_copy_decided.then_some(&mut receive),
                     )
                     .unwrap_or(target)
                 };
@@ -2788,20 +2864,39 @@ fn pointer_event_fanout_to_state_inner(
                     }
                 }
             };
-            let extras = if is_crossing_evt {
-                let description = crate::xinput::xi2_event_description(xi2_evtype);
-                let events = EventBatch::new(std::slice::from_ref(&description));
-                fanout_event_to_clients_with_receive(
-                    state,
-                    std::slice::from_ref(cid),
-                    EventSubject::Window(ev_win),
-                    &events,
-                    encode,
+            // A copy the memo decided is written as it stands. Any other copy
+            // (a grab owner's, a slave press route's, one a form's selection
+            // did not give this client) is checked here, once, at its window.
+            let description = crate::xinput::xi2_event_description(xi2_evtype);
+            let events = EventBatch::new(std::slice::from_ref(&description));
+            let copy_decided = match form {
+                Xi2PointerForm::Slave => slave_copy_decided,
+                Xi2PointerForm::Master => master_copy_decided,
+            };
+            let (allowed, extras) = if is_crossing_evt {
+                (
+                    true,
+                    fanout_event_to_clients_with_receive(
+                        state,
+                        std::slice::from_ref(cid),
+                        EventSubject::Window(ev_win),
+                        &events,
+                        encode,
+                    ),
                 )
             } else {
-                fanout_event_to_clients(state, std::slice::from_ref(cid), encode)
+                // `scroll_motion_only_grab` writes no bytes, so it asks nothing.
+                let allowed = copy_decided
+                    || scroll_motion_only_grab
+                    || receive_allows(state, *cid, EventSubject::Window(ev_win), &events);
+                let extras = if allowed {
+                    fanout_event_to_clients(state, std::slice::from_ref(cid), encode)
+                } else {
+                    Vec::new()
+                };
+                (allowed, extras)
             };
-            let delivered = !extras.contains(cid);
+            let delivered = allowed && !extras.contains(cid);
             merge_dropped(&mut dropped, extras);
             if event.kind == PointerEventKind::ButtonPress
                 && button_want
@@ -3371,6 +3466,7 @@ fn resolve_slave_press_delivery(
             Xi2PointerForm::Slave,
             xi2_evtype(PointerEventKind::ButtonPress),
             Some(deviceid),
+            None,
         );
         if !xi2_recipients.is_empty() {
             return SlavePressDelivery::Xi2 {
@@ -4006,6 +4102,39 @@ fn active_pointer_grab_target(
     ))
 }
 
+/// The activating press of a passive grab whose event is stored: the grab
+/// owner's copy is delivered on the grab window, whatever the selections say.
+fn pointer_xi2_grab_delivery(
+    state: &ServerState,
+    handle_grabs: bool,
+    kind: PointerEventKind,
+    xi_source: PointerXiSource,
+) -> bool {
+    let source_device_id = xi_source.slave_deviceid.unwrap_or(xi_source.sourceid);
+    handle_grabs
+        && kind == PointerEventKind::ButtonPress
+        && active_grab_for_source(state, xi_source).is_some_and(|grab| grab.passive)
+        && state
+            .xi1_frozen
+            .get(&source_device_id)
+            .is_some_and(|freeze| freeze.stored.is_some())
+}
+
+/// Whether a grab decides the master form's recipients, so its natural
+/// selectors are not checked: an XI2 grab delivery, or a master grab with a
+/// live owner.
+fn master_form_decided_by_grab(
+    state: &ServerState,
+    xi_source: PointerXiSource,
+    replay: Option<PointerReplay>,
+    xi2_grab_delivery: bool,
+) -> bool {
+    xi2_grab_delivery
+        || grab_for_form(state, xi_source, Xi2PointerForm::Master, replay)
+            .and_then(|grab| active_pointer_grab_target(state, grab))
+            .is_some()
+}
+
 struct DeferredCorePointerEvent {
     target: ClientId,
     window: ResourceId,
@@ -4054,6 +4183,7 @@ fn fanout_core_pointer_event_ordered(
     natural_target: ResourceId,
     top_level: ResourceId,
     is_replay: bool,
+    fresh_check: bool,
 ) -> Vec<ClientId> {
     let defer_slave_form = !is_replay
         && source.slave_deviceid.is_some()
@@ -4061,6 +4191,12 @@ fn fanout_core_pointer_event_ordered(
             event.kind,
             PointerEventKind::EnterNotify | PointerEventKind::LeaveNotify
         );
+    // `fresh_check`: `targets` are fixed recipients (a grab owner), so this
+    // write is the attempt Receive is asked about. Otherwise a walk decided
+    // them and asked already. A copy deferred behind the slave pass is checked
+    // here, when it is admitted; the flush writes it unchecked.
+    let description = EventDescription::core(core_pointer_event_type(event.kind));
+    let events = EventBatch::new(std::slice::from_ref(&description));
     let mut immediate = Vec::with_capacity(targets.len());
     for target in targets {
         let has_slave_form = defer_slave_form
@@ -4073,20 +4209,24 @@ fn fanout_core_pointer_event_ordered(
                     xi2_evtype(event.kind),
                     Some(slave_deviceid),
                     None,
+                    None,
                 )
                 .1
             });
         if has_slave_form {
-            defer_core_pointer_event(
-                deferred,
-                std::slice::from_ref(target),
-                window,
-                child,
-                event,
-                event_x,
-                event_y,
-                focus,
-            );
+            if !fresh_check || receive_allows(state, *target, EventSubject::Window(window), &events)
+            {
+                defer_core_pointer_event(
+                    deferred,
+                    std::slice::from_ref(target),
+                    window,
+                    child,
+                    event,
+                    event_x,
+                    event_y,
+                    focus,
+                );
+            }
         } else {
             immediate.push(*target);
         }
@@ -4107,13 +4247,13 @@ fn fanout_core_pointer_event_ordered(
             focus,
         );
     };
-    let event_type = match event.kind {
-        PointerEventKind::EnterNotify => 7,
-        PointerEventKind::LeaveNotify => 8,
-        _ => return fanout_event_to_clients(state, &immediate, encode),
-    };
-    let description = EventDescription::core(event_type);
-    let events = EventBatch::new(std::slice::from_ref(&description));
+    let is_crossing = matches!(
+        event.kind,
+        PointerEventKind::EnterNotify | PointerEventKind::LeaveNotify
+    );
+    if !is_crossing && !fresh_check {
+        return fanout_event_to_clients(state, &immediate, encode);
+    }
     fanout_event_to_clients_with_receive(
         state,
         &immediate,
@@ -4121,6 +4261,17 @@ fn fanout_core_pointer_event_ordered(
         &events,
         encode,
     )
+}
+
+/// The core event code of a pointer event.
+fn core_pointer_event_type(kind: PointerEventKind) -> u8 {
+    match kind {
+        PointerEventKind::ButtonPress => 4,
+        PointerEventKind::ButtonRelease => 5,
+        PointerEventKind::MotionNotify => 6,
+        PointerEventKind::EnterNotify => 7,
+        PointerEventKind::LeaveNotify => 8,
+    }
 }
 
 fn fanout_deferred_core_pointer_event(
@@ -4505,19 +4656,33 @@ fn xi2_form_selected_on_for_source(
 /// Route one XI2 device form using Xorg's `DeliverDeviceEvents` rule: walk
 /// leaf-to-root and stop at the first window with a matching selection.
 /// Every selector on that window receives the form; selectors on higher
-/// ancestors do not receive duplicate copies.
+/// ancestors do not receive duplicate copies. With a memo, a selection counts
+/// only if its copy is allowed.
 fn xi2_route_window_for_source(
     state: &ServerState,
     target: ResourceId,
     form: Xi2PointerForm,
     evtype: u16,
     slave_deviceid: Option<u16>,
+    mut receive: Option<&mut ReceiveMemo>,
 ) -> Option<ResourceId> {
     let mut window = target;
     for _ in 0..256 {
-        if state.clients.values().any(|client| {
-            xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
-        }) {
+        let selected = match receive.as_deref_mut() {
+            Some(memo) => !xi2_form_targets_for_source(
+                state,
+                window,
+                form,
+                evtype,
+                slave_deviceid,
+                Some(memo),
+            )
+            .is_empty(),
+            None => state.clients.values().any(|client| {
+                xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+            }),
+        };
+        if selected {
             return Some(window);
         }
         if window == ROOT_WINDOW {
@@ -4528,21 +4693,49 @@ fn xi2_route_window_for_source(
     None
 }
 
+/// The clients that selected `form` of `evtype` on `window`. With a memo, only
+/// those whose copy at `window` is allowed (the form's description is the one
+/// XI2 description for both forms, so a client's slave and master forms at
+/// one window share one check).
 fn xi2_form_targets_for_source(
     state: &ServerState,
     window: ResourceId,
     form: Xi2PointerForm,
     evtype: u16,
     slave_deviceid: Option<u16>,
+    mut receive: Option<&mut ReceiveMemo>,
 ) -> Vec<ClientId> {
-    state
-        .clients
-        .iter()
-        .filter_map(|(id, client)| {
-            xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
-                .then_some(ClientId(*id))
-        })
-        .collect()
+    let description = crate::xinput::xi2_event_description(evtype);
+    let batch = EventBatch::new(std::slice::from_ref(&description));
+    let mut targets = Vec::new();
+    for (id, client) in &state.clients {
+        if xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+            && receive.as_deref_mut().is_none_or(|memo| {
+                memo.allows(state, ClientId(*id), EventSubject::Window(window), &batch)
+            })
+        {
+            targets.push(ClientId(*id));
+        }
+    }
+    targets
+}
+
+/// A memo and which XI2 forms of one call are checked through it. An unchecked
+/// form, like no memo at all, routes by selection only.
+pub(super) struct FormChecks<'a> {
+    pub(super) memo: &'a mut ReceiveMemo,
+    pub(super) slave: bool,
+    pub(super) master: bool,
+}
+
+impl FormChecks<'_> {
+    fn memo_for(&mut self, form: Xi2PointerForm) -> Option<&mut ReceiveMemo> {
+        let checked = match form {
+            Xi2PointerForm::Slave => self.slave,
+            Xi2PointerForm::Master => self.master,
+        };
+        checked.then_some(&mut *self.memo)
+    }
 }
 
 /// The one XI2 form a crossing is delivered in. Xorg computes Enter/Leave
@@ -4577,7 +4770,7 @@ fn xi2_crossing_targets_for_source(
             .collect(),
         _ => {
             let (form, _) = xi2_crossing_form(xi_source);
-            xi2_form_targets_for_source(state, window, form, evtype, xi_source.slave_deviceid)
+            xi2_form_targets_for_source(state, window, form, evtype, xi_source.slave_deviceid, None)
         }
     }
 }
@@ -4588,9 +4781,10 @@ pub(crate) fn xi2_master_selectors(
     window: ResourceId,
     evtype: u16,
 ) -> Vec<ClientId> {
-    xi2_form_targets_for_source(state, window, Xi2PointerForm::Master, evtype, None)
+    xi2_form_targets_for_source(state, window, Xi2PointerForm::Master, evtype, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_xi2_targets_for_source(
     state: &ServerState,
     target: yserver_protocol::x11::ResourceId,
@@ -4598,6 +4792,7 @@ fn compute_xi2_targets_for_source(
     xi2_evtype: u16,
     slave_deviceid: Option<u16>,
     slave_press_delivery: Option<&SlavePressDelivery>,
+    mut receive: Option<FormChecks<'_>>,
 ) -> Vec<ClientId> {
     let mut xi2_targets: Vec<ClientId> = Vec::new();
     if xi2_evtype == 0 {
@@ -4609,43 +4804,37 @@ fn compute_xi2_targets_for_source(
         [None, Some(Xi2PointerForm::Master)]
     };
     for form in forms.into_iter().flatten() {
-        let route = if form == Xi2PointerForm::Slave {
-            match slave_press_delivery {
-                Some(SlavePressDelivery::Xi2 { window, recipients }) => {
+        let route = if form == Xi2PointerForm::Slave
+            && let Some(delivery) = slave_press_delivery
+        {
+            match delivery {
+                SlavePressDelivery::Xi2 { window, recipients } => {
                     Some((*window, recipients.clone()))
                 }
-                Some(SlavePressDelivery::Xi1 { .. } | SlavePressDelivery::None) => None,
-                None => {
-                    xi2_route_window_for_source(state, target, form, xi2_evtype, slave_deviceid)
-                        .map(|window| {
-                            (
-                                window,
-                                xi2_form_targets_for_source(
-                                    state,
-                                    window,
-                                    form,
-                                    xi2_evtype,
-                                    slave_deviceid,
-                                ),
-                            )
-                        })
-                }
+                SlavePressDelivery::Xi1 { .. } | SlavePressDelivery::None => None,
             }
         } else {
-            xi2_route_window_for_source(state, target, form, xi2_evtype, slave_deviceid).map(
-                |window| {
-                    (
-                        window,
-                        xi2_form_targets_for_source(
-                            state,
-                            window,
-                            form,
-                            xi2_evtype,
-                            slave_deviceid,
-                        ),
-                    )
-                },
+            xi2_route_window_for_source(
+                state,
+                target,
+                form,
+                xi2_evtype,
+                slave_deviceid,
+                receive.as_mut().and_then(|checks| checks.memo_for(form)),
             )
+            .map(|window| {
+                (
+                    window,
+                    xi2_form_targets_for_source(
+                        state,
+                        window,
+                        form,
+                        xi2_evtype,
+                        slave_deviceid,
+                        receive.as_mut().and_then(|checks| checks.memo_for(form)),
+                    ),
+                )
+            })
         };
         if let Some((_window, recipients)) = route {
             for cid in recipients {
@@ -4692,67 +4881,6 @@ fn compute_xi2_raw_targets(
     (slave_targets, master_targets)
 }
 
-/// The XI2 `deviceid` an event delivered to `cid` carries, given the
-/// device that client selected on for this `(target, top_level)` pair.
-/// A specific-slave selection yields the slave id; a master /
-/// `XIAllMasterDevices` / `XIAllDevices` selection yields the master id.
-/// Mirrors `xi2_mask_for_client`'s window/device precedence.
-///
-/// Two uses: it picks the deviceid stamped on the delivered XI2 event,
-/// and it decides whether that XI2 event *duplicates* the core event
-/// (only the master form does) and must therefore shadow core delivery.
-fn xi2_stamp_deviceid_for_source(
-    state: &ServerState,
-    cid: ClientId,
-    target: ResourceId,
-    _top_level: ResourceId,
-    evtype: u16,
-    slave_deviceid: Option<u16>,
-) -> u16 {
-    let Some(client) = state.clients.get(&cid.0) else {
-        return XI2_MASTER_POINTER_DEVICE_ID;
-    };
-    if xi2_route_window_for_source(
-        state,
-        target,
-        Xi2PointerForm::Master,
-        evtype,
-        slave_deviceid,
-    )
-    .is_some_and(|window| {
-        xi2_form_selected_on_for_source(
-            client,
-            window,
-            Xi2PointerForm::Master,
-            evtype,
-            slave_deviceid,
-        )
-    }) {
-        return XI2_MASTER_POINTER_DEVICE_ID;
-    }
-    if let Some(slave_deviceid) = slave_deviceid
-        && xi2_route_window_for_source(
-            state,
-            target,
-            Xi2PointerForm::Slave,
-            evtype,
-            Some(slave_deviceid),
-        )
-        .is_some_and(|window| {
-            xi2_form_selected_on_for_source(
-                client,
-                window,
-                Xi2PointerForm::Slave,
-                evtype,
-                Some(slave_deviceid),
-            )
-        })
-    {
-        return slave_deviceid;
-    }
-    XI2_MASTER_POINTER_DEVICE_ID
-}
-
 /// Which stamped forms of a pointer XI2 event `cid` should receive for
 /// `evtype`, mirroring Xorg's per-device delivery: the MASTER form if it
 /// selected under the concrete master pointer, `XIAllMasterDevices(1)`,
@@ -4772,47 +4900,52 @@ fn xi2_pointer_forms_for_source(
     evtype: u16,
     slave_deviceid: Option<u16>,
     slave_press_delivery: Option<&SlavePressDelivery>,
+    mut receive: Option<FormChecks<'_>>,
 ) -> (bool, bool) {
     let Some(client) = state.clients.get(&cid.0) else {
         return (false, false);
     };
-    let master = xi2_route_window_for_source(
-        state,
-        target,
-        Xi2PointerForm::Master,
-        evtype,
-        slave_deviceid,
-    )
-    .is_some_and(|window| {
-        xi2_form_selected_on_for_source(
-            client,
-            window,
-            Xi2PointerForm::Master,
-            evtype,
-            slave_deviceid,
-        )
-    });
+    // A checked form counts the client only when its copy at the route window
+    // is allowed. The route walk asked every selector of that window already,
+    // so this reads the memo.
+    let mut selected_at_route = |form: Xi2PointerForm, slave_deviceid: Option<u16>| {
+        let memo = receive.as_mut().and_then(|checks| checks.memo_for(form));
+        let (window, memo) = match memo {
+            Some(memo) => (
+                xi2_route_window_for_source(
+                    state,
+                    target,
+                    form,
+                    evtype,
+                    slave_deviceid,
+                    Some(&mut *memo),
+                ),
+                Some(memo),
+            ),
+            None => (
+                xi2_route_window_for_source(state, target, form, evtype, slave_deviceid, None),
+                None,
+            ),
+        };
+        window.is_some_and(|window| {
+            xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+                && memo.is_none_or(|memo| {
+                    let description = crate::xinput::xi2_event_description(evtype);
+                    memo.allows(
+                        state,
+                        cid,
+                        EventSubject::Window(window),
+                        &EventBatch::new(std::slice::from_ref(&description)),
+                    )
+                })
+        })
+    };
+    let master = selected_at_route(Xi2PointerForm::Master, slave_deviceid);
     let slave = match slave_press_delivery {
         Some(SlavePressDelivery::Xi2 { recipients, .. }) => recipients.contains(&cid),
         Some(SlavePressDelivery::Xi1 { .. } | SlavePressDelivery::None) => false,
-        None => slave_deviceid.is_some_and(|device_id| {
-            xi2_route_window_for_source(
-                state,
-                target,
-                Xi2PointerForm::Slave,
-                evtype,
-                Some(device_id),
-            )
-            .is_some_and(|window| {
-                xi2_form_selected_on_for_source(
-                    client,
-                    window,
-                    Xi2PointerForm::Slave,
-                    evtype,
-                    Some(device_id),
-                )
-            })
-        }),
+        None => slave_deviceid
+            .is_some_and(|device_id| selected_at_route(Xi2PointerForm::Slave, Some(device_id))),
     };
     (master, slave)
 }

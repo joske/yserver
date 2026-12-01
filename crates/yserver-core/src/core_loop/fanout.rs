@@ -197,13 +197,14 @@ fn xi2_pointer_selected_on(state: &ServerState, window: ResourceId, evtype: u16)
 /// instead). Without an accurate `child`, fvwm3's `Mouse 1 R A Menu`
 /// binding fires on every click anywhere in the screen.
 #[must_use]
-pub fn pointer_propagation_target_by_id(
+pub(crate) fn pointer_propagation_target_by_id(
     state: &ServerState,
     start: ResourceId,
     start_x: i16,
     start_y: i16,
     mask_bits: u32,
     xi2_evtype: Option<u16>,
+    mut walk: Option<CoreWalk<'_>>,
 ) -> Option<(ResourceId, i16, i16, Vec<ClientId>, ResourceId)> {
     let mut current = start;
     let mut x = start_x;
@@ -217,14 +218,44 @@ pub fn pointer_propagation_target_by_id(
         // frame, handing the WM a press Xorg never sends. That armed
         // OpenBox's drag state, so a later bare MotionNotify started a
         // Move/Resize with no button held (#141).
-        if let Some(evtype) = xi2_evtype
-            && xi2_pointer_selected_on(state, current, evtype)
-        {
-            return None;
+        //
+        // Under Receive the absorbing window is the master form's route
+        // window, the first window whose XI2 copy is allowed.
+        if let Some(evtype) = xi2_evtype {
+            let absorbs = match &walk {
+                Some(walk) => walk.absorbing_window == Some(current),
+                None => xi2_pointer_selected_on(state, current, evtype),
+            };
+            if absorbs {
+                return None;
+            }
         }
         let subs = subscribers_by_id(state, current, mask_bits);
         if !subs.is_empty() {
-            return Some((current, x, y, subs, child.unwrap_or(ResourceId(0))));
+            let Some(walk) = walk.as_mut() else {
+                return Some((current, x, y, subs, child.unwrap_or(ResourceId(0))));
+            };
+            // A shadowed subscriber stops the walk with no check. The others
+            // are checked; an allowed one stops the walk too, and a denied
+            // copy is a non-delivery that lets it continue.
+            let description = EventDescription::core(walk.event_type);
+            let batch = EventBatch::new(std::slice::from_ref(&description));
+            let mut stops = false;
+            let mut recipients = Vec::with_capacity(subs.len());
+            for sub in subs {
+                if walk.shadowed.contains(&sub) {
+                    stops = true;
+                } else if walk
+                    .memo
+                    .allows(state, sub, EventSubject::Window(current), &batch)
+                {
+                    stops = true;
+                    recipients.push(sub);
+                }
+            }
+            if stops {
+                return Some((current, x, y, recipients, child.unwrap_or(ResourceId(0))));
+            }
         }
         let window = state.resources.window(current)?;
         if window.parent == current {
@@ -304,6 +335,63 @@ pub(crate) fn receive_allows(
         state.check_receive(client, subject, events, state.receive_request),
         Decision::Deny(_)
     )
+}
+
+/// The Receive results of one input dispatch, one per (client, subject,
+/// batch). A routing decision and the write that follows it share the result,
+/// so a client is asked once per attempt. With no policy installed nothing is
+/// asked and nothing is stored.
+///
+/// The access types derive `Eq` but not `Hash`, so the entries are a small
+/// `Vec` compared by equality.
+pub(crate) struct ReceiveMemo {
+    entries: Vec<(ClientId, EventSubject, Vec<EventDescription>, bool)>,
+}
+
+impl ReceiveMemo {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// First call per (client, subject, batch) asks `receive_allows`; later
+    /// calls return the stored result without asking.
+    pub(crate) fn allows(
+        &mut self,
+        state: &ServerState,
+        client: ClientId,
+        subject: EventSubject,
+        events: &EventBatch<'_>,
+    ) -> bool {
+        if !state.policies_installed() {
+            return true;
+        }
+        if let Some((.., allowed)) = self
+            .entries
+            .iter()
+            .find(|(c, s, e, _)| *c == client && *s == subject && e.as_slice() == events.events())
+        {
+            return *allowed;
+        }
+        let allowed = receive_allows(state, client, subject, events);
+        self.entries
+            .push((client, subject, events.events().to_vec(), allowed));
+        allowed
+    }
+}
+
+/// How the core propagation walk of one pointer dispatch uses Receive.
+pub(crate) struct CoreWalk<'a> {
+    pub(crate) memo: &'a mut ReceiveMemo,
+    /// The master XI2 form's route window: the one window where an XI2
+    /// selection absorbs the core copy.
+    pub(crate) absorbing_window: Option<ResourceId>,
+    /// Clients whose core copy the allowed master XI2 copy shadows.
+    pub(crate) shadowed: &'a [ClientId],
+    /// The core event code of the copy (ButtonPress 4, ButtonRelease 5,
+    /// MotionNotify 6).
+    pub(crate) event_type: u8,
 }
 
 fn fanout_event_to_clients_inner<F>(
@@ -886,7 +974,8 @@ mod tests {
                 5,
                 5,
                 0x0000_0004,
-                Some(XI_BUTTON_PRESS)
+                Some(XI_BUTTON_PRESS),
+                None,
             )
             .is_none(),
             "an XI2 master-device selection must absorb the core press, \
@@ -902,6 +991,7 @@ mod tests {
             5,
             0x0000_0004,
             Some(XI_BUTTON_PRESS),
+            None,
         )
         .expect("a slave-device XI2 selection must not absorb the core press");
         assert_eq!(win, FRAME);
@@ -911,7 +1001,7 @@ mod tests {
         // unchanged: Enter/Leave are not routed by the flavour-ordered loop.
         let state = build(1);
         let (win, _, _, _, _) =
-            pointer_propagation_target_by_id(&state, CHILD, 5, 5, 0x0000_0004, None)
+            pointer_propagation_target_by_id(&state, CHILD, 5, 5, 0x0000_0004, None, None)
                 .expect("without an absorbing evtype the walk still finds the frame");
         assert_eq!(win, FRAME);
     }

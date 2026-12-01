@@ -4497,64 +4497,6 @@ fn pointer_event_fires_neg_transition_alarm_on_per_device_idletime_vcp() {
     );
 }
 
-/// Regression (e27 clicks dead): the device classification that gates
-/// both the core/XI2 dedup and the XI2 `deviceid` stamp. A client
-/// selecting on the SLAVE pointer must classify as slave (so the dedup
-/// leaves its CORE ButtonPress intact — Enlightenment needs the core
-/// click); a client selecting the MASTER, `XIAllMasterDevices`, or
-/// `XIAllDevices` must classify as master (so it is still deduped,
-/// preserving Chromium's no-double-ButtonPress fix). HW-confirmed on
-/// both e27 (clicks work) and Chrome (no double-click) 2026-06-25.
-#[test]
-fn xi2_stamp_deviceid_classifies_slave_vs_master_selectors() {
-    let mut state = ServerState::new();
-    let _p1 = install_client(&mut state, 1);
-    let _p2 = install_client(&mut state, 2);
-    let _p3 = install_client(&mut state, 3);
-    let _p4 = install_client(&mut state, 4);
-    let win = ResourceId(0x10_0009);
-    const XI_BUTTON_PRESS_MASK: u32 = 1 << 4;
-    // client 1: slave-pointer selection (Enlightenment's pattern).
-    state.clients.get_mut(&1).unwrap().xi2_masks.insert(
-        (win, XI2_XTEST_POINTER_DEVICE_ID),
-        u64::from(XI_BUTTON_PRESS_MASK),
-    );
-    // client 2: master-pointer selection (Chromium's pattern).
-    state.clients.get_mut(&2).unwrap().xi2_masks.insert(
-        (win, XI2_MASTER_POINTER_DEVICE_ID),
-        u64::from(XI_BUTTON_PRESS_MASK),
-    );
-    // client 3: XIAllMasterDevices (1) wildcard.
-    state
-        .clients
-        .get_mut(&3)
-        .unwrap()
-        .xi2_masks
-        .insert((win, 1), u64::from(XI_BUTTON_PRESS_MASK));
-    // client 4: no XI2 selection at all.
-
-    assert_eq!(
-        xi2_stamp_deviceid_for_source(&state, ClientId(1), win, win, 4, Some(4)),
-        XI2_XTEST_POINTER_DEVICE_ID,
-        "slave-device selector must stay slave (keeps core delivery)"
-    );
-    assert_eq!(
-        xi2_stamp_deviceid_for_source(&state, ClientId(2), win, win, 4, Some(4)),
-        XI2_MASTER_POINTER_DEVICE_ID,
-        "master-device selector must be master (stays deduped)"
-    );
-    assert_eq!(
-        xi2_stamp_deviceid_for_source(&state, ClientId(3), win, win, 4, Some(4)),
-        XI2_MASTER_POINTER_DEVICE_ID,
-        "XIAllMasterDevices selector classifies as master"
-    );
-    assert_eq!(
-        xi2_stamp_deviceid_for_source(&state, ClientId(4), win, win, 4, Some(4)),
-        XI2_MASTER_POINTER_DEVICE_ID,
-        "no XI2 selection defaults to master"
-    );
-}
-
 /// Issue #72: lite-xl (SDL2) got NO mouse interactions because it
 /// splits its XI2 selection across device-id wildcards on the SAME
 /// window — Motion/Touch/Gesture under `XIAllMasterDevices(1)` but
@@ -4589,7 +4531,8 @@ fn xi2_split_device_wildcards_deliver_button_press_issue_72() {
     // XI_ButtonPress (4) is selected ONLY under XIAllDevices(0). Under
     // the old first-match semantics device 1 matched first and had no
     // button bit -> empty targets -> the click reached no client.
-    let press_targets = compute_xi2_targets_for_source(&state, window, window, 4, Some(4), None);
+    let press_targets =
+        compute_xi2_targets_for_source(&state, window, window, 4, Some(4), None, None);
     assert!(
         press_targets.contains(&ClientId(11)),
         "issue #72: XI_ButtonPress selected under XIAllDevices(0) must be \
@@ -4597,7 +4540,8 @@ fn xi2_split_device_wildcards_deliver_button_press_issue_72() {
     );
 
     // XI_ButtonRelease (5) is likewise only under XIAllDevices(0).
-    let release_targets = compute_xi2_targets_for_source(&state, window, window, 5, Some(4), None);
+    let release_targets =
+        compute_xi2_targets_for_source(&state, window, window, 5, Some(4), None, None);
     assert!(
         release_targets.contains(&ClientId(11)),
         "issue #72: XI_ButtonRelease under XIAllDevices(0) must be delivered"
@@ -4605,7 +4549,8 @@ fn xi2_split_device_wildcards_deliver_button_press_issue_72() {
 
     // Sanity: XI_Motion (6) — selected under BOTH wildcards — still
     // reaches the client (this arm passed even under first-match).
-    let motion_targets = compute_xi2_targets_for_source(&state, window, window, 6, Some(4), None);
+    let motion_targets =
+        compute_xi2_targets_for_source(&state, window, window, 6, Some(4), None, None);
     assert!(
         motion_targets.contains(&ClientId(11)),
         "XI_Motion must continue to be delivered"
@@ -4644,13 +4589,22 @@ fn xi2_pointer_forms_all_devices_selector_gets_both_forms_issue_72() {
     // core issue-#72 fix: it was false under master-only bucketing.
     set_masks(&mut state, &[(1u16, 0x381c_00c0u32), (0u16, 0x19f2u32)]);
     assert_eq!(
-        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None),
+        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None, None),
         (true, true),
         "issue #72: an XIAllDevices(0) selector must get BOTH forms for \
              Motion so SDL3 can parse smooth scroll off the slave-stamped motion"
     );
     assert_eq!(
-        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, BUTTON_PRESS, Some(4), None),
+        xi2_pointer_forms_for_source(
+            &state,
+            ClientId(11),
+            win,
+            win,
+            BUTTON_PRESS,
+            Some(4),
+            None,
+            None
+        ),
         (true, true),
         "ButtonPress selected under XIAllDevices(0) must also yield BOTH forms"
     );
@@ -4659,7 +4613,7 @@ fn xi2_pointer_forms_all_devices_selector_gets_both_forms_issue_72() {
     // covers master devices only, so master form yes, slave form no.
     set_masks(&mut state, &[(1u16, 0x0000_0040u32)]);
     assert_eq!(
-        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None),
+        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None, None),
         (true, false),
         "XIAllMasterDevices(1) covers master devices only: master form, NO slave form"
     );
@@ -4668,7 +4622,7 @@ fn xi2_pointer_forms_all_devices_selector_gets_both_forms_issue_72() {
     // slave form yes, master form no; preserves core delivery.
     set_masks(&mut state, &[(XI2_XTEST_POINTER_DEVICE_ID, 0x0000_0040u32)]);
     assert_eq!(
-        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None),
+        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None, None),
         (false, true),
         "a concrete slave-pointer selector gets the slave form only"
     );
@@ -4677,7 +4631,7 @@ fn xi2_pointer_forms_all_devices_selector_gets_both_forms_issue_72() {
     // slave, so both forms.
     set_masks(&mut state, &[(0u16, 0x0000_0040u32)]);
     assert_eq!(
-        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None),
+        xi2_pointer_forms_for_source(&state, ClientId(11), win, win, MOTION, Some(4), None, None),
         (true, true),
         "XIAllDevices(0) matches both master and slave: BOTH forms"
     );

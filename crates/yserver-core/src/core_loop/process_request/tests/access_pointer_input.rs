@@ -159,7 +159,6 @@ const P1: Row = Row {
 /// Mutation: the core walk stops at any window with a core selector, without
 /// asking Receive (selection-only stop). A then never sees the press.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p1_denied_core_selector_does_not_stop_the_core_walk() {
     check_row(&P1);
 }
@@ -203,7 +202,6 @@ const P2: Row = Row {
 /// Mutation: an XI2 selection absorbs the walk whether or not its copy is
 /// allowed (selection-only absorption), or the denied XI2 copy is checked twice.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p2_denied_xi2_selector_does_not_absorb_core() {
     check_row(&P2);
 }
@@ -247,7 +245,6 @@ const P3: Row = Row {
 /// Mutation: the XI2 route window is the first window with a selection rather
 /// than the first with an allowed one, so the denied copy at C ends the walk.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p3_xi2_walk_skips_a_denied_window() {
     check_row(&P3);
 }
@@ -315,7 +312,6 @@ const P4_DENIED: Row = Row {
 /// Mutation: the slave and master forms each ask Receive (two calls for B),
 /// or the master form is checked at the slave pass's window.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p4_slave_and_master_forms_share_one_check() {
     check_row(&P4_ALLOWED);
     check_row(&P4_DENIED);
@@ -379,7 +375,6 @@ const P5_DENIED: Row = Row {
 /// Mutation: A's core copy is shadowed by its XI2 selection, not by the copy
 /// that is allowed, so the denied XI2 still hides the core copy at C.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p5_denied_xi2_reopens_that_clients_core() {
     check_row(&P5_ALLOWED);
     check_row(&P5_DENIED);
@@ -447,7 +442,6 @@ const P5B_XI2_DENIED: Row = Row {
 /// is checked and then deduplicated), or a shadowed core copy that is still
 /// checked before the walk stops.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p5b_shadow_follows_the_master_copy_anywhere() {
     check_row(&P5B_CORE_DENIED);
     check_row(&P5B_XI2_DENIED);
@@ -497,7 +491,6 @@ const P5C_DENIED: Row = Row {
 /// Mutation: the shadow uses the selection-only master route, which ends at C
 /// (B's selection); A then keeps its core copy at C and gets no XI2 at P.
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p5c_shadow_uses_the_allowed_master_route() {
     check_row(&P5C_DENIED);
 }
@@ -544,7 +537,6 @@ const P6_DENIED: Row = Row {
 /// Mutation: the deferred core copy is checked again at the flush (two calls),
 /// or never checked (the copy is written with no call).
 #[test]
-#[ignore = "red until Task 1b: Receive decides the natural pointer walks"]
 fn p6_deferred_core_copy_is_checked_at_admission() {
     check_row(&P6_DENIED);
 }
