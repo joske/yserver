@@ -98,6 +98,7 @@ pub(super) fn xi2_motion_targets_for_source(
     source_accepted: bool,
     master_accepted: bool,
     replay: Option<PointerReplay>,
+    mut receive: Option<&mut ReceiveMemo>,
 ) -> Vec<Xi2MotionTarget> {
     const XI_MOTION: u16 = 6;
     if !source_accepted && !master_accepted {
@@ -139,7 +140,7 @@ pub(super) fn xi2_motion_targets_for_source(
                     0,
                     Some(XI_MOTION),
                     None,
-                    None,
+                    receive.as_deref_mut(),
                     false,
                 )
             } else {
@@ -168,6 +169,16 @@ pub(super) fn xi2_motion_targets_for_source(
                 && grab.xi2_mask & (1_u64 << XI_MOTION) != 0
                 && let Some((grab_window, _, gx, gy, ..)) =
                     super::active_pointer_grab_target(state, grab)
+                // The grab window's copy is its own attempt: one fresh check
+                // for this Motion, before anything else decides it
+                // (`dix/events.c:4388-4398`). A denial counts as delivered.
+                && (receive.is_none()
+                    || super::grab_window_allows(
+                        state,
+                        grab.owner,
+                        grab_window,
+                        &crate::xinput::xi2_event_description(XI_MOTION),
+                    ))
             {
                 let child = xi2_child_toward(state, grab_window, target);
                 targets.push(Xi2MotionTarget {
@@ -191,7 +202,7 @@ pub(super) fn xi2_motion_targets_for_source(
             form,
             XI_MOTION,
             source.slave_deviceid,
-            None,
+            receive.as_deref_mut(),
         ) else {
             continue;
         };
@@ -205,9 +216,14 @@ pub(super) fn xi2_motion_targets_for_source(
                 clamp_grab_coord(root_y, window_y),
             )
         };
-        for client in
-            xi2_form_targets_for_source(state, window, form, XI_MOTION, source.slave_deviceid, None)
-        {
+        for client in xi2_form_targets_for_source(
+            state,
+            window,
+            form,
+            XI_MOTION,
+            source.slave_deviceid,
+            receive.as_deref_mut(),
+        ) {
             targets.push(Xi2MotionTarget {
                 client,
                 form,

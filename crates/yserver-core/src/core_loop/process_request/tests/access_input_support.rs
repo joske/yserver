@@ -16,7 +16,7 @@ use crate::{
             RawKeyEvent, key_event_fanout_after_transition, key_event_fanout_to_state,
             raw_key_event_to_state,
         },
-        pointer_fanout::pointer_event_fanout_to_state,
+        pointer_fanout::{emit_scroll_stop_to_state, pointer_event_fanout_to_state},
         process_request::RequestOutcome,
     },
     host_x11::{HostKeyEvent, HostPointerEvent, HostXidMap, PointerEventKind},
@@ -147,6 +147,9 @@ pub(super) enum Drive {
         /// Relative motion the device reports (zero for a button event).
         delta: (i32, i32),
     },
+    /// `emit_scroll_stop_to_state`: the two-Motion smooth-scroll stop, probed
+    /// from root position `at`.
+    ScrollStop { origin: InputOrigin, at: (i16, i16) },
 }
 
 impl Drive {
@@ -168,6 +171,7 @@ impl Drive {
                     14
                 }
             }
+            Drive::ScrollStop { .. } => 6,
             Drive::Pointer { kind, .. } => match kind {
                 PointerEventKind::ButtonPress => 4,
                 PointerEventKind::ButtonRelease => 5,
@@ -188,7 +192,21 @@ impl Drive {
                 }
                 _ => 0,
             },
+            Drive::ScrollStop { .. } => 0,
         }
+    }
+
+    /// A wheel press (buttons 4..=7): besides its own press events it writes a
+    /// smooth-scroll Motion, so the calls and frames of a row may name Motion.
+    pub(super) fn is_wheel_press(self) -> bool {
+        matches!(
+            self,
+            Drive::Pointer {
+                kind: PointerEventKind::ButtonPress,
+                button: 4..=7,
+                ..
+            }
+        )
     }
 }
 
@@ -524,6 +542,19 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
             true,
             false,
         ),
+        Drive::ScrollStop { origin, at } => {
+            emit_scroll_stop_to_state(
+                &mut f.state,
+                &HostXidMap::new(),
+                origin,
+                0,
+                at.0,
+                at.1,
+                0,
+                TIME,
+            );
+            Vec::new()
+        }
         Drive::Raw { origin, pressed } => raw_key_event_to_state(
             &mut f.state,
             RawKeyEvent {
@@ -551,7 +582,7 @@ fn name_of(description: &EventDescription) -> Option<Named> {
         {
             match extension.event_type {
                 2..=6 => Some(Named::Xi2(extension.event_type)),
-                13 | 14 => Some(Named::Raw(extension.event_type)),
+                13..=17 => Some(Named::Raw(extension.event_type)),
                 _ => None,
             }
         }
@@ -608,7 +639,7 @@ pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)
                 Kind::Xi2(dec16(&frame[10..12], order)),
                 dec32(&frame[24..28], order),
             )),
-            13 | 14 => Some((Kind::Raw(dec16(&frame[10..12], order)), ROOT)),
+            13..=17 => Some((Kind::Raw(dec16(&frame[10..12], order)), ROOT)),
             _ => None,
         },
         _ => None,
@@ -708,7 +739,8 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
                     };
                     let names = names_of(call.events.as_deref()?)?;
                     if let [single] = names.as_slice()
-                        && !matches!(single, Named::Xi1(_))
+                        && !matches!(single, Named::Xi1(_) | Named::Raw(15..=17))
+                        && !row.drive.is_wheel_press()
                     {
                         assert_eq!(
                             number(*single),
@@ -802,7 +834,7 @@ pub(super) fn grouped<T: Clone>(
 }
 
 /// The key frames a run wrote, with the client byte order and sequence checked.
-pub(super) fn delivered(name: &str, run: &Run, detail: u32) -> Vec<Frame> {
+pub(super) fn delivered(name: &str, run: &Run, detail: u32, wheel_press: bool) -> Vec<Frame> {
     let mut frames = Vec::new();
     for client in &run.clients {
         for frame in split_frames(&client.bytes, client.order) {
@@ -821,7 +853,12 @@ pub(super) fn delivered(name: &str, run: &Run, detail: u32) -> Vec<Frame> {
                     Kind::Core | Kind::Xi1(_) => u32::from(frame[1]),
                     Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
-                assert_eq!(keycode, detail, "{name}: frame detail");
+                // The smooth-scroll Motion of a wheel press carries no button.
+                let is_scroll_motion = wheel_press
+                    && matches!(kind, Kind::Xi2(_))
+                    && dec16(&frame[8..10], client.order) == 6;
+                let expected = if is_scroll_motion { 0 } else { detail };
+                assert_eq!(keycode, expected, "{name}: frame detail");
                 frames.push((client.client, kind, window));
             }
         }
@@ -845,7 +882,7 @@ pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
     );
     assert_eq!(
         grouped(
-            delivered(name, run, row.drive.detail())
+            delivered(name, run, row.drive.detail(), row.drive.is_wheel_press())
                 .into_iter()
                 .map(|(c, k, w)| (c, (k, w)))
         ),
@@ -932,13 +969,22 @@ pub(super) fn check_row(row: &Row) {
                 decode(frame, allowed.order).map(|(kind, window)| (kind, window, frame))
             })
             .collect();
+        // A frame is paired with the allow-all frame of the same kind and window
+        // at the same position among those (a stop writes two such frames).
+        let mut seen_before: Vec<(Kind, u32)> = Vec::new();
         for frame in split_frames(&got.bytes, got.order) {
             let Some((kind, window)) = decode(frame, got.order) else {
                 continue;
             };
+            let nth = seen_before
+                .iter()
+                .filter(|(k, w)| *k == kind && *w == window)
+                .count();
+            seen_before.push((kind, window));
             if let Some((_, _, same)) = allowed_frames
                 .iter()
-                .find(|(k, w, _)| *k == kind && *w == window)
+                .filter(|(k, w, _)| *k == kind && *w == window)
+                .nth(nth)
             {
                 assert_eq!(
                     frame, *same,

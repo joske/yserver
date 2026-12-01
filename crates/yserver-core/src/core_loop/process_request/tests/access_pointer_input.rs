@@ -1917,3 +1917,265 @@ const I1B: Row = Row {
 fn i1b_bare_root_xi1_selectors_are_checked() {
     check_row(&I1B);
 }
+
+// ---- Task 4: raw copies and smooth scroll -----------------------------------
+//
+// X is client A, Y is client B, S is the send client.
+
+/// XI2 raw and Motion selection bits.
+const XI_RAW_BUTTON_PRESS: u32 = 1 << 15;
+const RAW_BUTTON_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Raw(15)]);
+
+/// The device id the registry gives the physical pointer of these rows.
+const PHYSICAL_DEVICE: u16 = 6;
+const PHYSICAL_SOURCE_ORIGIN: InputOrigin = InputOrigin::Physical(InputSourceId(PHYSICAL_SOURCE));
+
+fn setup_p21(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, ROOT, DEVICEID_MASTER_POINTER, XI_RAW_BUTTON_PRESS);
+    select_xi2(f, B, ROOT, DEVICEID_MASTER_POINTER, XI_RAW_BUTTON_PRESS);
+    select_xi2(
+        f,
+        SEND_CLIENT,
+        ROOT,
+        DEVICEID_XTEST_POINTER,
+        XI_RAW_BUTTON_PRESS,
+    );
+}
+
+const P21: Row = Row {
+    name: "p21_denied_raw_root_copy_drops_only_that_copy",
+    setup: setup_p21,
+    drive: press(XTEST_SLAVE),
+    deny: &[(A, RAW_BUTTON_PRESS_CALL, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_POINTER), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_POINTER), ROOT),
+            (B, Kind::Raw(DEVICEID_MASTER_POINTER), ROOT),
+        ],
+        calls: &[
+            (SEND_CLIENT, RAW_BUTTON_PRESS_CALL, ROOT),
+            (A, RAW_BUTTON_PRESS_CALL, ROOT),
+            (B, RAW_BUTTON_PRESS_CALL, ROOT),
+        ],
+    },
+    denied: Expect {
+        frames: &[
+            (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_POINTER), ROOT),
+            (B, Kind::Raw(DEVICEID_MASTER_POINTER), ROOT),
+        ],
+        calls: &[
+            (SEND_CLIENT, RAW_BUTTON_PRESS_CALL, ROOT),
+            (A, RAW_BUTTON_PRESS_CALL, ROOT),
+            (B, RAW_BUTTON_PRESS_CALL, ROOT),
+        ],
+    },
+};
+
+/// A and B select the master raw press on the root, S the slave's; A is
+/// denied: only A's copy goes, B and S keep theirs, in the same order.
+/// Mutation: the raw copies are written unchecked (every denied-run assertion
+/// fails), or a denial stops the raw fanout (B or S lose theirs).
+#[test]
+fn p21_denied_raw_root_copy_drops_only_that_copy() {
+    check_row(&P21);
+}
+
+/// A physical wheel press (button 4) at C; the master XI2 Motion selectors
+/// are X (A) on C and Y (B) on P.
+fn setup_scroll_walk(f: &mut NotifyFixture) {
+    tree(f);
+    register_physical_pointer(&mut f.state);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_MOTION);
+    select_xi2(f, B, FOCUS, DEVICEID_MASTER_POINTER, XI_MOTION);
+}
+
+const SCROLL_MOTION_CALL: CallKind = CallKind::Batch(&[Named::Xi2(6)]);
+
+const P22: Row = Row {
+    name: "p22_scroll_motion_follows_the_walk",
+    setup: setup_scroll_walk,
+    drive: Drive::Pointer {
+        origin: PHYSICAL_SOURCE_ORIGIN,
+        kind: PointerEventKind::ButtonPress,
+        button: 4,
+        to: POINTER,
+        delta: (0, 0),
+    },
+    deny: &[(A, SCROLL_MOTION_CALL, CHILD)],
+    denied_grab: None,
+    moved: &[Moved {
+        client: B,
+        window: FOCUS,
+        child: CHILD,
+        event: P_EVENT,
+    }],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, SCROLL_MOTION_CALL, CHILD)],
+    },
+    denied: Expect {
+        frames: &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS)],
+        calls: &[
+            (A, SCROLL_MOTION_CALL, CHILD),
+            (B, SCROLL_MOTION_CALL, FOCUS),
+        ],
+    },
+};
+
+/// The scroll Motion of a wheel press follows the ordinary walk: X's denied
+/// copy on C does not stop it, and Y at P gets the Motion.
+/// Mutation: the scroll Motion routes by selection only (the denied row then
+/// writes nothing for Y and asks nothing of Y), or is written unchecked.
+#[test]
+fn p22_scroll_motion_follows_the_walk() {
+    check_row(&P22);
+}
+
+const STOP_BATCH: CallKind = CallKind::Batch(&[Named::Xi2(6), Named::Xi2(6)]);
+
+const fn scroll_stop() -> Drive {
+    Drive::ScrollStop {
+        origin: PHYSICAL_SOURCE_ORIGIN,
+        at: POINTER,
+    }
+}
+
+const P23_ALLOWED_AND_DENIED: Row = Row {
+    name: "p23_scroll_stop_is_not_rerouted",
+    setup: setup_scroll_walk,
+    drive: scroll_stop(),
+    deny: &[(A, STOP_BATCH, CHILD)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(A, STOP_BATCH, CHILD)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, STOP_BATCH, CHILD)],
+    },
+};
+
+fn setup_scroll_stop_two_forms(f: &mut NotifyFixture) {
+    tree(f);
+    register_physical_pointer(&mut f.state);
+    select_xi2(f, A, CHILD, XI_ALL_DEVICES, XI_MOTION);
+}
+
+const P23_TWO_FORMS: Row = Row {
+    name: "p23_scroll_stop_is_not_rerouted",
+    setup: setup_scroll_stop_two_forms,
+    drive: scroll_stop(),
+    deny: &[],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Xi2(PHYSICAL_DEVICE), CHILD),
+            (A, Kind::Xi2(PHYSICAL_DEVICE), CHILD),
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(A, STOP_BATCH, CHILD)],
+    },
+    denied: Expect {
+        frames: &[
+            (A, Kind::Xi2(PHYSICAL_DEVICE), CHILD),
+            (A, Kind::Xi2(PHYSICAL_DEVICE), CHILD),
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+            (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+        ],
+        calls: &[(A, STOP_BATCH, CHILD)],
+    },
+};
+
+const P23_TWO_FORMS_DENIED: Row = Row {
+    deny: &[(A, STOP_BATCH, CHILD)],
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, STOP_BATCH, CHILD)],
+    },
+    ..P23_TWO_FORMS
+};
+
+/// The stop routes from its own probe hit, as today. X's denied batch on C
+/// drops X's two Motions and the walk does not resume (Y at P gets nothing
+/// and is not asked); allowed, X gets both. A client with both device forms on
+/// one window is asked once for both forms' four events.
+/// Mutations: the stop routes through the memo (Y gets it at P and is asked);
+/// one check per event (two calls for X); one check per form (two calls in
+/// the two-form row).
+#[test]
+fn p23_scroll_stop_is_not_rerouted() {
+    check_row(&P23_ALLOWED_AND_DENIED);
+    check_row(&P23_TWO_FORMS);
+    check_row(&P23_TWO_FORMS_DENIED);
+}
+
+/// A's XIGrabDevice on the master pointer at the root, owner_events false,
+/// selecting Motion only: a wheel press writes A the scroll Motion at the grab
+/// window and no button event.
+fn setup_p22_grab(f: &mut NotifyFixture) {
+    tree(f);
+    register_physical_pointer(&mut f.state);
+    xi_grab_master_pointer(f, A, ROOT, false, XI_MOTION);
+}
+
+const P22_GRAB_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Xi2(4)]);
+
+const P22_GRAB_MOTION_DENIED: Row = Row {
+    name: "p22_scroll_motion_grab_window_has_its_own_check",
+    setup: setup_p22_grab,
+    deny: &[(A, SCROLL_MOTION_CALL, ROOT)],
+    denied: Expect {
+        frames: &[],
+        calls: &[
+            (A, P22_GRAB_PRESS_CALL, ROOT),
+            (A, SCROLL_MOTION_CALL, ROOT),
+        ],
+    },
+    ..P22_GRAB_PRESS_DENIED
+};
+
+const P22_GRAB_PRESS_DENIED: Row = Row {
+    name: "p22_scroll_motion_grab_window_has_its_own_check",
+    setup: setup_p22_grab,
+    drive: P22.drive,
+    deny: &[(A, P22_GRAB_PRESS_CALL, ROOT)],
+    denied_grab: None,
+    moved: &[],
+    allow: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[
+            (A, P22_GRAB_PRESS_CALL, ROOT),
+            (A, SCROLL_MOTION_CALL, ROOT),
+        ],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[
+            (A, P22_GRAB_PRESS_CALL, ROOT),
+            (A, SCROLL_MOTION_CALL, ROOT),
+        ],
+    },
+};
+
+/// The scroll Motion of an XI2 grab with owner_events false is a grab-window
+/// copy of its own: one fresh check, whatever the press's check at that
+/// window said. Denying the press check leaves the Motion written; denying the
+/// Motion check drops it.
+/// Mutation: the Motion reuses the press's grab-window result (the first row
+/// then drops the Motion), or is written unchecked (the second row writes it).
+#[test]
+fn p22_scroll_motion_grab_window_has_its_own_check() {
+    check_row(&P22_GRAB_PRESS_DENIED);
+    check_row(&P22_GRAB_MOTION_DENIED);
+}

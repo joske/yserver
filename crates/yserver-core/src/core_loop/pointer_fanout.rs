@@ -2446,9 +2446,18 @@ fn pointer_event_fanout_to_state_inner(
         // master by rewriting deviceid and retaining sourceid. Keep that
         // order for clients selecting both forms. Master-only origins have
         // no slave event to copy.
+        // Each copy to a root selector is checked on its own, with the root as
+        // its subject; a denial drops only that copy (`dix/events.c:2515-2517`,
+        // `:2291`).
+        let raw_description = crate::xinput::xi2_event_description(raw_evtype);
+        let raw_events = EventBatch::new(std::slice::from_ref(&raw_description));
         if let Some(deviceid) = xi_source.slave_deviceid {
-            let extras =
-                fanout_event_to_clients(state, &xi2_raw_slave_targets, |buf, seq, order| {
+            let extras = fanout_event_to_clients_with_receive(
+                state,
+                &xi2_raw_slave_targets,
+                EventSubject::Window(ROOT_WINDOW),
+                &raw_events,
+                |buf, seq, order| {
                     x11::encode_xi2_raw_event(
                         buf,
                         order,
@@ -2462,24 +2471,31 @@ fn pointer_event_fanout_to_state_inner(
                         event.raw_dx,
                         event.raw_dy,
                     );
-                });
+                },
+            );
             merge_dropped(&mut dropped, extras);
         }
-        let extras = fanout_event_to_clients(state, &xi2_raw_master_targets, |buf, seq, order| {
-            x11::encode_xi2_raw_event(
-                buf,
-                order,
-                seq,
-                XI2_MAJOR_OPCODE,
-                raw_evtype,
-                XI2_MASTER_POINTER_DEVICE_ID,
-                event.time,
-                u32::from(event.detail),
-                xi_source.sourceid,
-                event.raw_dx,
-                event.raw_dy,
-            );
-        });
+        let extras = fanout_event_to_clients_with_receive(
+            state,
+            &xi2_raw_master_targets,
+            EventSubject::Window(ROOT_WINDOW),
+            &raw_events,
+            |buf, seq, order| {
+                x11::encode_xi2_raw_event(
+                    buf,
+                    order,
+                    seq,
+                    XI2_MAJOR_OPCODE,
+                    raw_evtype,
+                    XI2_MASTER_POINTER_DEVICE_ID,
+                    event.time,
+                    u32::from(event.detail),
+                    xi_source.sourceid,
+                    event.raw_dx,
+                    event.raw_dy,
+                );
+            },
+        );
         merge_dropped(&mut dropped, extras);
     }
 
@@ -2530,6 +2546,7 @@ fn pointer_event_fanout_to_state_inner(
             button_transition.source_accepted,
             scroll_master_accepted,
             replay,
+            Some(&mut receive),
         ) {
             let extras = fanout_event_to_clients(
                 state,
@@ -3179,9 +3196,25 @@ pub fn emit_scroll_stop_to_state(
         .unwrap_or(ROOT_WINDOW);
     let (target, event_x, event_y) = root_hit.unwrap_or((top_level_id, root_x, root_y));
 
+    // The stop goes to the window it resolves today (no Receive in the route,
+    // so a denial never resumes the walk). Each recipient is asked once per
+    // window with the two-Motion batch; a client whose slave and master forms
+    // resolve to one window shares that call.
+    let stop_description = crate::xinput::xi2_event_description(6);
+    let stop_descriptions = [stop_description, stop_description];
+    let stop_batch = EventBatch::new(&stop_descriptions);
+    let mut stop_memo = ReceiveMemo::new();
     for route in xi2_motion_targets_for_source(
-        state, xi_source, target, target, event_x, event_y, root_x, root_y, true, true, None,
+        state, xi_source, target, target, event_x, event_y, root_x, root_y, true, true, None, None,
     ) {
+        if !stop_memo.allows(
+            state,
+            route.client,
+            EventSubject::Window(route.window),
+            &stop_batch,
+        ) {
+            continue;
+        }
         let scroll = if route.form == Xi2PointerForm::Slave {
             state
                 .xi_devices
