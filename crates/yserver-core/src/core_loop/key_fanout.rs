@@ -1390,15 +1390,13 @@ pub(crate) fn deliver_raw_key_master(state: &mut ServerState, event: RawKeyEvent
             });
         // One copy at most. The natural copy is checked with the root as
         // subject; a denied or absent one falls back to the grab mask's
-        // copy, checked with the grab window as subject. A dead owner is
-        // not asked.
+        // copy, checked with the grab window as subject.
         let description = [crate::xinput::xi2_event_description(evtype)];
         let events = EventBatch::new(&description);
         let natural_allowed =
             natural && receive_allows(state, g.owner, EventSubject::Window(ROOT_WINDOW), &events);
         let grab_allowed = !natural_allowed
             && u64::from(g.xi2_mask) & bit != 0
-            && state.clients.contains_key(&g.owner.0)
             && receive_allows(state, g.owner, EventSubject::Window(g.grab_window), &events);
         if natural_allowed || grab_allowed {
             merge_dropped(

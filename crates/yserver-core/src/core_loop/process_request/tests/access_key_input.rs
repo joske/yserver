@@ -81,7 +81,9 @@ type Call = (u32, CallKind, u32);
 enum Kind {
     Core,
     Xi2(u16),
-    /// A raw key copy: its device, always on the root.
+    /// A raw key copy: its device, always on the root. A raw frame has no
+    /// event window, so the grab-leg copy and the root-fanout copy decode the
+    /// same; only the Receive trace tells them apart.
     Raw(u16),
 }
 
