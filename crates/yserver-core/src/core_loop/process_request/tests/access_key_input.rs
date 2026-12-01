@@ -28,7 +28,10 @@ use crate::{
     access::{Decision, EventDescription, EventSubject},
     core_loop::{
         InputOrigin, client_io,
-        key_fanout::{key_event_fanout_after_transition, key_event_fanout_to_state},
+        key_fanout::{
+            RawKeyEvent, key_event_fanout_after_transition, key_event_fanout_to_state,
+            raw_key_event_to_state,
+        },
         process_request::RequestOutcome,
     },
     host_x11::HostKeyEvent,
@@ -63,6 +66,8 @@ const KEY_RELEASE: u32 = 2;
 const XI_KEY_PRESS: u32 = 1 << 2;
 const XI_KEY_RELEASE: u32 = 1 << 3;
 const XI_KEY_PRESS_AND_RELEASE: u32 = XI_KEY_PRESS | XI_KEY_RELEASE;
+/// XI2 mask word for RawKeyPress (bit 13) and RawKeyRelease (bit 14).
+const XI_RAW_KEY_PRESS: u32 = 1 << 13;
 /// The grab window of the grab rows: the root is on no walk to FOCUS.
 const ROOT: u32 = ROOT_WINDOW.0;
 
@@ -76,6 +81,8 @@ type Call = (u32, CallKind, u32);
 enum Kind {
     Core,
     Xi2(u16),
+    /// A raw key copy: its device, always on the root.
+    Raw(u16),
 }
 
 /// What a Receive check names. An XI2 check names the description, not the
@@ -84,6 +91,7 @@ enum Kind {
 enum CallKind {
     Core,
     Xi2,
+    Raw,
 }
 
 #[derive(Clone, Copy)]
@@ -97,12 +105,16 @@ enum Drive {
         master: bool,
         synthetic: bool,
     },
+    /// `raw_key_event_to_state`: the XI2 raw copies of one device key.
+    Raw { origin: InputOrigin, pressed: bool },
 }
 
 impl Drive {
     fn pressed(self) -> bool {
         match self {
-            Drive::Entry { pressed, .. } | Drive::After { pressed, .. } => pressed,
+            Drive::Entry { pressed, .. }
+            | Drive::After { pressed, .. }
+            | Drive::Raw { pressed, .. } => pressed,
         }
     }
 }
@@ -287,17 +299,49 @@ fn xkb_request(f: &mut NotifyFixture, client: u32, opcode: u8, minor: u8, body: 
 /// The slave keyboard's exact XI2 grab owned by `owner` on `grab_window`, made
 /// with XIGrabDevice (asynchronous, not owner-events, KeyPress mask).
 fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
+    grab_keyboard_device(
+        f,
+        owner,
+        DEVICEID_XTEST_KEYBOARD,
+        grab_window,
+        false,
+        XI_KEY_PRESS,
+    );
+}
+
+/// XIGrabDevice of `device` by `owner` on `grab_window` with the given
+/// owner_events and one mask word. A master keyboard grab is the
+/// `active_keyboard_grab` the raw master leg reads; a slave grab is per device.
+fn grab_keyboard_device(
+    f: &mut NotifyFixture,
+    owner: u32,
+    device: u16,
+    grab_window: u32,
+    owner_events: bool,
+    mask: u32,
+) {
     const XI_GRAB_DEVICE: u8 = 51;
     let mut body = Vec::with_capacity(28);
     body.extend_from_slice(&grab_window.to_le_bytes());
     body.extend_from_slice(&[0; 8]); // CurrentTime, no cursor
-    body.extend_from_slice(&DEVICEID_XTEST_KEYBOARD.to_le_bytes());
-    body.extend_from_slice(&[1, 1, 0, 0]); // async modes, owner_events false
+    body.extend_from_slice(&device.to_le_bytes());
+    body.extend_from_slice(&[1, 1, u8::from(owner_events), 0]); // async modes
     body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
-    body.extend_from_slice(&XI_KEY_PRESS.to_le_bytes());
+    body.extend_from_slice(&mask.to_le_bytes());
     let bytes = send_with_reply(f, owner, XI_MAJOR, XI_GRAB_DEVICE, &body);
     let reply = &bytes[bytes.len() - 32..];
     assert_eq!((reply[0], reply[8]), (1, 0), "XIGrabDevice replies Success");
+}
+
+/// SetInputFocus(PointerRoot) from the requester.
+fn set_focus_pointer_root(f: &mut NotifyFixture) {
+    send(
+        f,
+        SEND_CLIENT,
+        CORE_SET_INPUT_FOCUS,
+        0,
+        &[1_u32.to_le_bytes(), 0_u32.to_le_bytes()].concat(),
+    );
 }
 
 /// The core GrabKeyboard request by `owner` on `window`, asynchronous pointer
@@ -366,6 +410,17 @@ fn drive(f: &mut NotifyFixture, drive: Drive) {
             master,
             synthetic,
         ),
+        Drive::Raw { origin, pressed } => raw_key_event_to_state(
+            &mut f.state,
+            RawKeyEvent {
+                origin,
+                keycode: KEYCODE,
+                pressed,
+                time: TIME,
+            },
+            false,
+            false,
+        ),
     };
     assert!(dropped.is_empty(), "delivery queued a disconnect");
 }
@@ -377,11 +432,13 @@ fn key_call(description: &EventDescription) -> Option<(CallKind, bool)> {
             Some((CallKind::Core, description.type_code == 2))
         }
         Some(extension)
-            if description.type_code == 35
-                && extension.major_opcode == XI2_MAJOR_OPCODE
-                && (extension.event_type == 2 || extension.event_type == 3) =>
+            if description.type_code == 35 && extension.major_opcode == XI2_MAJOR_OPCODE =>
         {
-            Some((CallKind::Xi2, extension.event_type == 2))
+            match extension.event_type {
+                2 | 3 => Some((CallKind::Xi2, extension.event_type == 2)),
+                13 | 14 => Some((CallKind::Raw, extension.event_type == 13)),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -414,17 +471,20 @@ fn decide(denied: &[Call], pressed: bool, call: &RecordedExtensionCheck) -> Deci
 }
 
 /// Decodes a frame the key walk writes: a core KeyPress/KeyRelease (event
-/// window at byte 12) or an XI2 key GenericEvent (device at byte 10, event
-/// window at byte 24). `None` for any other frame.
+/// window at byte 12), an XI2 key GenericEvent (device at byte 10, event
+/// window at byte 24) or a raw key GenericEvent (device at byte 10, always the
+/// root). `None` for any other frame.
 fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
     match frame[0] & 0x7f {
         2 | 3 => Some((Kind::Core, dec32(&frame[12..16], order))),
-        35 if frame[1] == XI2_MAJOR_OPCODE && matches!(dec16(&frame[8..10], order), 2 | 3) => {
-            Some((
+        35 if frame[1] == XI2_MAJOR_OPCODE => match dec16(&frame[8..10], order) {
+            2 | 3 => Some((
                 Kind::Xi2(dec16(&frame[10..12], order)),
                 dec32(&frame[24..28], order),
-            ))
-        }
+            )),
+            13 | 14 => Some((Kind::Raw(dec16(&frame[10..12], order)), ROOT)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -558,7 +618,7 @@ fn delivered(name: &str, run: &Run) -> Vec<Frame> {
                 );
                 let keycode = match kind {
                     Kind::Core => u32::from(frame[1]),
-                    Kind::Xi2(_) => dec32(&frame[16..20], client.order),
+                    Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
                 assert_eq!(keycode, u32::from(KEYCODE), "{name}: frame keycode");
                 frames.push((client.client, kind, window));
@@ -1601,4 +1661,174 @@ fn k9b_every_foreign_selector_is_checked() {
 #[test]
 fn k13_suppressed_owner_qualifies_on_the_natural_walk() {
     check_row(&K13_SUPPRESSED_OWNER_QUALIFIES_ON_THE_NATURAL_WALK);
+}
+
+// ---- raw key copies (task 4) ---------------------------------------------
+
+/// A and B select RawKeyPress on the root for the master keyboard. SEND_CLIENT
+/// (the slave-form selector) selects it for the slave keyboard.
+fn setup_k13_raw(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, ROOT, DEVICEID_MASTER_KEYBOARD, XI_RAW_KEY_PRESS);
+    select_xi2(f, B, ROOT, DEVICEID_MASTER_KEYBOARD, XI_RAW_KEY_PRESS);
+    select_xi2(
+        f,
+        SEND_CLIENT,
+        ROOT,
+        DEVICEID_XTEST_KEYBOARD,
+        XI_RAW_KEY_PRESS,
+    );
+}
+
+/// The slave-form copy goes first (slave pass), then the master copies of A
+/// and B. Denying A's master root copy drops only A's copy.
+const K13_RAW_ROOT_COPY_DENIAL: Row = Row {
+    name: "k13_denied_raw_root_copy_drops_only_that_copy",
+    setup: setup_k13_raw,
+    drive: Drive::Raw {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Raw, ROOT)],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (B, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_KEYBOARD), ROOT),
+        ],
+        calls: &[
+            (SEND_CLIENT, CallKind::Raw, ROOT),
+            (A, CallKind::Raw, ROOT),
+            (B, CallKind::Raw, ROOT),
+        ],
+    },
+    denied: Expect {
+        frames: &[
+            (B, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_KEYBOARD), ROOT),
+        ],
+        calls: &[
+            (SEND_CLIENT, CallKind::Raw, ROOT),
+            (A, CallKind::Raw, ROOT),
+            (B, CallKind::Raw, ROOT),
+        ],
+    },
+    moved: &[],
+};
+
+#[test]
+fn k13_denied_raw_root_copy_drops_only_that_copy() {
+    check_row(&K13_RAW_ROOT_COPY_DENIAL);
+}
+
+/// A holds the master keyboard's XI2 grab on CHILD with owner_events, the grab
+/// mask selects RawKeyPress, and focus is PointerRoot. A selects RawKeyPress on
+/// the root for the master keyboard, so the natural walk reaches it.
+fn setup_k14(f: &mut NotifyFixture) {
+    setup_k14_with_mask(f, XI_KEY_PRESS | XI_RAW_KEY_PRESS);
+}
+
+fn setup_k14_with_mask(f: &mut NotifyFixture, mask: u32) {
+    tree(f);
+    set_focus_pointer_root(f);
+    grab_keyboard_device(f, A, DEVICEID_MASTER_KEYBOARD, CHILD, true, mask);
+    select_xi2(f, A, ROOT, DEVICEID_MASTER_KEYBOARD, XI_RAW_KEY_PRESS);
+}
+
+fn setup_k14_without_raw_bit(f: &mut NotifyFixture) {
+    setup_k14_with_mask(f, XI_KEY_PRESS);
+}
+
+/// Denying A's root copy: the natural copy falls back to the grab window (a
+/// fresh check with CHILD as subject), and the root fanout is denied too.
+const K14_RAW_OWNER_FALLS_BACK_TO_GRAB_WINDOW: Row = Row {
+    name: "k14_denied_raw_owner_root_copy_falls_back_to_the_grab_window",
+    setup: setup_k14,
+    drive: Drive::Raw {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Raw, ROOT)],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+        ],
+        calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    },
+    denied: Expect {
+        frames: &[(A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT)],
+        calls: &[
+            (A, CallKind::Raw, ROOT),
+            (A, CallKind::Raw, CHILD),
+            (A, CallKind::Raw, ROOT),
+        ],
+    },
+    moved: &[],
+};
+
+#[test]
+fn k14_denied_raw_owner_root_copy_falls_back_to_the_grab_window() {
+    check_row(&K14_RAW_OWNER_FALLS_BACK_TO_GRAB_WINDOW);
+}
+
+/// Same as k14 without RawKeyPress in the grab mask: nothing falls back, so
+/// the owner gets no copy when its root copy is denied.
+const K14_NO_RAW_BIT_NO_FALLBACK: Row = Row {
+    name: "k14b_denied_raw_owner_without_raw_grab_bit_gets_nothing",
+    setup: setup_k14_without_raw_bit,
+    drive: Drive::Raw {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+    },
+    deny: &[(A, CallKind::Raw, ROOT)],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+        ],
+        calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    },
+    denied: Expect {
+        frames: &[],
+        calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    },
+    moved: &[],
+};
+
+#[test]
+fn k14b_denied_raw_owner_without_raw_grab_bit_gets_nothing() {
+    check_row(&K14_NO_RAW_BIT_NO_FALLBACK);
+}
+
+/// An allowed natural copy is the only copy from the grab leg: the grab window
+/// is never asked.
+const K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW: Row = Row {
+    name: "k15_allowed_natural_raw_leg_skips_the_grab_window_check",
+    setup: setup_k14,
+    drive: Drive::Raw {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD),
+        pressed: true,
+    },
+    deny: &[],
+    allow: Expect {
+        frames: &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+        ],
+        calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    },
+    denied: Expect {
+        frames: &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+        ],
+        calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    },
+    moved: &[],
+};
+
+#[test]
+fn k15_allowed_natural_raw_leg_skips_the_grab_window_check() {
+    check_row(&K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW);
 }

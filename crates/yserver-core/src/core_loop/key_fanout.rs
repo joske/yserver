@@ -1388,10 +1388,26 @@ pub(crate) fn deliver_raw_key_master(state: &mut ServerState, event: RawKeyEvent
             && state.clients.get(&g.owner.0).is_some_and(|c| {
                 xi2_mask_for_client(c, ROOT_WINDOW, ROOT_WINDOW, &master_devices) & bit != 0
             });
-        if natural || u64::from(g.xi2_mask) & bit != 0 {
+        // One copy at most. The natural copy is checked with the root as
+        // subject; a denied or absent one falls back to the grab mask's
+        // copy, checked with the grab window as subject. A dead owner is
+        // not asked.
+        let description = [crate::xinput::xi2_event_description(evtype)];
+        let events = EventBatch::new(&description);
+        let natural_allowed =
+            natural && receive_allows(state, g.owner, EventSubject::Window(ROOT_WINDOW), &events);
+        let grab_allowed = !natural_allowed
+            && u64::from(g.xi2_mask) & bit != 0
+            && state.clients.contains_key(&g.owner.0)
+            && receive_allows(state, g.owner, EventSubject::Window(g.grab_window), &events);
+        if natural_allowed || grab_allowed {
             merge_dropped(
                 &mut dropped,
-                send_raw_key(state, &[g.owner], event, master_id, source.sourceid),
+                fanout_event_to_clients(
+                    state,
+                    &[g.owner],
+                    raw_key_encoder(event, master_id, source.sourceid),
+                ),
             );
         }
     }
@@ -1432,20 +1448,14 @@ fn raw_key_root_selectors(state: &ServerState, devices: &[u16], evtype: u16) -> 
         .collect()
 }
 
-/// Write one raw key event with the given `deviceid` and `sourceid` to each
-/// target. Keys carry no valuators; the valuator mask is two zero words
-/// (Xorg `eventToRawEvent`).
-fn send_raw_key(
-    state: &mut ServerState,
-    targets: &[ClientId],
+/// The encoder of one raw key copy with `deviceid` and `sourceid`. Keys carry
+/// no valuators; the valuator mask is two zero words (Xorg `eventToRawEvent`).
+fn raw_key_encoder(
     event: RawKeyEvent,
     deviceid: u16,
     sourceid: u16,
-) -> Vec<ClientId> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    fanout_event_to_clients(state, targets, |buf, seq, order| {
+) -> impl Fn(&mut Vec<u8>, SequenceNumber, ClientByteOrder) {
+    move |buf, seq, order| {
         x11::encode_xi2_raw_event(
             buf,
             order,
@@ -1459,7 +1469,29 @@ fn send_raw_key(
             0,
             0,
         );
-    })
+    }
+}
+
+/// Write one raw key event to each root selector in `targets`. Each copy is
+/// checked with the root as subject; a denial drops only that copy.
+fn send_raw_key(
+    state: &mut ServerState,
+    targets: &[ClientId],
+    event: RawKeyEvent,
+    deviceid: u16,
+    sourceid: u16,
+) -> Vec<ClientId> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let description = [crate::xinput::xi2_event_description(event.evtype())];
+    fanout_event_to_clients_with_receive(
+        state,
+        targets,
+        EventSubject::Window(ROOT_WINDOW),
+        &EventBatch::new(&description),
+        raw_key_encoder(event, deviceid, sourceid),
+    )
 }
 
 fn merge_dropped(into: &mut Vec<ClientId>, more: Vec<ClientId>) {
