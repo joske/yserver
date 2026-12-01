@@ -1551,8 +1551,8 @@ fn receive_xi1_focus_and_state_batches_independent() {
 }
 
 /// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client. The
-/// old window's FocusOut precedes the new window's FocusIn. No selections: the synthetic
-/// notifications go to the grab owner only.
+/// old window's FocusOut precedes the new window's FocusIn. ALLOWED selects XI2 focus on both
+/// windows, yet the synthetic notifications go to the grab owner only and ALLOWED is never checked.
 #[test]
 fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     let mut f = new_fixture();
