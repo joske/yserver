@@ -16,7 +16,7 @@ use crate::kms::{
                 cursor_damage_for_frame, cursorless_hide_frame_required, derive_cursor_transition,
                 effective_cursor_prev_mode, hw_cursor_allowed,
             },
-            damage::{clip_rect_to_output_extent, fan_out_carried_damage},
+            damage::{clip_rect_to_output_extent, fan_out_carried_damage, structure_wake_for},
             damage_audit::{
                 audit_has_unretired_event, audit_idle_recompare_due, audit_overlay_pipeline,
                 audit_reference_scene, audit_sampled_pairs, damage_audit_armed,
@@ -46,6 +46,8 @@ use ash::vk;
 use std::sync::{Arc, OnceLock};
 
 impl TickOutcome {
+    /// Whether the output built and is done with its structure wake: it
+    /// composed, or found nothing to compose. Every other outcome keeps it.
     pub(super) fn clears_scene_structure_dirty(self) -> bool {
         matches!(
             self,
@@ -107,11 +109,15 @@ impl SceneCompositor {
             })
     }
 
-    /// Whether one output has its own retained or presentation damage to
-    /// compose. A direct owner can keep another output's damage pending while
-    /// the scheduler continues to visit this output.
+    /// Whether one output has its own structure wake, retained or presentation
+    /// damage to compose. A direct owner can keep another output's damage
+    /// pending while the scheduler continues to visit this output.
     pub fn output_wants_compose(&self, output_idx: usize, store: &DrawableStore) -> bool {
-        self.scene_structure_dirty || self.output_has_pending_compose(output_idx, store)
+        let Some(inner) = self.inner.as_ref() else {
+            return true;
+        };
+        structure_wake_for(self.scene_structure_dirty, &inner.outputs, output_idx)
+            || self.output_has_pending_compose(output_idx, store)
     }
 
     /// Whether one output has retained, failed-submit, or presentation damage
@@ -243,7 +249,6 @@ impl SceneCompositor {
             "scene output skip mask must stay in lockstep with outputs",
         );
         let mut composed = Vec::new();
-        let mut clear_dirty = true;
         let mut carried_out = false;
         // Idle free-run fix (cut 2b): union of sampled sources drawn
         // across all outputs, and whether every output actually walked
@@ -269,11 +274,14 @@ impl SceneCompositor {
         if damage_audit_enabled() {
             emit_damage_audit_heartbeat(inner);
         }
-        // Inputs of the pre-walk predicate that are global to the tick, read
-        // once: the structure flag, and whether any armed drawable has
-        // presentation damage waiting (an O(drawables) scan with an early exit
-        // — far cheaper than one walk, let alone one per output).
-        let structure_dirty = *scene_structure_dirty;
+        // Each output's structure wake, read once: a wake raised by this
+        // tick's fan-out below is for the next one.
+        let structure_wakes: Vec<bool> = (0..inner.outputs.len())
+            .map(|i| structure_wake_for(*scene_structure_dirty, &inner.outputs, i))
+            .collect();
+        for (o, &wake) in inner.outputs.iter_mut().zip(&structure_wakes) {
+            o.structure_wake = wake;
+        }
         // Per output: can an armed, damaged drawable land here? Decided from
         // each output's retained `last_pieces` — see
         // `pending_presentation_for_output`. Computed for every output up
@@ -324,25 +332,22 @@ impl SceneCompositor {
                 &mut drawn,
                 &mut had_pieces,
                 &mut carried,
-                structure_dirty,
+                structure_wakes[output_idx],
                 pending_presentation,
             ) {
                 Ok(outcome) => {
+                    if outcome.clears_scene_structure_dirty() {
+                        inner.outputs[output_idx].structure_wake = false;
+                    }
                     if outcome == TickOutcome::Composed {
                         composed.push(output_idx);
                         // The other outputs' damage is handed over as
                         // structure damage; keep the scheduler awake for it.
-                        if fan_out_carried_damage(inner, output_idx, &carried) {
-                            clear_dirty = false;
-                            carried_out = true;
-                        }
-                    } else {
-                        clear_dirty &= outcome.clears_scene_structure_dirty();
+                        carried_out |= fan_out_carried_damage(inner, output_idx, &carried);
                     }
                     walked_outputs[output_idx] = outcome.walked();
                 }
                 Err(e) => {
-                    clear_dirty = false;
                     log::warn!(
                         "render scene tick: output {output_idx} compose failed: {e}; continuing",
                     );
@@ -381,13 +386,18 @@ impl SceneCompositor {
                 }
             }
         }
-        if clear_dirty {
-            *scene_structure_dirty = false;
-            *cursor_only_wake = false;
-        } else if carried_out {
+        if carried_out {
             // Raise, not just keep: this tick may have run on presentation
             // damage alone, which the composing output's retire acks.
-            *scene_structure_dirty = true;
+            for o in &mut inner.outputs {
+                o.structure_wake = true;
+            }
+            *cursor_only_wake = false;
+        }
+        // Outputs that skipped before building (flip or cursor commit pending,
+        // retry deadline, direct scanout) or failed keep their wake.
+        *scene_structure_dirty = inner.outputs.iter().any(|o| o.structure_wake);
+        if !*scene_structure_dirty {
             *cursor_only_wake = false;
         }
         // Vulkan may export the already-signalled SYNC_FD sentinel (`fd=-1`).
@@ -516,14 +526,16 @@ pub(super) fn skip_for_empty_damage(damage_empty: bool, first_frame: bool, owed:
 /// these inputs, so a tick where none is set cannot produce damage and may skip
 /// without walking:
 ///
-/// - `structure_dirty` — `scene_structure_dirty`: every mutation of a scene
-///   input the walk reads (geometry, map state, stacking, shape, redirect
-///   routing, storage reallocation, cursor image or software-cursor position,
-///   root overlay, output topology, direct-scanout transitions) calls
-///   `wake_for_damage` or `mark_scene_structure_*`. A hardware-cursor move
-///   goes straight to the plane and correctly does not set it. A protocol
-///   paint that calls `wake_for_paint` does not set it: its presentation damage
-///   reaches the walk through `pending_presentation` instead.
+/// - `structure_dirty` — this output's structure wake, raised on every output
+///   by `scene_structure_dirty`'s setters and consumed by its own build: every
+///   mutation of a scene input the walk reads (geometry, map state, stacking,
+///   shape, redirect routing, storage reallocation, cursor image or
+///   software-cursor position, root overlay, output topology, direct-scanout
+///   transitions) calls `wake_for_damage` or `mark_scene_structure_*`. A
+///   hardware-cursor move goes straight to the plane and correctly does not
+///   set it. A protocol paint that calls `wake_for_paint` does not set it: its
+///   presentation damage reaches the walk through `pending_presentation`
+///   instead.
 /// - `pending_presentation` — an ARMED drawable painted, was not acked, and
 ///   can land on THIS output: see [`pending_presentation_for_output`]. Dormant
 ///   drawables (`DormantReason`) are excluded by design; a `HiddenDamage` one
@@ -685,8 +697,8 @@ fn tick_one_output(
     //    pageflip frame; bg_pixel-unset = black).
     //
     //    Skip cleanly: pending_ack non-empty means a flip is in
-    //    flight. `scene_structure_dirty` stays set so the next
-    //    tick (post-page-flip-complete) picks up the deferred
+    //    flight. This output's structure wake stays set so the
+    //    next tick (post-page-flip-complete) picks up the deferred
     //    damage. The KMS-rate cap is now structural; the rest
     //    of the pipeline can fire at whatever cadence
     //    `maybe_composite` calls us — wasted cycles bounded

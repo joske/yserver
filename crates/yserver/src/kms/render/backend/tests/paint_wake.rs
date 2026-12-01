@@ -831,3 +831,64 @@ fn paint_during_cursor_commit_is_composed_after_it_retires() {
     );
     fixture.scene.finish();
 }
+
+/// A structure change while output 0 waits for its flip (#388 follow-up). Each
+/// output holds its own structure wake: output 1 builds once per change, and
+/// output 0 keeps its wake until the flip retires.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn structure_wake_is_consumed_per_output() {
+    let Some(mut f) = two_output_paint_fixture() else {
+        return;
+    };
+    let flips =
+        |f: &RecordingSceneFixture| [0, 1].map(|i| f.events.backend.scene.has_pending_page_flip(i));
+    // Raising L (on output 0 only, overlapping nothing) is a structure change
+    // that damages no drawable.
+    let restack = |f: &mut RecordingSceneFixture| configure(f, L, 0x40, &[0]);
+    copy_area_at(&mut f, PIXMAP, L, GC_L, 0, 0, 50, 50);
+    assert_eq!(builds_per_output(&mut f, tick), [1, 0]);
+    assert_eq!(flips(&f), [true, false], "output 0 waits for its flip");
+
+    restack(&mut f);
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 1],
+        "output 1 builds once"
+    );
+    assert_eq!(
+        flips(&f),
+        [true, false],
+        "output 1 found nothing to compose"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            builds_per_output(&mut f, tick),
+            [0, 0],
+            "output 1 stays quiet"
+        );
+    }
+
+    let mut delivered = std::collections::HashSet::new();
+    assert!(retire_pending_flips(&mut f, &mut delivered, &mut 1_000));
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [1, 0],
+        "output 0 kept its wake through the flip"
+    );
+
+    copy_area_at(&mut f, PIXMAP, L, GC_L, 0, 0, 50, 50);
+    builds_per_output(&mut f, tick);
+    assert_eq!(
+        flips(&f),
+        [true, false],
+        "output 0 waits for its flip again"
+    );
+    restack(&mut f);
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 1],
+        "a new change wakes output 1 again"
+    );
+    settle_clean(&mut f);
+}
