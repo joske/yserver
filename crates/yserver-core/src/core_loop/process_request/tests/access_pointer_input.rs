@@ -1590,7 +1590,8 @@ const ROWS: &[InputRow] = &[
     // XIAllowEvents(ReplayDevice) replays the stored press and then releases the
     // motion queued behind it. Both checks happen in this one request step.
     // Mutation: shortening every event named by this two-event step erases the
-    // press/motion distinction; swapping the checks then escapes the row.
+    // press/motion distinction; encoding the replayed press with detail zero
+    // must fail even though the motion in this step correctly has detail zero.
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@replay",
         scenario: &Scenario {

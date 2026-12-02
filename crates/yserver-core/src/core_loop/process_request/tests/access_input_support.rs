@@ -88,9 +88,9 @@ pub(super) enum Kind {
     /// The `DeviceValuator` continuation of a motion batch: its device. It has
     /// no event window; it decodes with window 0.
     Xi1Valuator(u16),
-    /// A raw key copy: its device, always on the root. A raw frame has no
-    /// event window, so the grab-leg copy and the root-fanout copy decode the
-    /// same; only the Receive trace tells them apart.
+    /// A raw XI2 input copy: its device, always on the root. A raw frame has
+    /// no event window, so the grab-leg copy and the root-fanout copy decode
+    /// the same; only the Receive trace tells them apart.
     Raw(u16),
 }
 
@@ -191,6 +191,22 @@ impl Drive {
                 PointerEventKind::MotionNotify => 6,
                 other => panic!("pointer drive of {other:?} is not a natural walk"),
             },
+        }
+    }
+
+    /// The input type used to match a frame's detail. Raw key events have
+    /// their own XI2 numbers, but correspond to the same key transition as the
+    /// core and XI2 device forms.
+    fn detail_event_type(self) -> u16 {
+        match self {
+            Drive::Raw { pressed, .. } => {
+                if pressed {
+                    2
+                } else {
+                    3
+                }
+            }
+            _ => self.ev(),
         }
     }
 
@@ -610,8 +626,8 @@ pub(super) fn decide(denied: &[Call], evs: &[u16], call: &RecordedExtensionCheck
 
 /// Decodes a frame the walks write: a core key, button or motion event (event
 /// window at byte 12), an XI2 key, button or motion GenericEvent (device at
-/// byte 10, event window at byte 24) or a raw key GenericEvent (device at byte
-/// 10, always the root), or an XI1 device event. `None` for a frame that is no
+/// byte 10, event window at byte 24) or a raw XI2 input GenericEvent (device at
+/// byte 10, always the root), or an XI1 device event. `None` for a frame that is no
 /// input event (a reply, a crossing, a mapping notify...); an XI1 event frame or
 /// an XI2 touch frame with no `Kind` panics, so it is never skipped.
 pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
@@ -667,6 +683,52 @@ pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)
             panic!("undecoded XI1 frame {code}: add a Kind")
         }
         _ => None,
+    }
+}
+
+/// The event number a frame carries, normalized to the corresponding core/XI2
+/// input type. XI1's event code carries the same distinction in its code.
+fn decoded_event_type(frame: &[u8], kind: Kind, order: ClientByteOrder) -> Option<u16> {
+    match kind {
+        Kind::Core => Some(u16::from(frame[0] & 0x7f)),
+        Kind::Xi1(_) => match frame[0] & 0x7f {
+            code if code
+                == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET =>
+            {
+                Some(4)
+            }
+            code if code
+                == crate::server::XI_FIRST_EVENT
+                    + crate::xinput::XI_DEVICE_BUTTON_RELEASE_OFFSET =>
+            {
+                Some(5)
+            }
+            _ => unreachable!("decoded XI1 button frame has an unexpected event code"),
+        },
+        Kind::Xi1Key(_) => match frame[0] & 0x7f {
+            code if code
+                == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET =>
+            {
+                Some(2)
+            }
+            code if code
+                == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET =>
+            {
+                Some(3)
+            }
+            _ => unreachable!("decoded XI1 key frame has an unexpected event code"),
+        },
+        Kind::Xi1Motion(_) => Some(6),
+        Kind::Xi1Valuator(_) => None,
+        Kind::Xi2(_) => Some(dec16(&frame[8..10], order)),
+        Kind::Raw(_) => match dec16(&frame[8..10], order) {
+            13 => Some(2),
+            14 => Some(3),
+            15 => Some(4),
+            16 => Some(5),
+            17 => Some(6),
+            _ => unreachable!("decoded XI2 raw frame has an unexpected event type"),
+        },
     }
 }
 
@@ -904,7 +966,7 @@ pub(super) fn grouped<T: Clone>(
 /// checked against the client's sequence after the step that wrote the frame
 /// and the detail against the `(detail, wheel press)` of one of the events the
 /// step runs under.
-fn delivered(name: &str, run: &Run, steps: &[Vec<(u32, bool)>]) -> Vec<Frame> {
+fn delivered(name: &str, run: &Run, steps: &[Vec<(u16, u32)>]) -> Vec<Frame> {
     let mut frames = Vec::new();
     for client in &run.clients {
         for frame in split_frames(&client.bytes, client.order) {
@@ -924,21 +986,20 @@ fn delivered(name: &str, run: &Run, steps: &[Vec<(u32, bool)>]) -> Vec<Frame> {
                 );
                 // The valuator continuation has no detail byte (byte 1 is the
                 // device).
-                let keycode = match kind {
+                let detail = match kind {
                     Kind::Core | Kind::Xi1(_) | Kind::Xi1Key(_) | Kind::Xi1Motion(_) => {
                         Some(u32::from(frame[1]))
                     }
                     Kind::Xi1Valuator(_) => None,
                     Kind::Xi2(_) | Kind::Raw(_) => Some(dec32(&frame[16..20], client.order)),
                 };
-                // The smooth-scroll Motion of a wheel press carries no button.
-                let scroll_motion =
-                    matches!(kind, Kind::Xi2(_)) && dec16(&frame[8..10], client.order) == 6;
+                let event_type = decoded_event_type(frame, kind, client.order);
                 assert!(
-                    keycode.is_none_or(|keycode| steps[step].iter().any(|&(detail, wheel)| {
-                        keycode == if wheel && scroll_motion { 0 } else { detail }
-                    })),
-                    "{name}: client {} step {step} frame detail {keycode:?} is none of {:?}",
+                    detail.is_none_or(|detail| {
+                        event_type
+                            .is_some_and(|event_type| steps[step].contains(&(event_type, detail)))
+                    }),
+                    "{name}: client {} step {step} frame event {event_type:?} detail {detail:?} is none of {:?}",
                     client.client,
                     steps[step]
                 );
@@ -1391,12 +1452,20 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         grouped_replies(want.replies),
         "{name} [{mode}]: reply and error frames by step and client"
     );
-    let steps: Vec<Vec<(u32, bool)>> = step_events(scenario)
+    let steps: Vec<Vec<(u16, u32)>> = step_events(scenario)
         .iter()
         .map(|drives| {
             drives
                 .iter()
-                .map(|drive| (drive.detail(), drive.is_wheel_press()))
+                .flat_map(|drive| {
+                    let mut events = vec![(drive.detail_event_type(), drive.detail())];
+                    if drive.is_wheel_press() {
+                        // A wheel button press also emits an XI2 Motion with
+                        // detail zero for its smooth-scroll valuator update.
+                        events.push((6, 0));
+                    }
+                    events
+                })
                 .collect()
         })
         .collect();
@@ -1423,6 +1492,7 @@ pub(super) fn assert_swapped_request_calls_fail(
     second_event: u16,
 ) {
     let run = play(name, scenario, Some(&[]));
+    check_outcome(name, "allow-all", scenario, &run, &scenario.allow);
     let call_index = |event| {
         run.calls
             .iter()
@@ -1447,9 +1517,15 @@ pub(super) fn assert_swapped_request_calls_fail(
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         check_outcome(name, "allow-all", scenario, &swapped, &scenario.allow);
     }));
+    let panic = rejected.expect_err("{name}: runner rejects swapped request calls");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
     assert!(
-        rejected.is_err(),
-        "{name}: runner rejects swapped request calls"
+        message.contains("Receive calls"),
+        "{name}: swapped calls fail at the Receive trace comparison, got {message:?}"
     );
 }
 
@@ -1531,6 +1607,62 @@ pub(super) fn check_rows(rows: &[InputRow]) {
 
 mod batch_naming {
     use super::*;
+
+    fn run_with_xi2_frame(evtype: u16, detail: u32) -> Run {
+        let order = ClientByteOrder::BigEndian;
+        let mut frame = [0_u8; 32];
+        frame[0] = 35;
+        frame[1] = XI2_MAJOR_OPCODE;
+        frame[8..10].copy_from_slice(&evtype.to_be_bytes());
+        frame[10..12].copy_from_slice(&crate::xinput::DEVICEID_MASTER_POINTER.to_be_bytes());
+        frame[16..20].copy_from_slice(&detail.to_be_bytes());
+        frame[24..28].copy_from_slice(&CHILD.to_be_bytes());
+        Run {
+            clients: vec![ClientBytes {
+                client: A,
+                order,
+                bytes: frame.to_vec(),
+                steps: vec![(frame.len(), 0)],
+                step_bytes: vec![frame.to_vec()],
+            }],
+            calls: Vec::new(),
+            call_evs: Vec::new(),
+            hooks: Vec::new(),
+            requests: Vec::new(),
+            replies: Vec::new(),
+            state: String::new(),
+            grab: Vec::new(),
+        }
+    }
+
+    /// Mutation: a replayed XI2 ButtonPress is encoded with detail zero. It
+    /// must not borrow zero from the Motion in the same request step.
+    #[test]
+    fn multi_event_frame_detail_is_checked_against_its_own_event_type() {
+        let bad_press = run_with_xi2_frame(4, 0);
+        let panic = std::panic::catch_unwind(|| {
+            delivered("multi-event detail", &bad_press, &[vec![(4, 1), (6, 0)]])
+        })
+        .expect_err("ButtonPress detail 0 must not borrow Motion detail 0");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("frame event Some(4) detail Some(0)"),
+            "ButtonPress detail mismatch must be the rejected condition, got {message:?}"
+        );
+    }
+
+    #[test]
+    fn multi_event_motion_keeps_its_zero_detail() {
+        let motion = run_with_xi2_frame(6, 0);
+        assert_eq!(
+            delivered("multi-event detail", &motion, &[vec![(4, 1), (6, 0)]]),
+            vec![(A, Kind::Xi2(crate::xinput::DEVICEID_MASTER_POINTER), CHILD)]
+        );
+    }
 
     /// Mutation: a batch is traced by its first description, or the shorthand
     /// names a description with another event type than the row drives. The
