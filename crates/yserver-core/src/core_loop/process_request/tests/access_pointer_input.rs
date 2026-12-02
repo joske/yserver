@@ -316,6 +316,15 @@ fn setup_p5c(f: &mut NotifyFixture) {
     select_xi2(f, A, FOCUS, DEVICEID_XTEST_POINTER, XI_MOTION);
 }
 
+/// A and B select the master copy on P; A also selects core on C. Denying
+/// A's master copy must leave A eligible for the core copy on the walk.
+fn setup_p5d(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, FOCUS, DEVICEID_MASTER_POINTER, XI_MOTION);
+    select_xi2(f, B, FOCUS, DEVICEID_MASTER_POINTER, XI_MOTION);
+    select_core(f, A, CHILD, CORE_MOTION);
+}
+
 fn setup_p6(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
@@ -629,6 +638,13 @@ fn setup_p26_foreign_rejects(f: &mut NotifyFixture) {
     select_xi1(f, A, FOCUS, &[xi1_slave_press()]);
 }
 
+/// A selects only XI1 DeviceButtonPress on C. Its press creates an implicit
+/// XI1 grab whose device mask excludes the following motion.
+fn setup_p26_implicit_device_mask(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+}
+
 fn setup_p27(f: &mut NotifyFixture) {
     tree(f);
     select_xi1(f, A, CHILD, &[xi1_slave_press()]);
@@ -818,6 +834,8 @@ const P26_FALLS_TO_ROOT: Outcome = Outcome {
         (A, XI1_PRESS_CALL, ROOT),
     ],
     grab: None,
+
+    ..NOTHING
 };
 
 /// The requester's sync grab on P holds the slave frozen with the routed press.
@@ -965,6 +983,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
             calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
             grab: Some(&[implicit(A, FOCUS, false)]),
+
+            ..NOTHING
         },
     },
     // Mutation: an XI2 selection absorbs the walk whether or not its copy is
@@ -983,6 +1003,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
             calls: &[(B, CallKind::Xi2, CHILD), (A, CallKind::Core, FOCUS)],
             grab: Some(&[implicit(A, FOCUS, false)]),
+
+            ..NOTHING
         },
     },
     // Mutation: the XI2 route window is the first window with a selection rather
@@ -1007,6 +1029,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(B, CallKind::Xi2, CHILD), (A, CallKind::Xi2, FOCUS)],
             grab: Some(&[implicit(A, FOCUS, true)]),
+
+            ..NOTHING
         },
     },
     // B's slave and master forms at C come from one check. Denied: B gets
@@ -1033,6 +1057,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(B, CallKind::Xi2, CHILD), (A, CallKind::Xi2, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // A slave motion moves the sprite from P into C. B selects the slave form on C
@@ -1091,6 +1117,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, CHILD, 0, C_EVENT)],
             calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
             grab: Some(&[implicit(A, CHILD, false)]),
+
+            ..NOTHING
         },
     },
     // Denying A's core copy at C changes nothing: a shadowed core copy is not
@@ -1115,6 +1143,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, CHILD, 0, C_EVENT)],
             calls: &[(A, CallKind::Xi2, FOCUS), (A, CallKind::Core, CHILD)],
             grab: Some(&[implicit(A, CHILD, false)]),
+
+            ..NOTHING
         },
     },
     // Denied: the master route is P (A's master copy), so A's core copy at C is
@@ -1153,6 +1183,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(B, CallKind::Xi2, CHILD), (A, CallKind::Xi2, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // A slave press: A's core copy is deferred behind the slave pass. Denying it
@@ -1180,6 +1212,41 @@ const ROWS: &[InputRow] = &[
             frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD)],
             calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Xi2, CHILD)],
             grab: Some(&[SLAVE_GRAB]),
+            ..NOTHING
+        },
+    },
+    // A and B select master XI2 on P; denied A also selects core on C.
+    // Mutation: build the shadow list from selection-only recipients at P, so
+    // A's denied master copy still shadows its core copy on the walk. Xorg
+    // 21.1.24 checks Receive before delivery to each client (`dix/events.c:2291`).
+    InputRow {
+        name: "p5d_denied_master_copy_does_not_shadow_that_clients_core",
+        scenario: &Scenario {
+            setup: setup_p5d,
+            steps: &[motion(XTEST_MASTER)],
+            allow: Outcome {
+                frames: &[
+                    (A, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS),
+                    (B, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS),
+                ],
+                calls: &[(A, CallKind::Xi2, FOCUS), (B, CallKind::Xi2, FOCUS)],
+                ..NOTHING
+            },
+            order: CallOrder::PerClient,
+        },
+        deny: &[(A, CallKind::Xi2, FOCUS)],
+        denied: Outcome {
+            frames: &[
+                (A, Kind::Core, CHILD),
+                (B, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS),
+            ],
+            moved: &[moved(A, Kind::Core, CHILD, 0, (15, 15))],
+            calls: &[
+                (A, CallKind::Xi2, FOCUS),
+                (B, CallKind::Xi2, FOCUS),
+                (A, CallKind::Core, CHILD),
+            ],
+            grab: None,
             ..NOTHING
         },
     },
@@ -1216,6 +1283,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
             calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // Mutation: the denied owner keeps walking (or is dropped) although an allowed
@@ -1238,6 +1307,8 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Core, ROOT),
             ],
             grab: None,
+
+            ..NOTHING
         },
     },
     // Mutation: the core fallback takes the memo's result for (A, G, core)
@@ -1280,6 +1351,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
             calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // Mutation: the foreign selectors are evaluated before the owner (an extra
@@ -1303,6 +1376,8 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Core, ROOT),
             ],
             grab: None,
+
+            ..NOTHING
         },
     },
     // Mutation: the owner qualifies only through the first protocol it selected
@@ -1321,6 +1396,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(A, Kind::Core, CHILD, 0, C_EVENT)],
             calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // A denial at the grab window is a delivery: C's selectors get nothing.
@@ -1397,6 +1474,8 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Xi2, ROOT),
             ],
             grab: None,
+
+            ..NOTHING
         },
     },
     // The fallback reuses the memo for G (one call for A at C here): no probe
@@ -1611,6 +1690,8 @@ const ROWS: &[InputRow] = &[
             moved: &[moved(B, Kind::Core, FOCUS, CHILD, P_EVENT)],
             calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
             grab: Some(&[implicit(B, FOCUS, false)]),
+
+            ..NOTHING
         },
     },
     // The release, with the pointer still over C, goes to B at P.
@@ -1639,6 +1720,8 @@ const ROWS: &[InputRow] = &[
                 (B, CallKind::Core, FOCUS),
             ],
             grab: None,
+
+            ..NOTHING
         },
     },
     // A alone on C, denied: nobody receives the press and no pointer grab is
@@ -1722,6 +1805,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(A, CallKind::Xi2, CHILD), (B, XI1_PRESS_CALL, CHILD)],
             grab: Some(&[xi1_implicit(B, CHILD)]),
+
+            ..NOTHING
         },
     },
     // A's XI1 press selector on C is denied, B's on P is not: the walk continues
@@ -1753,6 +1838,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, FOCUS)],
             grab: Some(&[xi1_implicit(B, FOCUS)]),
+
+            ..NOTHING
         },
     },
     // Two XI1 press selectors on C, the one that also selected the button grab
@@ -1925,6 +2012,8 @@ const ROWS: &[InputRow] = &[
                 (B, SCROLL_MOTION_CALL, FOCUS),
             ],
             grab: None,
+
+            ..NOTHING
         },
     },
     // The stop routes from its own probe hit. A's denied batch on C drops A's two
@@ -2028,6 +2117,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(A, XI1_MOTION_CALL, CHILD), (B, XI1_MOTION_CALL, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // The motion event and its valuator continuation are decided by one call with
@@ -2094,6 +2185,32 @@ const ROWS: &[InputRow] = &[
         deny: &[(A, XI1_PRESS_CALL, CHILD)],
         denied: P26_FALLS_TO_ROOT,
     },
+    // The press creates an implicit XI1 grab on C with a press-only device
+    // mask. The later motion is not written, but its grab-window Receive check
+    // still occurs before the mask, as in Xorg 21.1.24 `dix/events.c:4390`.
+    // Mutation: move that check below the device-mask test; the denied motion
+    // attempt then disappears from the trace.
+    InputRow {
+        name: "p26_xi1_implicit_grab_window_is_checked_before_the_device_mask",
+        scenario: &Scenario {
+            setup: setup_p26_implicit_device_mask,
+            steps: &[press(XTEST_SLAVE), motion(XTEST_SLAVE)],
+            allow: Outcome {
+                frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+                calls: &[(A, XI1_PRESS_CALL, CHILD), (A, XI1_MOTION_CALL, CHILD)],
+                grab: Some(&[xi1_implicit(A, CHILD)]),
+                ..NOTHING
+            },
+            order: CallOrder::Total,
+        },
+        deny: &[(A, XI1_MOTION_CALL, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+            calls: &[(A, XI1_PRESS_CALL, CHILD), (A, XI1_MOTION_CALL, CHILD)],
+            grab: Some(&[xi1_implicit(A, CHILD)]),
+            ..NOTHING
+        },
+    },
     // An XIGrabDevice on the slave with `owner_events` and ButtonPress in its
     // mask; A selects the XI1 press on C. A's XI1 copy denied: the XI2 route
     // falls back to the grab window and the XI1 selection path delivers nothing
@@ -2124,6 +2241,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(A, XI1_PRESS_CALL, CHILD), (A, CallKind::Xi2, ROOT)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // B's foreign XI1 copy on C is denied, A's own is on P. Allow-all: B's copy
@@ -2155,6 +2274,8 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(B, XI1_PRESS_CALL, CHILD), (A, XI1_PRESS_CALL, FOCUS)],
             grab: None,
+
+            ..NOTHING
         },
     },
     // A sync `GrabDeviceButton` by the requester on P activates on the press and
@@ -2211,4 +2332,32 @@ const ROWS: &[InputRow] = &[
 #[test]
 fn pointer_rows() {
     check_rows(ROWS);
+}
+
+#[test]
+fn multi_event_request_keeps_swapped_press_and_motion_calls_distinct() {
+    fn no_request(_: &mut NotifyFixture) {}
+
+    const REQUEST_DRIVES: &[Step] = &[press(XTEST_SLAVE), motion(XTEST_SLAVE)];
+    let request_step = Step::Request(no_request, REQUEST_DRIVES);
+    let Step::Request(_, drives) = request_step else {
+        unreachable!();
+    };
+    let evs: Vec<_> = drives
+        .iter()
+        .map(|step| match step {
+            Step::Event(drive) => drive.ev(),
+            Step::Request(..) => unreachable!(),
+        })
+        .collect();
+    assert_eq!(evs, [4, 6], "the request step names press then motion");
+
+    let press: Seen = (A, vec![Named::Xi2(4)], CHILD);
+    let motion: Seen = (A, vec![Named::Xi2(6)], CHILD);
+    let ordered = [canonical_seen(&press, &evs), canonical_seen(&motion, &evs)];
+    let stated = [press.clone(), motion.clone()];
+    assert_eq!(ordered, stated, "the event names remain explicit");
+
+    let swapped = [canonical_seen(&motion, &evs), canonical_seen(&press, &evs)];
+    assert_ne!(swapped, stated, "a press/motion swap changes the trace");
 }

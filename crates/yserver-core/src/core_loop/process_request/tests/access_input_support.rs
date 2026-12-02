@@ -25,7 +25,7 @@ use crate::{
     server::{QueuedInputEvent, ServerState, Xi1SyncState},
     xinput::DEVICEID_XTEST_KEYBOARD,
 };
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{cell::RefCell, collections::BTreeMap, sync::atomic::Ordering};
 use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
 
 pub(super) const SEND_CLIENT: u32 = 1;
@@ -55,6 +55,15 @@ pub(super) const XI_KEY_PRESS_AND_RELEASE: u32 = XI_KEY_PRESS | XI_KEY_RELEASE;
 pub(super) const XI_RAW_KEY_PRESS: u32 = 1 << 13;
 /// The grab window of the grab rows: the root is on no walk to FOCUS.
 pub(super) const ROOT: u32 = ROOT_WINDOW.0;
+
+thread_local! {
+    /// Requests sent by the test helper since the runner's previous step.
+    static SENT_REQUESTS: RefCell<Vec<(u32, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_sent_requests() -> Vec<(u32, u8)> {
+    SENT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()))
+}
 
 /// One frame the server writes: (client, what it is, event window).
 type Frame = (u32, Kind, u32);
@@ -112,7 +121,7 @@ pub(super) enum Named {
 }
 
 /// A Receive call as traced: (client, ordered descriptions, subject window).
-type Seen = (u32, Vec<Named>, u32);
+pub(super) type Seen = (u32, Vec<Named>, u32);
 
 /// The traced form of an expected call. The shorthand kinds name one
 /// description with the row's event type.
@@ -228,6 +237,7 @@ fn next_sequence(f: &NotifyFixture, client: u32) -> u16 {
 /// client and checks it was handled with no writer failure. Nothing is drained:
 /// the bytes the request makes any client write stay queued.
 pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
+    SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode)));
     let sequence = next_sequence(f, client);
     let header = RequestHeader {
         opcode,
@@ -666,6 +676,8 @@ struct ClientBytes {
     bytes: Vec<u8>,
     /// Per step: the byte length after it and the client's sequence then.
     steps: Vec<(usize, u16)>,
+    /// The bytes added for each step, for request replies and errors.
+    step_bytes: Vec<Vec<u8>>,
 }
 
 /// One fact of the grab state after a run. A row states the facts its denied
@@ -788,6 +800,12 @@ struct Run {
     calls: Vec<Seen>,
     /// The event types of the step that made each call, parallel to `calls`.
     call_evs: Vec<Vec<u16>>,
+    /// Every hook, with the scenario step that caused it.
+    hooks: Vec<(usize, RecordedExtensionCheck)>,
+    /// Requests the runner's `request()` helper sent, by step.
+    requests: Vec<(usize, u32, u8)>,
+    /// Requester replies and X errors, by step and first byte.
+    replies: Vec<(usize, u32, u8)>,
     state: String,
     grab: Vec<Grab>,
 }
@@ -988,6 +1006,8 @@ pub(super) struct Outcome {
     pub(super) frames: &'static [Frame],
     pub(super) moved: &'static [Move],
     pub(super) calls: &'static [Call],
+    /// Requester replies and X errors: (step, client, first byte).
+    pub(super) replies: &'static [(usize, u32, u8)],
     pub(super) grab: Option<&'static [Grab]>,
 }
 
@@ -996,6 +1016,7 @@ pub(super) const NOTHING: Outcome = Outcome {
     frames: &[],
     moved: &[],
     calls: &[],
+    replies: &[],
     grab: None,
 };
 
@@ -1050,6 +1071,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
     for client in [SEND_CLIENT, A, B] {
         f.drain(ClientId(client));
     }
+    take_sent_requests();
     let step_evs: Vec<Vec<u16>> = step_events(scenario)
         .iter()
         .map(|drives| drives.iter().map(|drive| drive.ev()).collect())
@@ -1065,17 +1087,33 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
             order: f.state.clients[&client].byte_order,
             bytes: Vec::new(),
             steps: Vec::new(),
+            step_bytes: Vec::new(),
         })
         .collect();
     let mut call_evs = Vec::new();
     let mut seen_calls = 0;
+    let mut call_steps = Vec::new();
+    let mut requests = Vec::new();
     for (index, step) in scenario.steps.iter().enumerate() {
+        take_sent_requests();
         match step {
             Step::Event(event) => drive(&mut f, *event),
             Step::Request(request, _) => request(&mut f),
         }
+        let sent = take_sent_requests();
+        assert_eq!(
+            sent.len(),
+            usize::from(matches!(step, Step::Request(..))),
+            "{name}: step {index} sent the expected number of requests"
+        );
+        requests.extend(
+            sent.into_iter()
+                .map(|(client, opcode)| (index, client, opcode)),
+        );
         for client in &mut clients {
-            client.bytes.extend(f.drain(ClientId(client.client)));
+            let step_bytes = f.drain(ClientId(client.client));
+            client.bytes.extend_from_slice(&step_bytes);
+            client.step_bytes.push(step_bytes);
             let sequence = f.state.clients[&client.client]
                 .last_sequence
                 .load(Ordering::Relaxed);
@@ -1084,6 +1122,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         if let Some(recorder) = &recorder {
             let total = recorder.lock().unwrap().len();
             call_evs.extend((seen_calls..total).map(|_| step_evs[index].clone()));
+            call_steps.extend((seen_calls..total).map(|_| index));
             seen_calls = total;
         }
     }
@@ -1091,8 +1130,21 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         client_io::failed_writers(&f.state.clients).is_empty(),
         "{name}: delivery queued a disconnect"
     );
-    // The recorder holds every hook; keep the named Receive calls, with the
-    // event type of the step that made each.
+    let hooks = recorder
+        .as_ref()
+        .map(|recorder| {
+            recorder
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .zip(call_steps)
+                .map(|(call, step)| (step, call))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Keep the named Receive calls, with the event type of the step that made
+    // each. Other hooks are checked separately against the request step.
     let (calls, call_evs) = recorder
         .map(|recorder| {
             recorder
@@ -1111,10 +1163,36 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
                 .unzip()
         })
         .unwrap_or_default();
+    let replies = clients
+        .iter()
+        .flat_map(|client| {
+            client
+                .step_bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(step, bytes)| {
+                    let requester = requests.iter().find_map(|(request_step, requester, _)| {
+                        (*request_step == step).then_some(*requester)
+                    });
+                    (requester == Some(client.client)
+                        && matches!(scenario.steps[step], Step::Request(..)))
+                    .then_some((step, bytes.as_slice()))
+                })
+                .flat_map(move |(step, bytes)| {
+                    split_frames(bytes, client.order)
+                        .into_iter()
+                        .filter(|frame| matches!(frame[0], 0 | 1))
+                        .map(move |frame| (step, client.client, frame[0]))
+                })
+        })
+        .collect();
     Run {
         clients,
         calls,
         call_evs,
+        hooks,
+        requests,
+        replies,
         state: format!("{:?}", (f.state.core_focus.raw, f.state.keys_down)),
         grab: grab_facts(&f.state),
     }
@@ -1197,12 +1275,12 @@ fn moved_frames(name: &str, allow: &Run, denied: &Run) -> Vec<(u32, Move)> {
 /// A recorded call with a shorthand's number zeroed when it names one of the
 /// events of the step that made it, so it compares with a shorthand entry of a
 /// row.
-fn canonical_seen(call: &Seen, evs: &[u16]) -> Seen {
+pub(super) fn canonical_seen(call: &Seen, evs: &[u16]) -> Seen {
     let (client, names, window) = call;
     let own = match names.as_slice() {
-        [Named::Core(n)] if evs.contains(n) => vec![Named::Core(0)],
-        [Named::Xi2(n)] if evs.contains(n) => vec![Named::Xi2(0)],
-        [Named::Raw(n)] if evs.contains(n) => vec![Named::Raw(0)],
+        [Named::Core(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Core(0)],
+        [Named::Xi2(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Xi2(0)],
+        [Named::Raw(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Raw(0)],
         _ => names.clone(),
     };
     (*client, own, *window)
@@ -1213,9 +1291,56 @@ fn canonical_call(call: &Call) -> Seen {
     expected_call(call, 0)
 }
 
+fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
+    for (step_index, step) in scenario.steps.iter().enumerate() {
+        let actual: Vec<_> = run
+            .hooks
+            .iter()
+            .filter(|(index, call)| *index == step_index && call.hook != ExtensionHook::Receive)
+            .map(|(_, call)| call)
+            .collect();
+        let request = run
+            .requests
+            .iter()
+            .find(|(index, _, _)| *index == step_index);
+        let expected_dispatch = match step {
+            Step::Event(_) => None,
+            Step::Request(..) => {
+                let (_, client, opcode) = request.unwrap_or_else(|| {
+                    panic!("{name} [{mode}]: request step {step_index} did not record its request")
+                });
+                (*opcode >= 128).then_some((*client, *opcode))
+            }
+        };
+        assert_eq!(
+            actual.len(),
+            usize::from(expected_dispatch.is_some()),
+            "{name} [{mode}]: step {step_index} non-Receive hooks"
+        );
+        if let Some((client, opcode)) = expected_dispatch {
+            let hook = actual[0];
+            assert_eq!(
+                hook.hook,
+                ExtensionHook::Dispatch,
+                "{name} [{mode}]: step {step_index} hook"
+            );
+            assert_eq!(
+                hook.client.0, client,
+                "{name} [{mode}]: step {step_index} requester"
+            );
+            assert_eq!(
+                hook.request.map(|request| request.major),
+                Some(opcode),
+                "{name} [{mode}]: step {step_index} dispatch opcode"
+            );
+        }
+    }
+}
+
 /// Compares a run's frames and Receive trace with a stated outcome. A shorthand
 /// call names the event of the step that made it (`Core(0)` below).
 fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &Outcome) {
+    check_hooks(name, mode, scenario, run);
     let got: Vec<Seen> = run
         .calls
         .iter()
@@ -1234,6 +1359,18 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         calls_match,
         "{name} [{mode}]: Receive calls ({:?}) differ\n  got:  {got:?}\n  want: {calls:?}",
         scenario.order
+    );
+    let grouped_replies = |replies: &[(usize, u32, u8)]| {
+        let mut grouped = BTreeMap::<(usize, u32), Vec<u8>>::new();
+        for &(step, client, first_byte) in replies {
+            grouped.entry((step, client)).or_default().push(first_byte);
+        }
+        grouped
+    };
+    assert_eq!(
+        grouped_replies(&run.replies),
+        grouped_replies(want.replies),
+        "{name} [{mode}]: requester replies and errors"
     );
     let steps: Vec<Vec<(u32, bool)>> = step_events(scenario)
         .iter()
