@@ -1,11 +1,10 @@
 //! Shared scenario harness for the key and pointer Receive tests (PR 4c
-//! part 2): request helpers, the run/decode machinery, the old `Row` shape
-//! (the pointer file, until it is ported) and the `InputRow` runner. A test
-//! module holds its scenario setups, one `ROWS` table and one `#[test]` that
-//! calls `check_rows`.
+//! part 2): request helpers, the run/decode machinery and the `InputRow`
+//! runner. A test module holds its scenario setups, one `ROWS` table and one
+//! `#[test]` that calls `check_rows`.
 
 use super::{
-    access_notify_support::{DENY, NotifyFixture, dec16, dec32, enc16, enc32, split_frames},
+    access_notify_support::{DENY, NotifyFixture, dec16, dec32, split_frames},
     extensions::{ExtensionHook, RecordedExtensionCheck},
     xi2::xi_select_body,
 };
@@ -95,7 +94,8 @@ pub(super) enum CallKind {
     /// One raw key description; its number is the row's event type.
     Raw,
     /// An ordered list of descriptions, each with its own numbering. A batch
-    /// is denied or traced as one call.
+    /// is denied or traced as one call. A one-name batch that names the event
+    /// of the step that made the call is never matched: use the shorthand.
     Batch(&'static [Named]),
 }
 
@@ -123,13 +123,6 @@ fn expected_call(call: &Call, ev: u16) -> Seen {
         CallKind::Batch(list) => list.to_vec(),
     };
     (client, names, window)
-}
-
-/// The number a named description carries, for the shorthand check.
-fn number(named: Named) -> u16 {
-    match named {
-        Named::Core(n) | Named::Xi2(n) | Named::Raw(n) | Named::Xi1(n) => n,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -219,49 +212,12 @@ impl Drive {
     }
 }
 
-pub(super) struct Expect {
-    pub(super) frames: &'static [Frame],
-    pub(super) calls: &'static [Call],
-}
-
-/// A frame the denial moves to another window: the literal bytes the row pins.
-/// Core KeyPress/KeyRelease only; the event is the key's, so only its window,
-/// child and coordinates vary.
-#[derive(Clone, Copy)]
-pub(super) struct Moved {
-    pub(super) client: u32,
-    pub(super) window: u32,
-    pub(super) child: u32,
-    pub(super) event: (i16, i16),
-}
-
-pub(super) struct Row {
-    pub(super) name: &'static str,
-    pub(super) setup: fn(&mut NotifyFixture),
-    pub(super) drive: Drive,
-    /// (client, check, window) Receive calls to deny.
-    pub(super) deny: &'static [Call],
-    /// The denied run's grab facts when they differ from allow-all; `None` means
-    /// the same as allow-all.
-    pub(super) denied_grab: Option<&'static [Grab]>,
-    /// Frames only the denied run writes, pinned in full.
-    pub(super) moved: &'static [Moved],
-    pub(super) allow: Expect,
-    pub(super) denied: Expect,
-}
-
 // ---- request helpers -----------------------------------------------------
 
 /// Sends one request from `client` with the next sequence number of that
-/// client, checks it was handled with no writer failure, and returns the bytes
-/// the requester was sent (a reply, or nothing).
-pub(super) fn send_with_reply(
-    f: &mut NotifyFixture,
-    client: u32,
-    opcode: u8,
-    data: u8,
-    body: &[u8],
-) -> Vec<u8> {
+/// client and checks it was handled with no writer failure. Nothing is drained:
+/// the bytes the request makes any client write stay queued.
+pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
     let sequence = {
         let state = &f.state.clients[&client];
         let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
@@ -284,6 +240,17 @@ pub(super) fn send_with_reply(
         client_io::failed_writers(&f.state.clients).is_empty(),
         "request queued a disconnect"
     );
+}
+
+/// `request`, then the bytes the requester was sent (a reply, or nothing).
+pub(super) fn send_with_reply(
+    f: &mut NotifyFixture,
+    client: u32,
+    opcode: u8,
+    data: u8,
+    body: &[u8],
+) -> Vec<u8> {
+    request(f, client, opcode, data, body);
     f.drain(ClientId(client))
 }
 
@@ -806,78 +773,6 @@ pub(super) struct Run {
     pub(super) grab: Vec<Grab>,
 }
 
-pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
-    let mut f = NotifyFixture::new();
-    (row.setup)(&mut f);
-    f.state.clients.get_mut(&A).expect("client A").byte_order = ClientByteOrder::BigEndian;
-    for client in [SEND_CLIENT, A, B] {
-        f.drain(ClientId(client));
-    }
-    let calls = policy.map(|denied| {
-        let ev = row.drive.ev();
-        f.install_policy(move |_, call| decide(denied, &[ev], call))
-    });
-    drive(&mut f, row.drive);
-    assert!(
-        client_io::failed_writers(&f.state.clients).is_empty(),
-        "{}: delivery queued a disconnect",
-        row.name
-    );
-    let clients = [SEND_CLIENT, A, B]
-        .into_iter()
-        .map(|client| {
-            let bytes = f.drain(ClientId(client));
-            let state = &f.state.clients[&client];
-            let sequence = state.last_sequence.load(Ordering::Relaxed);
-            ClientBytes {
-                client,
-                order: state.byte_order,
-                sequence,
-                steps: vec![(bytes.len(), sequence)],
-                bytes,
-            }
-        })
-        .collect();
-    let calls = calls
-        .map(|calls| {
-            calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.hook == ExtensionHook::Receive)
-                .filter_map(|call| {
-                    let subject = match call.receive? {
-                        EventSubject::Window(window) => window.0,
-                        other => panic!("{}: key Receive subject {other:?}", row.name),
-                    };
-                    let names = names_of(call.events.as_deref()?)?;
-                    if let [single] = names.as_slice()
-                        && !matches!(single, Named::Xi1(_) | Named::Raw(15..=17))
-                        && !row.drive.is_wheel_press()
-                    {
-                        assert_eq!(
-                            number(*single),
-                            row.drive.ev(),
-                            "{}: Receive names another event",
-                            row.name
-                        );
-                    }
-                    Some((call.client.0, names, subject))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let state = format!("{:?}", (f.state.core_focus.raw, f.state.keys_down));
-    let grab = grab_facts(&f.state);
-    Run {
-        clients,
-        calls,
-        call_evs: Vec::new(),
-        state,
-        grab,
-    }
-}
-
 /// The grab facts of a server state, in a fixed order: keyboard grab, master
 /// pointer grab, slave pointer grabs by device, XI1 grabs by device, the freeze
 /// of every device by device id, then the withheld events in queue order.
@@ -998,247 +893,6 @@ pub(super) fn delivered(name: &str, run: &Run, steps: &[(u32, bool)]) -> Vec<Fra
     frames
 }
 
-pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
-    let name = row.name;
-    assert_eq!(
-        grouped(
-            run.calls
-                .iter()
-                .map(|(c, names, w)| (*c, (names.clone(), *w)))
-        ),
-        grouped(expect.calls.iter().map(|call| {
-            let (c, names, w) = expected_call(call, row.drive.ev());
-            (c, (names, w))
-        })),
-        "{name} [{mode}]: Receive calls per client"
-    );
-    assert_eq!(
-        grouped(
-            delivered(
-                name,
-                run,
-                &[(row.drive.detail(), row.drive.is_wheel_press())]
-            )
-            .into_iter()
-            .map(|(c, k, w)| (c, (k, w)))
-        ),
-        grouped(expect.frames.iter().map(|&(c, k, w)| (c, (k, w)))),
-        "{name} [{mode}]: frames per client"
-    );
-}
-
-/// The full 32 bytes of a core key frame the denial moved, with the row's
-/// press flag, the frame's sequence and the recipient's byte order.
-pub(super) fn literal_moved(
-    ev: u16,
-    detail: u32,
-    order: ClientByteOrder,
-    sequence: u16,
-    moved: &Moved,
-) -> Vec<u8> {
-    let mut bytes = vec![ev as u8, detail as u8];
-    bytes.extend(enc16(order, sequence));
-    bytes.extend(enc32(order, TIME));
-    bytes.extend(enc32(order, ROOT_WINDOW.0));
-    bytes.extend(enc32(order, moved.window));
-    bytes.extend(enc32(order, moved.child));
-    bytes.extend(enc16(order, POINTER.0 as u16));
-    bytes.extend(enc16(order, POINTER.1 as u16));
-    bytes.extend(enc16(order, moved.event.0 as u16));
-    bytes.extend(enc16(order, moved.event.1 as u16));
-    bytes.extend(enc16(order, 0)); // state
-    bytes.extend([1, 0]); // same-screen, pad
-    assert_eq!(bytes.len(), 32);
-    bytes
-}
-
-/// Runs one row under the three modes and checks it: literal frames and Receive
-/// calls per run, byte identity of no-policy and allow-all, identical bytes for
-/// a frame both allow-all and denied write, and literal bytes for each frame
-/// only the denied run writes.
-pub(super) fn check_row(row: &Row) {
-    let name = row.name;
-    let plain = run(row, None);
-    let allow = run(row, Some(&[]));
-    assert_eq!(
-        allow.clients.iter().map(|c| &c.bytes).collect::<Vec<_>>(),
-        plain.clients.iter().map(|c| &c.bytes).collect::<Vec<_>>(),
-        "{name}: allow-all changed the bytes"
-    );
-    assert_eq!(allow.state, plain.state, "{name}: allow-all changed state");
-    assert_eq!(
-        allow.grab, plain.grab,
-        "{name}: allow-all changed the grab and freeze state"
-    );
-    check_run(
-        row,
-        &plain,
-        &Expect {
-            frames: row.allow.frames,
-            calls: &[],
-        },
-        "no policy",
-    );
-    check_run(row, &allow, &row.allow, "allow-all");
-
-    let denied = run(row, Some(row.deny));
-    check_run(row, &denied, &row.denied, "denial");
-    assert_eq!(denied.state, allow.state, "{name}: denial changed state");
-    let expected_grab: Vec<Grab> = match row.denied_grab {
-        Some(facts) => facts.to_vec(),
-        None => allow.grab.clone(),
-    };
-    assert_eq!(
-        denied.grab, expected_grab,
-        "{name}: denied grab and freeze state"
-    );
-    let mut moved_seen = 0;
-    for got in &denied.clients {
-        let allowed = allow
-            .clients
-            .iter()
-            .find(|c| c.client == got.client)
-            .expect("allow-all stream for the client");
-        let allowed_frames: Vec<(Kind, u32, &[u8])> = split_frames(&allowed.bytes, allowed.order)
-            .into_iter()
-            .filter_map(|frame| {
-                decode(frame, allowed.order).map(|(kind, window)| (kind, window, frame))
-            })
-            .collect();
-        // A frame is paired with the allow-all frame of the same kind and window
-        // at the same position among those (a stop writes two such frames).
-        let mut seen_before: Vec<(Kind, u32)> = Vec::new();
-        for frame in split_frames(&got.bytes, got.order) {
-            let Some((kind, window)) = decode(frame, got.order) else {
-                continue;
-            };
-            let nth = seen_before
-                .iter()
-                .filter(|(k, w)| *k == kind && *w == window)
-                .count();
-            seen_before.push((kind, window));
-            if let Some((_, _, same)) = allowed_frames
-                .iter()
-                .filter(|(k, w, _)| *k == kind && *w == window)
-                .nth(nth)
-            {
-                assert_eq!(
-                    frame, *same,
-                    "{name}: client {} {kind:?} @{window:#x} bytes under denial",
-                    got.client
-                );
-                continue;
-            }
-            // A core frame is pinned in full; an XI2 or raw frame is matched
-            // by client and window only (its literal is not encoded here).
-            // The valuator continuation rides on its motion frame, which is the
-            // one the row pins.
-            if let Kind::Xi1Valuator(device) = kind {
-                assert_eq!(u16::from(frame[1]), device, "{name}: valuator device");
-                continue;
-            }
-            let moved = row
-                .moved
-                .iter()
-                .find(|m| m.client == got.client && m.window == window)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{name}: client {} {kind:?} @{window:#x} is moved by the denial and has no literal",
-                        got.client
-                    )
-                });
-            if let Kind::Xi2(_) = kind {
-                // The XI2 device event: child (byte 28), event_x and event_y
-                // as FP16.16 at bytes 40 and 44 (the event window is byte 24).
-                let child = dec32(&frame[28..32], got.order);
-                let event_x = dec32(&frame[40..44], got.order) as i32 >> 16;
-                let event_y = dec32(&frame[44..48], got.order) as i32 >> 16;
-                assert_eq!(
-                    (child, event_x, event_y),
-                    (
-                        moved.child,
-                        i32::from(moved.event.0),
-                        i32::from(moved.event.1)
-                    ),
-                    "{name}: client {} moved XI2 frame @{window:#x}",
-                    got.client
-                );
-            }
-            if let Kind::Xi1(device) = kind {
-                // A DeviceButtonPress has the core ButtonPress layout, except the
-                // event code and the device id in the last byte.
-                let mut expected = literal_moved(
-                    row.drive.ev(),
-                    row.drive.detail(),
-                    got.order,
-                    got.sequence,
-                    moved,
-                );
-                expected[0] =
-                    crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET;
-                expected[31] = device as u8;
-                assert_eq!(
-                    frame,
-                    expected.as_slice(),
-                    "{name}: client {} moved XI1 frame @{window:#x}",
-                    got.client
-                );
-            }
-            if let Kind::Xi1Key(device) | Kind::Xi1Motion(device) = kind {
-                // The core key or motion layout, with the XI1 event code and
-                // the device id (motion also carries MORE_EVENTS) at byte 31.
-                let (offset, last) = match kind {
-                    Kind::Xi1Motion(_) => (
-                        crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET,
-                        device as u8 | crate::xinput::XI1_MORE_EVENTS,
-                    ),
-                    _ if row.drive.ev() == 3 => {
-                        (crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET, device as u8)
-                    }
-                    _ => (crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET, device as u8),
-                };
-                let mut expected = literal_moved(
-                    row.drive.ev(),
-                    row.drive.detail(),
-                    got.order,
-                    got.sequence,
-                    moved,
-                );
-                expected[0] = crate::server::XI_FIRST_EVENT + offset;
-                expected[31] = last;
-                if let Drive::Pointer { to, .. } = row.drive {
-                    // The root position of the event (bytes 20..24).
-                    expected[20..22].copy_from_slice(&enc16(got.order, to.0 as u16));
-                    expected[22..24].copy_from_slice(&enc16(got.order, to.1 as u16));
-                }
-                assert_eq!(
-                    frame,
-                    expected.as_slice(),
-                    "{name}: client {} moved XI1 frame @{window:#x}",
-                    got.client
-                );
-            }
-            if kind == Kind::Core {
-                assert_eq!(
-                    frame,
-                    literal_moved(
-                        row.drive.ev(),
-                        row.drive.detail(),
-                        got.order,
-                        got.sequence,
-                        moved
-                    )
-                    .as_slice(),
-                    "{name}: client {} moved frame @{window:#x}",
-                    got.client
-                );
-            }
-            moved_seen += 1;
-        }
-    }
-    assert_eq!(moved_seen, row.moved.len(), "{name}: moved frames written");
-}
-
 // ---- the InputRow runner -------------------------------------------------
 
 /// One step of a scenario: an input event the server fans out, or a request
@@ -1246,19 +900,16 @@ pub(super) fn check_row(row: &Row) {
 #[derive(Clone, Copy)]
 pub(super) enum Step {
     Event(Drive),
-    #[expect(dead_code, reason = "first used by the pointer table's step lists")]
     Request(fn(&mut NotifyFixture)),
 }
 
-/// How a scenario's Receive trace is compared: in total order, in order per
+/// How a scenario's Receive trace is compared: in total order, or in order per
 /// client (`state.clients` is a HashMap, so the order across clients is not a
-/// contract), or as a multiset.
+/// contract).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CallOrder {
     Total,
     PerClient,
-    #[expect(dead_code, reason = "first used by the pointer table")]
-    Multiset,
 }
 
 /// A frame the denial moves: the denied run writes it where the allow-all run
@@ -1271,6 +922,22 @@ pub(super) struct Move {
     pub(super) window: u32,
     pub(super) child: u32,
     pub(super) event: (i16, i16),
+}
+
+pub(super) const fn moved(
+    client: u32,
+    kind: Kind,
+    window: u32,
+    child: u32,
+    event: (i16, i16),
+) -> Move {
+    Move {
+        client,
+        kind,
+        window,
+        child,
+        event,
+    }
 }
 
 /// What one run of a scenario produces. In a denied outcome `grab: None` means
@@ -1522,13 +1189,6 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         CallOrder::PerClient => {
             grouped(got.iter().map(|(c, n, w)| (*c, (n.clone(), *w))))
                 == grouped(calls.iter().map(|(c, n, w)| (*c, (n.clone(), *w))))
-        }
-        CallOrder::Multiset => {
-            let sorted = |mut calls: Vec<Seen>| {
-                calls.sort();
-                calls
-            };
-            sorted(got.clone()) == sorted(calls.clone())
         }
     };
     assert!(

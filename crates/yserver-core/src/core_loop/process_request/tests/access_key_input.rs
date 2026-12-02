@@ -290,16 +290,6 @@ const A_GRABS_ROOT: &[Grab] = &[Grab::Keyboard {
     window: ROOT,
 }];
 
-const fn moved(client: u32, kind: Kind, window: u32, child: u32, event: (i16, i16)) -> Move {
-    Move {
-        client,
-        kind,
-        window,
-        child,
-        event,
-    }
-}
-
 /// A press delivered by an allow-all policy to A at CHILD by a core selection.
 const A_AT_CHILD: Outcome = Outcome {
     frames: &[(A, Kind::Core, CHILD)],
