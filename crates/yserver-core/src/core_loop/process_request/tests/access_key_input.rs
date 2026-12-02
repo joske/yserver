@@ -224,7 +224,7 @@ fn setup_k14_without_raw_bit(f: &mut NotifyFixture) {
 fn setup_k14_with_mask(f: &mut NotifyFixture, mask: u32) {
     tree(f);
     set_focus_pointer_root(f);
-    grab_keyboard_device(f, A, DEVICEID_MASTER_KEYBOARD, CHILD, true, mask);
+    xi_grab_device(f, A, DEVICEID_MASTER_KEYBOARD, CHILD, true, mask);
     select_xi2(f, A, ROOT, DEVICEID_MASTER_KEYBOARD, XI_RAW_KEY_PRESS);
 }
 

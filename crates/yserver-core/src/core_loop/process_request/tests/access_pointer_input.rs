@@ -174,24 +174,6 @@ fn grab_button(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: boo
     send(f, owner, CORE_GRAB_BUTTON, u8::from(owner_events), &body);
 }
 
-/// `XIGrabDevice` of the master pointer by `owner` on `window`.
-fn xi_grab_master_pointer(
-    f: &mut NotifyFixture,
-    owner: u32,
-    window: u32,
-    owner_events: bool,
-    mask: u32,
-) {
-    grab_keyboard_device(
-        f,
-        owner,
-        DEVICEID_MASTER_POINTER,
-        window,
-        owner_events,
-        mask,
-    );
-}
-
 /// `XIPassiveGrabDevice` of button 1 on the master pointer by A on `ROOT`, any
 /// modifier, with the XI2 event mask, synchronous.
 fn xi_passive_grab_master(f: &mut NotifyFixture, owner_events: bool, mask: u32) {
@@ -244,8 +226,9 @@ fn xi1_passive_grab(f: &mut NotifyFixture, owner: u32, window: u32, sync: bool) 
 
 /// The requests of the p14 and p28 step lists: `XIAllowEvents(AsyncDevice)` of
 /// the master pointer by A, and the XI1 `AllowDeviceEvents(ReplayThisDevice)`
-/// of the slave by the requester. A thaw may write events to its requester, so
-/// the first does not drain.
+/// of the slave by the requester. Both use `request`, not `send`: a thaw may
+/// write events to its own requester, and the runner, which drains after every
+/// step, must see them rather than have the request helper swallow or reject them.
 fn thaw_master(f: &mut NotifyFixture) {
     let mut body = Vec::with_capacity(8);
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
@@ -258,7 +241,7 @@ fn replay_slave(f: &mut NotifyFixture) {
     let mut body = Vec::new();
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
     body.extend_from_slice(&[2, DEVICEID_XTEST_POINTER as u8, 0, 0]); // ReplayThisDevice
-    send(f, SEND_CLIENT, XI_MAJOR, XI_ALLOW_DEVICE_EVENTS_XI1, &body);
+    request(f, SEND_CLIENT, XI_MAJOR, XI_ALLOW_DEVICE_EVENTS_XI1, &body);
 }
 
 // ---- setups --------------------------------------------------------------
@@ -400,24 +383,17 @@ fn setup_p11(f: &mut NotifyFixture) {
 /// A selects the master XI2 press (denied) and the core press (allowed) on C:
 /// it qualifies through the later protocol.
 fn setup_p11_own_protocols(f: &mut NotifyFixture) {
-    tree(f);
-    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+    setup_p5(f);
     grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
 }
 
-fn setup_p12(f: &mut NotifyFixture) {
+/// B selects the core press on C; A grabs the pointer on G with `mask`
+/// (without owner_events). With a mask lacking ButtonPress there is no frame in
+/// any mode, but the check still comes first, so the trace has the call at G.
+fn setup_p12<const MASK: u32>(f: &mut NotifyFixture) {
     tree(f);
     select_core(f, B, CHILD, CORE_BUTTON_PRESS);
-    grab_pointer(f, A, ROOT, false, CORE_BUTTON_PRESS);
-}
-
-/// The grab mask lacks ButtonPress: no frame in any mode, but the check still
-/// comes first, so the trace has the call at G.
-fn setup_p12_mask(f: &mut NotifyFixture) {
-    tree(f);
-    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
-    grab_pointer(f, A, ROOT, false, CORE_MOTION);
+    grab_pointer(f, A, ROOT, false, MASK);
 }
 
 /// An XI2 master grab with owner_events false: the grab-window copy is the
@@ -425,23 +401,17 @@ fn setup_p12_mask(f: &mut NotifyFixture) {
 fn setup_p12_xi2(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    xi_grab_master_pointer(f, A, ROOT, false, XI_BUTTON_PRESS);
+    xi_grab_device(f, A, DEVICEID_MASTER_POINTER, ROOT, false, XI_BUTTON_PRESS);
 }
 
-fn setup_p13(f: &mut NotifyFixture) {
+/// A and B select the master XI2 press on C; A grabs the master pointer with
+/// owner_events on `GRAB`. With `GRAB` = C the fallback is a distinct attempt,
+/// so A is asked a second time at C (and denied again), not served from the memo.
+fn setup_p13<const GRAB: u32>(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
     select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    xi_grab_master_pointer(f, A, ROOT, true, XI_BUTTON_PRESS);
-}
-
-/// The grab window is C itself: the fallback is a distinct attempt, so A is
-/// asked a second time at C (and denied again), not served from the memo.
-fn setup_p13_same_window(f: &mut NotifyFixture) {
-    tree(f);
-    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    xi_grab_master_pointer(f, A, CHILD, true, XI_BUTTON_PRESS);
+    xi_grab_device(f, A, DEVICEID_MASTER_POINTER, GRAB, true, XI_BUTTON_PRESS);
 }
 
 /// A sync `GrabButton` on G.
@@ -460,9 +430,8 @@ fn setup_p14_xi2_master_from_slave(f: &mut NotifyFixture) {
 /// The same grab, activated from a master origin (`xi2_grab_delivery`): A also
 /// selects the master XI2 press on C, which is the window its copy is routed to.
 fn setup_p14_xi2_master_origin(f: &mut NotifyFixture) {
-    tree(f);
+    setup_p14_xi2_master_from_slave(f);
     select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
-    xi_passive_grab_master(f, false, XI_BUTTON_PRESS);
 }
 
 /// The same sync master grab with owner_events, and A selecting the master XI2
@@ -577,18 +546,20 @@ fn unhit_root(f: &mut NotifyFixture) {
         .map_state = crate::resources::MapState::Unmapped;
 }
 
-fn setup_i1a(f: &mut NotifyFixture) {
+fn bare_root_tree(f: &mut NotifyFixture) {
     tree(f);
     park_pointer_at(f, BARE_ROOT);
     unhit_root(f);
+}
+
+fn setup_i1a(f: &mut NotifyFixture) {
+    bare_root_tree(f);
     select_xi2(f, A, ROOT, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
     select_xi1(f, B, ROOT, &[xi1_slave_press()]);
 }
 
 fn setup_i1b(f: &mut NotifyFixture) {
-    tree(f);
-    park_pointer_at(f, BARE_ROOT);
-    unhit_root(f);
+    bare_root_tree(f);
     select_xi1(f, A, ROOT, &[xi1_slave_press()]);
     select_xi1(f, B, ROOT, &[xi1_slave_press()]);
 }
@@ -626,14 +597,7 @@ fn setup_scroll_stop_two_forms(f: &mut NotifyFixture) {
 fn setup_p22_grab(f: &mut NotifyFixture) {
     tree(f);
     register_physical_pointer(f);
-    xi_grab_master_pointer(f, A, ROOT, false, XI_MOTION);
-}
-
-fn setup_p24(f: &mut NotifyFixture) {
-    tree(f);
-    park_pointer(f);
-    select_xi1(f, A, CHILD, &[xi1_slave_motion()]);
-    select_xi1(f, B, FOCUS, &[xi1_slave_motion()]);
+    xi_grab_device(f, A, DEVICEID_MASTER_POINTER, ROOT, false, XI_MOTION);
 }
 
 fn setup_p25(f: &mut NotifyFixture) {
@@ -642,39 +606,36 @@ fn setup_p25(f: &mut NotifyFixture) {
     select_xi1(f, A, CHILD, &[xi1_slave_motion()]);
 }
 
-fn setup_p26_owner_events(f: &mut NotifyFixture) {
+fn setup_p24(f: &mut NotifyFixture) {
+    setup_p25(f);
+    select_xi1(f, B, FOCUS, &[xi1_slave_motion()]);
+}
+
+/// A and B select the XI1 press on C; A holds an XI1 `GrabDevice` on G.
+fn setup_p26<const OWNER_EVENTS: bool>(f: &mut NotifyFixture) {
     tree(f);
     select_xi1(f, A, CHILD, &[xi1_slave_press()]);
     select_xi1(f, B, CHILD, &[xi1_slave_press()]);
-    xi1_grab_device(f, A, ROOT, true);
+    xi1_grab_device(f, A, ROOT, OWNER_EVENTS);
 }
 
-fn setup_p26_not_owner_events(f: &mut NotifyFixture) {
-    tree(f);
-    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
-    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
-    xi1_grab_device(f, A, ROOT, false);
-}
-
+/// A also selects the press on P.
 fn setup_p26_foreign_rejects(f: &mut NotifyFixture) {
-    tree(f);
-    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    setup_p26::<true>(f);
     select_xi1(f, A, FOCUS, &[xi1_slave_press()]);
-    select_xi1(f, B, CHILD, &[xi1_slave_press()]);
-    xi1_grab_device(f, A, ROOT, true);
 }
 
 fn setup_p27(f: &mut NotifyFixture) {
     tree(f);
     select_xi1(f, A, CHILD, &[xi1_slave_press()]);
-    grab_keyboard_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
+    xi_grab_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
 }
 
 fn setup_p27_later_window(f: &mut NotifyFixture) {
     tree(f);
     select_xi1(f, B, CHILD, &[xi1_slave_press()]);
     select_xi1(f, A, FOCUS, &[xi1_slave_press()]);
-    grab_keyboard_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
+    xi_grab_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
 }
 
 /// A sync `GrabDeviceButton` by the requester on P, plus two XI1 press
@@ -823,7 +784,7 @@ const P22_GRAB: Scenario = Scenario {
 };
 
 const P26_OWNER_EVENTS: Scenario = Scenario {
-    setup: setup_p26_owner_events,
+    setup: setup_p26::<true>,
     steps: &[press(XTEST_SLAVE)],
     allow: Outcome {
         frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
@@ -878,6 +839,101 @@ const P28_PRESS: Scenario = Scenario {
     order: CallOrder::PerClient,
 };
 
+/// The allow-all outcomes several scenarios share, and the denied outcome that
+/// only asks (nothing written).
+const A_XI2_AT_CHILD: Outcome = Outcome {
+    frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+    calls: &[(A, CallKind::Xi2, CHILD)],
+    ..NOTHING
+};
+const A_CORE_AT_CHILD: Outcome = Outcome {
+    frames: &[(A, Kind::Core, CHILD)],
+    calls: &[(A, CallKind::Core, CHILD)],
+    ..NOTHING
+};
+const B_XI2_AT_CHILD: Outcome = Outcome {
+    frames: &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+    calls: &[(B, CallKind::Xi2, CHILD)],
+    ..NOTHING
+};
+/// B gets the slave and the master form at C from one check.
+const B_BOTH_FORMS_AT_CHILD: Outcome = Outcome {
+    frames: &[
+        (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
+        (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+    ],
+    calls: &[(B, CallKind::Xi2, CHILD)],
+    ..NOTHING
+};
+/// A gets the slave motion and its valuator continuation at C from one check.
+const A_XI1_MOTION_AT_CHILD: Outcome = Outcome {
+    frames: &[
+        (A, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), CHILD),
+        (A, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
+    ],
+    calls: &[(A, XI1_MOTION_CALL, CHILD)],
+    ..NOTHING
+};
+const ASKED_A_CORE_ROOT: Outcome = Outcome {
+    calls: &[(A, CallKind::Core, ROOT)],
+    ..NOTHING
+};
+const ASKED_A_XI2_ROOT: Outcome = Outcome {
+    calls: &[(A, CallKind::Xi2, ROOT)],
+    ..NOTHING
+};
+const ASKED_A_XI2_CHILD: Outcome = Outcome {
+    calls: &[(A, CallKind::Xi2, CHILD)],
+    ..NOTHING
+};
+
+/// The p14 scenarios up to the activating press; the rows with more steps build
+/// on them with `..PREFIX`.
+const P14_CORE: Scenario = Scenario {
+    setup: setup_p14_core,
+    steps: &[press(XTEST_MASTER)],
+    allow: Outcome {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CallKind::Core, ROOT)],
+        grab: Some(&[passive(ROOT, false), FROZEN_BY_PRESS]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+const P14_FROM_SLAVE: Scenario = Scenario {
+    setup: setup_p14_xi2_master_from_slave,
+    steps: &[press(XTEST_SLAVE)],
+    allow: Outcome {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+        grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+const P14_FROM_MASTER: Scenario = Scenario {
+    setup: setup_p14_xi2_master_origin,
+    steps: &[press(XTEST_MASTER)],
+    allow: Outcome {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+        calls: &[(A, CallKind::Xi2, CHILD)],
+        grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+const P14_OWNER_EVENTS: Scenario = Scenario {
+    setup: setup_p14_owner_events_from_slave,
+    steps: &[press(XTEST_SLAVE)],
+    allow: Outcome {
+        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+        grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
 // ---- rows ----------------------------------------------------------------
 
 const ROWS: &[InputRow] = &[
@@ -911,11 +967,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p2,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(B, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: B_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(B, CallKind::Xi2, CHILD)],
@@ -933,11 +985,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p3,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(B, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: B_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(B, CallKind::Xi2, CHILD)],
@@ -963,14 +1011,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p4,
             steps: &[motion(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[
-                    (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
-                    (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
-                ],
-                calls: &[(B, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: B_BOTH_FORMS_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(B, CallKind::Xi2, CHILD)],
@@ -1015,14 +1056,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p4c,
             steps: &[press(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[
-                    (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
-                    (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
-                ],
-                calls: &[(B, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: B_BOTH_FORMS_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(B, CallKind::Xi2, CHILD)],
@@ -1041,11 +1075,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p5,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
@@ -1084,6 +1114,8 @@ const ROWS: &[InputRow] = &[
     // shadowed and A gets its slave and master forms at P, with no core copy.
     // Mutation: the shadow uses the selection-only master route, which ends at C
     // (B's selection); A then keeps its core copy at C and gets no XI2 at P.
+    // Open gap: this selection-only mutation (P-5c) is not caught by any row; the
+    // row does catch P-5 (both routes selection-only).
     InputRow {
         name: "p5c_shadow_uses_the_allowed_master_route",
         scenario: &Scenario {
@@ -1168,11 +1200,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p8,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, CHILD)],
-                calls: &[(A, CallKind::Core, CHILD)],
-                ..NOTHING
-            },
+            allow: A_CORE_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, CHILD)],
@@ -1190,11 +1218,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p9,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
@@ -1216,11 +1240,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p9_core_same_window,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, CHILD)],
-                calls: &[(A, CallKind::Core, CHILD)],
-                ..NOTHING
-            },
+            allow: A_CORE_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, CHILD)],
@@ -1264,11 +1284,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p11,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, CHILD)],
-                calls: &[(A, CallKind::Core, CHILD)],
-                ..NOTHING
-            },
+            allow: A_CORE_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, CHILD)],
@@ -1288,11 +1304,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p11_own_protocols,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
@@ -1308,7 +1320,7 @@ const ROWS: &[InputRow] = &[
     InputRow {
         name: "p12_grab_window_denial_counts_as_delivered",
         scenario: &Scenario {
-            setup: setup_p12,
+            setup: setup_p12::<CORE_BUTTON_PRESS>,
             steps: &[press(XTEST_MASTER)],
             allow: Outcome {
                 frames: &[(A, Kind::Core, ROOT)],
@@ -1318,16 +1330,13 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_CORE_ROOT,
     },
     // Mutation: the check moves behind the grab mask (no call here).
     InputRow {
         name: "p12_grab_window_denial_counts_as_delivered_mask",
         scenario: &Scenario {
-            setup: setup_p12_mask,
+            setup: setup_p12::<CORE_MOTION>,
             steps: &[press(XTEST_MASTER)],
             allow: Outcome {
                 calls: &[(A, CallKind::Core, ROOT)],
@@ -1336,10 +1345,7 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_CORE_ROOT,
     },
     // Mutation: the XI2 grab asks B's selector (a call for B).
     InputRow {
@@ -1355,23 +1361,16 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_ROOT,
     },
     // Mutation: the XI2 owner qualifies by selection (nothing is written at C),
     // or the natural XI2 write asks again (two calls for A at C when allowed).
     InputRow {
         name: "p13_xi2_owner_events_fallback_is_fresh",
         scenario: &Scenario {
-            setup: setup_p13,
+            setup: setup_p13::<ROOT>,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
@@ -1396,13 +1395,9 @@ const ROWS: &[InputRow] = &[
     InputRow {
         name: "p13_xi2_owner_events_fallback_is_fresh_same_window",
         scenario: &Scenario {
-            setup: setup_p13_same_window,
+            setup: setup_p13::<CHILD>,
             steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI2_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
@@ -1424,41 +1419,22 @@ const ROWS: &[InputRow] = &[
     // denied copy.
     InputRow {
         name: "p14_denied_activating_press_still_activates_and_freezes@press",
-        scenario: &Scenario {
-            setup: setup_p14_core,
-            steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, ROOT)],
-                calls: &[(A, CallKind::Core, ROOT)],
-                grab: Some(&[passive(ROOT, false), FROZEN_BY_PRESS]),
-                ..NOTHING
-            },
-            order: CallOrder::Total,
-        },
+        scenario: &P14_CORE,
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_CORE_ROOT,
     },
     InputRow {
         name: "p14_denied_activating_press_still_activates_and_freezes",
         scenario: &Scenario {
-            setup: setup_p14_core,
             steps: &[press(XTEST_MASTER), motion(XTEST_MASTER)],
             allow: Outcome {
-                frames: &[(A, Kind::Core, ROOT)],
-                calls: &[(A, CallKind::Core, ROOT)],
                 grab: Some(&[passive(ROOT, false), FROZEN_BY_PRESS, MOTION_QUEUED]),
-                ..NOTHING
+                ..P14_CORE.allow
             },
-            order: CallOrder::Total,
+            ..P14_CORE
         },
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_CORE_ROOT,
     },
     // A sync `XIPassiveGrabDevice` on the master from an attached slave origin:
     // A's copy on G is denied, nobody else gets the press, and the grab still
@@ -1470,46 +1446,26 @@ const ROWS: &[InputRow] = &[
     // the thaw).
     InputRow {
         name: "p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin@press",
-        scenario: &Scenario {
-            setup: setup_p14_xi2_master_from_slave,
-            steps: &[press(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
-                calls: &[(A, CallKind::Xi2, ROOT)],
-                grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
-                ..NOTHING
-            },
-            order: CallOrder::Total,
-        },
+        scenario: &P14_FROM_SLAVE,
         deny: &[(A, CallKind::Xi2, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_ROOT,
     },
     InputRow {
         name: "p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin@motion",
         scenario: &Scenario {
-            setup: setup_p14_xi2_master_from_slave,
             steps: &[press(XTEST_SLAVE), motion(XTEST_SLAVE)],
             allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
-                calls: &[(A, CallKind::Xi2, ROOT)],
                 grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS, MASTER_PART_QUEUED]),
-                ..NOTHING
+                ..P14_FROM_SLAVE.allow
             },
-            order: CallOrder::Total,
+            ..P14_FROM_SLAVE
         },
         deny: &[(A, CallKind::Xi2, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_ROOT,
     },
     InputRow {
         name: "p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin",
         scenario: &Scenario {
-            setup: setup_p14_xi2_master_from_slave,
             steps: &[
                 press(XTEST_SLAVE),
                 motion(XTEST_SLAVE),
@@ -1524,7 +1480,7 @@ const ROWS: &[InputRow] = &[
                 grab: Some(&[passive(ROOT, true)]),
                 ..NOTHING
             },
-            order: CallOrder::Total,
+            ..P14_FROM_SLAVE
         },
         deny: &[(A, CallKind::Xi2, ROOT)],
         denied: Outcome {
@@ -1537,41 +1493,22 @@ const ROWS: &[InputRow] = &[
     // that copy writes nothing, asks once, and still freezes with the press stored.
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@press",
-        scenario: &Scenario {
-            setup: setup_p14_xi2_master_origin,
-            steps: &[press(XTEST_MASTER)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
-                grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
-                ..NOTHING
-            },
-            order: CallOrder::Total,
-        },
+        scenario: &P14_FROM_MASTER,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, CHILD)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_CHILD,
     },
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes",
         scenario: &Scenario {
-            setup: setup_p14_xi2_master_origin,
             steps: &[press(XTEST_MASTER), motion(XTEST_MASTER)],
             allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
-                calls: &[(A, CallKind::Xi2, CHILD)],
                 grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS, MOTION_QUEUED]),
-                ..NOTHING
+                ..P14_FROM_MASTER.allow
             },
-            order: CallOrder::Total,
+            ..P14_FROM_MASTER
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, CHILD)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_CHILD,
     },
     // The same sync master grab with owner_events, and A selecting the master XI2
     // motion on C: the follow-up slave motion defers its master part, so the
@@ -1580,39 +1517,22 @@ const ROWS: &[InputRow] = &[
     // is not emitted in this dispatch (a phantom A@C call).
     InputRow {
         name: "p14_deferred_master_part_asks_nothing_in_the_route@press",
-        scenario: &Scenario {
-            setup: setup_p14_owner_events_from_slave,
-            steps: &[press(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
-                calls: &[(A, CallKind::Xi2, ROOT)],
-                ..NOTHING
-            },
-            order: CallOrder::Total,
-        },
+        scenario: &P14_OWNER_EVENTS,
         deny: &[(A, CallKind::Xi2, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_ROOT,
     },
     InputRow {
         name: "p14_deferred_master_part_asks_nothing_in_the_route",
         scenario: &Scenario {
-            setup: setup_p14_owner_events_from_slave,
             steps: &[press(XTEST_SLAVE), motion(XTEST_SLAVE)],
             allow: Outcome {
-                frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
-                calls: &[(A, CallKind::Xi2, ROOT)],
-                ..NOTHING
+                grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS, MASTER_PART_QUEUED]),
+                ..P14_OWNER_EVENTS.allow
             },
-            order: CallOrder::Total,
+            ..P14_OWNER_EVENTS
         },
         deny: &[(A, CallKind::Xi2, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, ROOT)],
-            ..NOTHING
-        },
+        denied: ASKED_A_XI2_ROOT,
     },
     // The activation dispatch writes only the press, on G, so the XI2 route asks
     // nothing about A's core copy at C and a denial there changes nothing.
@@ -2049,14 +1969,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p24,
             steps: &[motion(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[
-                    (A, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), CHILD),
-                    (A, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
-                ],
-                calls: &[(A, XI1_MOTION_CALL, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI1_MOTION_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, XI1_MOTION_CALL, CHILD)],
@@ -2086,14 +1999,7 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_p25,
             steps: &[motion(XTEST_SLAVE)],
-            allow: Outcome {
-                frames: &[
-                    (A, Kind::Xi1Motion(DEVICEID_XTEST_POINTER), CHILD),
-                    (A, Kind::Xi1Valuator(DEVICEID_XTEST_POINTER), 0),
-                ],
-                calls: &[(A, XI1_MOTION_CALL, CHILD)],
-                ..NOTHING
-            },
+            allow: A_XI1_MOTION_AT_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, XI1_MOTION_CALL, CHILD)],
@@ -2121,7 +2027,7 @@ const ROWS: &[InputRow] = &[
     InputRow {
         name: "p26_xi1_grab_without_owner_events_asks_only_the_grab_window",
         scenario: &Scenario {
-            setup: setup_p26_not_owner_events,
+            setup: setup_p26::<false>,
             steps: &[press(XTEST_SLAVE)],
             allow: Outcome {
                 frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), ROOT)],

@@ -214,16 +214,19 @@ impl Drive {
 
 // ---- request helpers -----------------------------------------------------
 
+/// Advances and returns the sequence number of `client`'s next request.
+fn next_sequence(f: &NotifyFixture, client: u32) -> u16 {
+    let state = &f.state.clients[&client];
+    let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
+    state.last_sequence.store(next, Ordering::Relaxed);
+    next
+}
+
 /// Sends one request from `client` with the next sequence number of that
 /// client and checks it was handled with no writer failure. Nothing is drained:
 /// the bytes the request makes any client write stay queued.
 pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
-    let sequence = {
-        let state = &f.state.clients[&client];
-        let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
-        state.last_sequence.store(next, Ordering::Relaxed);
-        next
-    };
+    let sequence = next_sequence(f, client);
     let header = RequestHeader {
         opcode,
         data,
@@ -350,12 +353,7 @@ pub(super) fn set_detectable_repeat(f: &mut NotifyFixture, client: u32) {
 
 /// One XKB request through `handle_xkb_request`, with its reply drained.
 pub(super) fn xkb_request(f: &mut NotifyFixture, client: u32, opcode: u8, minor: u8, body: &[u8]) {
-    let sequence = {
-        let state = &f.state.clients[&client];
-        let next = state.last_sequence.load(Ordering::Relaxed).wrapping_add(1);
-        state.last_sequence.store(next, Ordering::Relaxed);
-        next
-    };
+    let sequence = next_sequence(f, client);
     crate::core_loop::process_request::xkb::handle_xkb_request(
         &mut f.state,
         &mut f.backend,
@@ -376,7 +374,7 @@ pub(super) fn xkb_request(f: &mut NotifyFixture, client: u32, opcode: u8, minor:
 /// The slave keyboard's exact XI2 grab owned by `owner` on `grab_window`, made
 /// with XIGrabDevice (asynchronous, not owner-events, KeyPress mask).
 pub(super) fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window: u32) {
-    grab_keyboard_device(
+    xi_grab_device(
         f,
         owner,
         DEVICEID_XTEST_KEYBOARD,
@@ -389,7 +387,7 @@ pub(super) fn grab_slave_keyboard(f: &mut NotifyFixture, owner: u32, grab_window
 /// XIGrabDevice of `device` by `owner` on `grab_window` with the given
 /// owner_events and one mask word. A master keyboard grab is the
 /// `active_keyboard_grab` the raw master leg reads; a slave grab is per device.
-pub(super) fn grab_keyboard_device(
+pub(super) fn xi_grab_device(
     f: &mut NotifyFixture,
     owner: u32,
     device: u16,
@@ -651,7 +649,6 @@ pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)
 pub(super) struct ClientBytes {
     pub(super) client: u32,
     pub(super) order: ClientByteOrder,
-    pub(super) sequence: u16,
     pub(super) bytes: Vec<u8>,
     /// Per step: the byte length after it and the client's sequence then.
     pub(super) steps: Vec<(usize, u16)>,
@@ -1017,7 +1014,6 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         .map(|client| ClientBytes {
             client,
             order: f.state.clients[&client].byte_order,
-            sequence: 0,
             bytes: Vec::new(),
             steps: Vec::new(),
         })
@@ -1031,10 +1027,10 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         }
         for client in &mut clients {
             client.bytes.extend(f.drain(ClientId(client.client)));
-            client.sequence = f.state.clients[&client.client]
+            let sequence = f.state.clients[&client.client]
                 .last_sequence
                 .load(Ordering::Relaxed);
-            client.steps.push((client.bytes.len(), client.sequence));
+            client.steps.push((client.bytes.len(), sequence));
         }
         if let Some(recorder) = &recorder {
             let total = recorder.lock().unwrap().len();
@@ -1164,14 +1160,7 @@ fn canonical_seen(call: &Seen, ev: u16) -> Seen {
 
 /// A row's expected call in the same form: a shorthand is the zeroed name.
 fn canonical_call(call: &Call) -> Seen {
-    let (client, kind, window) = *call;
-    let names = match kind {
-        CallKind::Core => vec![Named::Core(0)],
-        CallKind::Xi2 => vec![Named::Xi2(0)],
-        CallKind::Raw => vec![Named::Raw(0)],
-        CallKind::Batch(list) => list.to_vec(),
-    };
-    (client, names, window)
+    expected_call(call, 0)
 }
 
 /// Compares a run's frames and Receive trace with a stated outcome. A shorthand
