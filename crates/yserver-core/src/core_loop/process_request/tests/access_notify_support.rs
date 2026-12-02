@@ -309,13 +309,14 @@ impl Row {
     }
 }
 
-/// Splits one client's stream into frames: 32 bytes each, except GenericEvent
-/// (type 35), whose length in the client's byte order gives `32 + 4 * length`.
+/// Splits one client's stream into frames: 32 bytes each, except replies
+/// (type 1) and GenericEvents (type 35), whose length in the client's byte
+/// order gives `32 + 4 * length`.
 pub(super) fn split_frames(bytes: &[u8], order: ClientByteOrder) -> Vec<&[u8]> {
     let mut frames = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let size = if (rest[0] & 0x7f) == 35 {
+        let size = if rest[0] == 1 || (rest[0] & 0x7f) == 35 {
             let length: [u8; 4] = rest[4..8].try_into().unwrap();
             let length = match order {
                 ClientByteOrder::LittleEndian => u32::from_le_bytes(length),
@@ -557,6 +558,28 @@ mod split_frame_tests {
                 .map(|frame| frame.len())
                 .collect();
             assert_eq!(lengths, [32, 40], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn split_frames_honours_variable_reply_length() {
+        for order in [ClientByteOrder::LittleEndian, ClientByteOrder::BigEndian] {
+            let mut reply = vec![0_u8; 36];
+            reply[0] = 1;
+            let length = match order {
+                ClientByteOrder::LittleEndian => 1_u32.to_le_bytes(),
+                ClientByteOrder::BigEndian => 1_u32.to_be_bytes(),
+            };
+            reply[4..8].copy_from_slice(&length);
+            let event = vec![0_u8; 32];
+            let stream = [reply, event].concat();
+            let frames = split_frames(&stream, order);
+            assert_eq!(
+                frames.iter().map(|frame| frame.len()).collect::<Vec<_>>(),
+                [36, 32],
+                "{order:?}"
+            );
+            assert_eq!(frames[0][0], 1, "{order:?}: reply stays one frame");
         }
     }
 }

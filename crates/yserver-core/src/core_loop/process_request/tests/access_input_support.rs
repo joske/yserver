@@ -9,7 +9,7 @@ use super::{
     xi2::xi_select_body,
 };
 use crate::{
-    access::{Decision, EventDescription, EventSubject},
+    access::{Decision, EventDescription, EventSubject, RequestOpcodes},
     core_loop::{
         InputOrigin, client_io,
         key_fanout::{
@@ -58,10 +58,10 @@ pub(super) const ROOT: u32 = ROOT_WINDOW.0;
 
 thread_local! {
     /// Requests sent by the test helper since the runner's previous step.
-    static SENT_REQUESTS: RefCell<Vec<(u32, u8)>> = const { RefCell::new(Vec::new()) };
+    static SENT_REQUESTS: RefCell<Vec<(u32, u8, u8)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn take_sent_requests() -> Vec<(u32, u8)> {
+fn take_sent_requests() -> Vec<(u32, u8, u8)> {
     SENT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()))
 }
 
@@ -237,13 +237,13 @@ fn next_sequence(f: &NotifyFixture, client: u32) -> u16 {
 /// client and checks it was handled with no writer failure. Nothing is drained:
 /// the bytes the request makes any client write stay queued.
 pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, body: &[u8]) {
-    SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode)));
     let sequence = next_sequence(f, client);
     let header = RequestHeader {
         opcode,
         data,
         length_units: u32::try_from((4 + body.len()) / 4).expect("request length"),
     };
+    SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode, data)));
     let outcome = f
         .request(ClientId(client), SequenceNumber(sequence), header, body)
         .expect("request through process_request");
@@ -802,9 +802,10 @@ struct Run {
     call_evs: Vec<Vec<u16>>,
     /// Every hook, with the scenario step that caused it.
     hooks: Vec<(usize, RecordedExtensionCheck)>,
-    /// Requests the runner's `request()` helper sent, by step.
-    requests: Vec<(usize, u32, u8)>,
-    /// Requester replies and X errors, by step and first byte.
+    /// Requests the runner's `request()` helper sent, by step: client, major
+    /// opcode and data byte (the extension minor opcode).
+    requests: Vec<(usize, u32, u8, u8)>,
+    /// Reply and X error frames from every fixture client at every step.
     replies: Vec<(usize, u32, u8)>,
     state: String,
     grab: Vec<Grab>,
@@ -1108,7 +1109,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         );
         requests.extend(
             sent.into_iter()
-                .map(|(client, opcode)| (index, client, opcode)),
+                .map(|(client, major, data)| (index, client, major, data)),
         );
         for client in &mut clients {
             let step_bytes = f.drain(ClientId(client.client));
@@ -1170,14 +1171,6 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
                 .step_bytes
                 .iter()
                 .enumerate()
-                .filter_map(|(step, bytes)| {
-                    let requester = requests.iter().find_map(|(request_step, requester, _)| {
-                        (*request_step == step).then_some(*requester)
-                    });
-                    (requester == Some(client.client)
-                        && matches!(scenario.steps[step], Step::Request(..)))
-                    .then_some((step, bytes.as_slice()))
-                })
                 .flat_map(move |(step, bytes)| {
                     split_frames(bytes, client.order)
                         .into_iter()
@@ -1302,14 +1295,20 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
         let request = run
             .requests
             .iter()
-            .find(|(index, _, _)| *index == step_index);
+            .find(|(index, _, _, _)| *index == step_index);
         let expected_dispatch = match step {
             Step::Event(_) => None,
             Step::Request(..) => {
-                let (_, client, opcode) = request.unwrap_or_else(|| {
+                let (_, client, major, data) = request.unwrap_or_else(|| {
                     panic!("{name} [{mode}]: request step {step_index} did not record its request")
                 });
-                (*opcode >= 128).then_some((*client, *opcode))
+                (*major >= 128).then_some((
+                    *client,
+                    RequestOpcodes {
+                        major: *major,
+                        minor: if *major < 128 { 0 } else { *data },
+                    },
+                ))
             }
         };
         assert_eq!(
@@ -1329,9 +1328,9 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
                 "{name} [{mode}]: step {step_index} requester"
             );
             assert_eq!(
-                hook.request.map(|request| request.major),
+                hook.request,
                 Some(opcode),
-                "{name} [{mode}]: step {step_index} dispatch opcode"
+                "{name} [{mode}]: step {step_index} dispatch opcode pair"
             );
         }
     }
@@ -1360,6 +1359,26 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         "{name} [{mode}]: Receive calls ({:?}) differ\n  got:  {got:?}\n  want: {calls:?}",
         scenario.order
     );
+    for &(step, client, first_byte) in want.replies {
+        assert!(
+            matches!(first_byte, 0 | 1),
+            "{name} [{mode}]: stated reply frame type is 0 or 1"
+        );
+        assert!(
+            matches!(scenario.steps.get(step), Some(Step::Request(..))),
+            "{name} [{mode}]: stated reply is on request step {step}"
+        );
+        let requester = run
+            .requests
+            .iter()
+            .find(|(request_step, _, _, _)| *request_step == step)
+            .map(|(_, requester, _, _)| *requester);
+        assert_eq!(
+            requester,
+            Some(client),
+            "{name} [{mode}]: stated reply belongs to that step's requester"
+        );
+    }
     let grouped_replies = |replies: &[(usize, u32, u8)]| {
         let mut grouped = BTreeMap::<(usize, u32), Vec<u8>>::new();
         for &(step, client, first_byte) in replies {
@@ -1370,7 +1389,7 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
     assert_eq!(
         grouped_replies(&run.replies),
         grouped_replies(want.replies),
-        "{name} [{mode}]: requester replies and errors"
+        "{name} [{mode}]: reply and error frames by step and client"
     );
     let steps: Vec<Vec<(u32, bool)>> = step_events(scenario)
         .iter()
@@ -1389,6 +1408,48 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         ),
         grouped(want.frames.iter().map(|&(c, k, w)| (c, (k, w)))),
         "{name} [{mode}]: frames per client"
+    );
+}
+
+/// Exercises the real runner and verifies its stated outcome rejects a swap
+/// between two named events produced by one multi-event request step.
+pub(super) fn assert_swapped_request_calls_fail(
+    name: &str,
+    scenario: &Scenario,
+    client: u32,
+    window: u32,
+    request_events: &[u16],
+    first_event: u16,
+    second_event: u16,
+) {
+    let run = play(name, scenario, Some(&[]));
+    let call_index = |event| {
+        run.calls
+            .iter()
+            .zip(&run.call_evs)
+            .position(|(call, evs)| {
+                call.0 == client
+                    && call.1.as_slice() == [Named::Xi2(event)]
+                    && call.2 == window
+                    && evs.as_slice() == request_events
+            })
+            .unwrap_or_else(|| panic!("{name}: request recorded the XI2 event {event}"))
+    };
+    let first = call_index(first_event);
+    let second = call_index(second_event);
+    assert!(
+        first < second,
+        "{name}: request checks events in stated order"
+    );
+
+    let mut swapped = run;
+    swapped.calls.swap(first, second);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_outcome(name, "allow-all", scenario, &swapped, &scenario.allow);
+    }));
+    assert!(
+        rejected.is_err(),
+        "{name}: runner rejects swapped request calls"
     );
 }
 

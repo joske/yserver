@@ -679,8 +679,10 @@ const XI1_MOTION_CALL: CallKind = CallKind::Batch(&[
     Named::Xi1(crate::xinput::XI_DEVICE_VALUATOR_OFFSET as u16),
 ]);
 
-/// The XI2 Motion description, for a request step that replays a press and then
-/// releases the motion queued behind it.
+/// The XI2 press description, stated explicitly beside the Motion in a replay
+/// request so the two calls remain distinguishable.
+const XI2_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Xi2(4)]);
+/// The XI2 Motion description, for the motion queued behind a replayed press.
 const MOTION_CALL: CallKind = CallKind::Batch(&[Named::Xi2(6)]);
 const RAW_BUTTON_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Raw(15)]);
 /// The scroll Motion of a wheel press: not the press's own event, so a batch.
@@ -1585,15 +1587,20 @@ const ROWS: &[InputRow] = &[
         deny: &[(A, CallKind::Xi2, CHILD)],
         denied: ASKED_A_XI2_CHILD,
     },
-    // XIAllowEvents(ReplayDevice) replays the stored press, not the motion queued
-    // behind it: the request step states the event it writes.
+    // XIAllowEvents(ReplayDevice) replays the stored press and then releases the
+    // motion queued behind it. Both checks happen in this one request step.
+    // Mutation: shortening every event named by this two-event step erases the
+    // press/motion distinction; swapping the checks then escapes the row.
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@replay",
         scenario: &Scenario {
             steps: &[
                 press(XTEST_MASTER),
                 motion(XTEST_MASTER),
-                Step::Request(allow_master::<XI_REPLAY_DEVICE>, &[press(XTEST_MASTER)]),
+                Step::Request(
+                    allow_master::<XI_REPLAY_DEVICE>,
+                    &[press(XTEST_MASTER), motion(XTEST_MASTER)],
+                ),
             ],
             allow: Outcome {
                 frames: &[
@@ -1602,7 +1609,7 @@ const ROWS: &[InputRow] = &[
                 ],
                 calls: &[
                     (A, CallKind::Xi2, CHILD),
-                    (A, CallKind::Xi2, CHILD),
+                    (A, XI2_PRESS_CALL, CHILD),
                     (A, MOTION_CALL, CHILD),
                 ],
                 grab: Some(&[implicit(A, CHILD, true)]),
@@ -1612,7 +1619,7 @@ const ROWS: &[InputRow] = &[
         },
         deny: &[(A, CallKind::Xi2, CHILD)],
         denied: Outcome {
-            calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Xi2, CHILD)],
+            calls: &[(A, CallKind::Xi2, CHILD), (A, XI2_PRESS_CALL, CHILD)],
             grab: Some(&[]),
             ..NOTHING
         },
@@ -2335,29 +2342,12 @@ fn pointer_rows() {
 }
 
 #[test]
-fn multi_event_request_keeps_swapped_press_and_motion_calls_distinct() {
-    fn no_request(_: &mut NotifyFixture) {}
-
-    const REQUEST_DRIVES: &[Step] = &[press(XTEST_SLAVE), motion(XTEST_SLAVE)];
-    let request_step = Step::Request(no_request, REQUEST_DRIVES);
-    let Step::Request(_, drives) = request_step else {
-        unreachable!();
-    };
-    let evs: Vec<_> = drives
+fn multi_event_request_runner_rejects_swapped_press_and_motion_calls() {
+    let row = ROWS
         .iter()
-        .map(|step| match step {
-            Step::Event(drive) => drive.ev(),
-            Step::Request(..) => unreachable!(),
+        .find(|row| {
+            row.name == "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@replay"
         })
-        .collect();
-    assert_eq!(evs, [4, 6], "the request step names press then motion");
-
-    let press: Seen = (A, vec![Named::Xi2(4)], CHILD);
-    let motion: Seen = (A, vec![Named::Xi2(6)], CHILD);
-    let ordered = [canonical_seen(&press, &evs), canonical_seen(&motion, &evs)];
-    let stated = [press.clone(), motion.clone()];
-    assert_eq!(ordered, stated, "the event names remain explicit");
-
-    let swapped = [canonical_seen(&motion, &evs), canonical_seen(&press, &evs)];
-    assert_ne!(swapped, stated, "a press/motion swap changes the trace");
+        .expect("the p14 master replay row");
+    assert_swapped_request_calls_fail(row.name, row.scenario, A, CHILD, &[4, 6], 4, 6);
 }
