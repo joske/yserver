@@ -178,19 +178,30 @@ fn grab_button(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: boo
 /// `XIPassiveGrabDevice` of button 1 on the master pointer by A on `ROOT`, any
 /// modifier, with the XI2 event mask, synchronous.
 fn xi_passive_grab_master(f: &mut NotifyFixture, owner_events: bool, mask: u32) {
+    xi_passive_grab_device(f, A, DEVICEID_MASTER_POINTER, owner_events, mask);
+}
+
+/// `XIPassiveGrabDevice` on `device` by `owner`, any modifier, synchronous.
+fn xi_passive_grab_device(
+    f: &mut NotifyFixture,
+    owner: u32,
+    device: u16,
+    owner_events: bool,
+    mask: u32,
+) {
     let mut body = Vec::with_capacity(36);
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
     body.extend_from_slice(&ROOT.to_le_bytes());
     body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
     body.extend_from_slice(&1_u32.to_le_bytes()); // button 1
-    body.extend_from_slice(&DEVICEID_MASTER_POINTER.to_le_bytes());
+    body.extend_from_slice(&device.to_le_bytes());
     body.extend_from_slice(&1_u16.to_le_bytes()); // one modifier
     body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
     body.extend_from_slice(&[0, 0, 1, u8::from(owner_events)]); // Button, sync, async paired, owner_events
     body.extend_from_slice(&0_u16.to_le_bytes()); // pad
     body.extend_from_slice(&mask.to_le_bytes());
     body.extend_from_slice(&0x8000_0000_u32.to_le_bytes()); // XIAnyModifier
-    send_with_reply(f, A, XI_MAJOR, XI_PASSIVE_GRAB_DEVICE, &body);
+    send_with_reply(f, owner, XI_MAJOR, XI_PASSIVE_GRAB_DEVICE, &body);
 }
 
 /// The XI1 `GrabDevice` of the slave pointer by `owner` on `window`.
@@ -237,6 +248,14 @@ fn allow_master<const MODE: u8>(f: &mut NotifyFixture) {
     let mut body = Vec::with_capacity(8);
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
     body.extend_from_slice(&DEVICEID_MASTER_POINTER.to_le_bytes());
+    body.extend_from_slice(&[MODE, 0]);
+    request(f, A, XI_MAJOR, XI_ALLOW_EVENTS, &body);
+}
+
+fn allow_slave<const MODE: u8>(f: &mut NotifyFixture) {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&DEVICEID_XTEST_POINTER.to_le_bytes());
     body.extend_from_slice(&[MODE, 0]);
     request(f, A, XI_MAJOR, XI_ALLOW_EVENTS, &body);
 }
@@ -658,6 +677,24 @@ fn setup_p27_later_window(f: &mut NotifyFixture) {
     xi_grab_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
 }
 
+/// A selects the slave XI2 and XI1 press on C; a sync slave XI2 passive grab
+/// with owner_events queues the XI1 press until AsyncDevice.
+fn setup_p27_thawed_xi1_filter(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    xi_passive_grab_device(f, A, DEVICEID_XTEST_POINTER, true, XI_BUTTON_PRESS);
+}
+
+/// The same selections as the thaw case, under an already active asynchronous
+/// slave XI2 grab, so the XI1 filter shares the live dispatch's ReceiveMemo.
+fn setup_p27_live_filter(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_XTEST_POINTER, XI_BUTTON_PRESS);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    xi_grab_device(f, A, DEVICEID_XTEST_POINTER, ROOT, true, XI_BUTTON_PRESS);
+}
+
 /// A sync `GrabDeviceButton` by the requester on P, plus two XI1 press
 /// selectors on C, of which B also selected the grab class.
 fn setup_p28(f: &mut NotifyFixture) {
@@ -755,6 +792,17 @@ const SLAVE_GRAB: Grab = Grab::SlavePointer {
         window: CHILD,
         implicit: true,
         passive: false,
+        via_xi2: true,
+    },
+};
+
+const SLAVE_PASSIVE_GRAB: Grab = Grab::SlavePointer {
+    device: DEVICEID_XTEST_POINTER,
+    grab: PointerGrab {
+        owner: A,
+        window: ROOT,
+        implicit: false,
+        passive: true,
         via_xi2: true,
     },
 };
@@ -956,6 +1004,27 @@ const P14_OWNER_EVENTS: Scenario = Scenario {
         frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), ROOT)],
         calls: &[(A, CallKind::Xi2, ROOT)],
         grab: Some(&[passive(ROOT, true), FROZEN_BY_PRESS]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const P27_THAWED_XI1_FILTER: Scenario = Scenario {
+    setup: setup_p27_thawed_xi1_filter,
+    steps: &[
+        press(XTEST_SLAVE),
+        Step::Request(allow_slave::<XI_ASYNC_DEVICE>, &[]),
+    ],
+    allow: Outcome {
+        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+        grab: Some(&[
+            Grab::Detached {
+                device: DEVICEID_XTEST_POINTER,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            SLAVE_PASSIVE_GRAB,
+        ]),
         ..NOTHING
     },
     order: CallOrder::Total,
@@ -2283,6 +2352,58 @@ const ROWS: &[InputRow] = &[
             calls: &[(B, XI1_PRESS_CALL, CHILD), (A, XI1_PRESS_CALL, FOCUS)],
             grab: None,
 
+            ..NOTHING
+        },
+    },
+    // The activating press queues its XI1 route behind the sync slave grab;
+    // AsyncDevice re-enters the XI1 filter with a fresh memo. The filter must
+    // not ask Receive for the slave XI2 copy that this thaw does not write.
+    // Mutation: pass xi2_known_only=false from the thaw filter, adding its
+    // phantom XI2 call to the thaw trace.
+    InputRow {
+        name: "p27_thawed_xi1_press_filter_asks_no_xi2_copy",
+        scenario: &P27_THAWED_XI1_FILTER,
+        deny: &[(A, XI2_PRESS_CALL, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+            calls: &[(A, CallKind::Xi2, ROOT)],
+            grab: Some(&[
+                Grab::Detached {
+                    device: DEVICEID_XTEST_POINTER,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                SLAVE_PASSIVE_GRAB,
+            ]),
+            ..NOTHING
+        },
+    },
+    // The live filter follows the slave XI2 route's decision in their shared
+    // memo: when that XI2 copy is denied, A's selected XI1 copy is written.
+    // Mutation: make a known-only XI2 selector count as allowed in the filter,
+    // so it suppresses the XI1 copy after the slave route denied XI2.
+    InputRow {
+        name: "p27_live_filter_agrees_with_a_denied_slave_xi2_route",
+        scenario: &Scenario {
+            setup: setup_p27_live_filter,
+            steps: &[press(XTEST_SLAVE)],
+            allow: Outcome {
+                frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD)],
+                calls: &[(A, CallKind::Xi2, CHILD)],
+                ..NOTHING
+            },
+            order: CallOrder::Total,
+        },
+        deny: &[(A, XI2_PRESS_CALL, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+            moved: &[moved(
+                A,
+                Kind::Xi1(DEVICEID_XTEST_POINTER),
+                CHILD,
+                0,
+                C_EVENT,
+            )],
+            calls: &[(A, CallKind::Xi2, CHILD), (A, XI1_PRESS_CALL, CHILD)],
             ..NOTHING
         },
     },

@@ -142,6 +142,7 @@ pub(super) fn xi2_motion_targets_for_source(
                     None,
                     receive.as_deref_mut(),
                     false,
+                    false,
                 )
             } else {
                 OwnerEventsRoute::Fallback
@@ -286,6 +287,7 @@ pub(super) fn xi1_selection_filter_for_slave_grab(
             Some(class),
             Some(receive),
             false,
+            true,
         )
     } else {
         OwnerEventsRoute::Fallback
@@ -441,6 +443,8 @@ struct RouteLeg {
 /// nor rejects. `core_checked` says whether the core leg's copies are asked
 /// at all. The core copy's event code is the XI2 event type (4, 5, 6 are
 /// shared); a caller with no `xi2_evtype` has no core leg to check.
+/// `xi2_known_only` uses an existing memo result for the XI2 leg and treats a
+/// missing result as selection-only, without asking Receive.
 pub(super) fn owner_events_route(
     state: &ServerState,
     form: Xi2PointerForm,
@@ -454,6 +458,7 @@ pub(super) fn owner_events_route(
     xi1_mask: Option<u32>,
     mut receive: Option<&mut ReceiveMemo>,
     core_checked: bool,
+    xi2_known_only: bool,
 ) -> OwnerEventsRoute {
     let mut current = start;
     let mut x = start_x;
@@ -500,20 +505,29 @@ pub(super) fn owner_events_route(
                     .collect(),
             });
         }
-        let mut allowed =
-            |client: ClientId, batch: &[crate::access::EventDescription]| match receive
-                .as_deref_mut()
-            {
-                Some(memo) if !batch.is_empty() => memo.allows(
-                    state,
+        let mut allowed = |client: ClientId,
+                           batch: &[crate::access::EventDescription],
+                           known_only: bool| match receive.as_deref_mut()
+        {
+            Some(memo) if !batch.is_empty() && known_only => memo
+                .known(
                     client,
                     crate::access::EventSubject::Window(current),
                     &crate::access::EventBatch::new(batch),
-                ),
-                _ => true,
-            };
+                )
+                .unwrap_or(true),
+            Some(memo) if !batch.is_empty() => memo.allows(
+                state,
+                client,
+                crate::access::EventSubject::Window(current),
+                &crate::access::EventBatch::new(batch),
+            ),
+            _ => true,
+        };
         for leg in &legs {
-            if leg.selectors.contains(&grab_client) && allowed(grab_client, &leg.batch) {
+            let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
+            if leg.selectors.contains(&grab_client) && allowed(grab_client, &leg.batch, known_only)
+            {
                 return OwnerEventsRoute::Natural {
                     window: current,
                     x,
@@ -525,8 +539,9 @@ pub(super) fn owner_events_route(
         }
         let mut rejected = false;
         for leg in &legs {
+            let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
             for client in leg.selectors.iter().filter(|c| **c != grab_client) {
-                rejected |= allowed(*client, &leg.batch);
+                rejected |= allowed(*client, &leg.batch, known_only);
             }
         }
         if rejected {

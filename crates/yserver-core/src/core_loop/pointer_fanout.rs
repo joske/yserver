@@ -1471,6 +1471,7 @@ fn pointer_event_fanout_to_state_inner(
                     None,
                     Some(&mut receive),
                     true,
+                    false,
                 )
             });
         if let Some(route) = natural_route {
@@ -2058,6 +2059,7 @@ fn pointer_event_fanout_to_state_inner(
                 xi1_class,
                 slave_form_emitted.then_some(&mut receive),
                 false,
+                false,
             )
         } else {
             OwnerEventsRoute::Fallback
@@ -2331,6 +2333,7 @@ fn pointer_event_fanout_to_state_inner(
                 None,
                 master_form_emitted.then_some(&mut receive),
                 core_grab_routed,
+                false,
             )
         } else {
             OwnerEventsRoute::Fallback

@@ -355,6 +355,20 @@ impl ReceiveMemo {
         }
     }
 
+    /// Return a result already recorded for this (client, subject, batch),
+    /// without asking the policy when the dispatch has no such entry.
+    pub(crate) fn known(
+        &self,
+        client: ClientId,
+        subject: EventSubject,
+        events: &EventBatch<'_>,
+    ) -> Option<bool> {
+        self.entries
+            .iter()
+            .find(|(c, s, e, _)| *c == client && *s == subject && e.as_slice() == events.events())
+            .map(|(.., allowed)| *allowed)
+    }
+
     /// First call per (client, subject, batch) asks `receive_allows`; later
     /// calls return the stored result without asking.
     pub(crate) fn allows(
@@ -367,12 +381,8 @@ impl ReceiveMemo {
         if !state.policies_installed() {
             return true;
         }
-        if let Some((.., allowed)) = self
-            .entries
-            .iter()
-            .find(|(c, s, e, _)| *c == client && *s == subject && e.as_slice() == events.events())
-        {
-            return *allowed;
+        if let Some(allowed) = self.known(client, subject, events) {
+            return allowed;
         }
         let allowed = receive_allows(state, client, subject, events);
         self.entries
