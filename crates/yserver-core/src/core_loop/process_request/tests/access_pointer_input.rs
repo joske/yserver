@@ -1,4 +1,4 @@
-//! Natural pointer walks under a Receive denial (PR 4c part 2, plan 2, task 1a).
+//! Natural pointer walks under a Receive denial (PR 4c part 2, pointer and XI1).
 //!
 //! The tree is root > P (FOCUS) > C (CHILD), with the pointer over C. Rows use
 //! the master pointer origin `XTest(2)` and ButtonPress unless they state
@@ -703,7 +703,7 @@ fn p7_no_check_for_a_form_not_emitted() {
     check_row(&P7);
 }
 
-// ---- Task 2: grabs and passive activation ---------------------------------
+// ---- grabs and passive activation ---------------------------------
 //
 // O is client A, the foreign selector F is client B. Core grabs go through
 // `GrabPointer`/`GrabButton`, XI2 grabs through `XIGrabDevice`/
@@ -1537,7 +1537,7 @@ const P15: Row = Row {
 };
 
 /// A denied on C: B on P gets the press and owns the implicit grab; the release,
-/// with the pointer still over C, goes to B at P. Mutation (task 1's core
+/// with the pointer still over C, goes to B at P. Mutation (the core
 /// candidate): the candidate is any walk recipient, denied or not, so A owns the
 /// grab and the release goes to A at C.
 #[test]
@@ -1601,7 +1601,7 @@ const P16: Row = Row {
 };
 
 /// A alone on C, denied: nobody receives the press and no pointer grab is
-/// active afterwards. Mutation (task 1's core candidate): the denied recipient
+/// active afterwards. Mutation (the core candidate): the denied recipient
 /// still qualifies, so A owns an implicit grab it never received a press for.
 #[test]
 fn p16_all_denied_no_implicit_grab() {
@@ -1647,7 +1647,7 @@ const P17: Row = Row {
 };
 
 /// Both select the master pointer's XI2 press on C; A is the window's owner and
-/// wins with allow-all, and with A denied B owns the grab. Mutation (task 1's
+/// wins with allow-all, and with A denied B owns the grab. Mutation (the
 /// XI2 candidate): a denied copy still enters the owner preference.
 #[test]
 fn p17_xi2_owner_preference_among_allowed() {
@@ -1838,7 +1838,9 @@ fn p20b_xi1_passive_activation_asks_no_selector() {
 
 /// The press over a root that nothing can hit (unmapped, as `unhit_root`
 /// makes it): there is no top level, so the XI2 fanout does not run while the
-/// XI1 router still does.
+/// XI1 router still does. A real server always has a mapped root, so this
+/// state cannot occur there; the rows pin the ask/write rule (XI2 not asked
+/// without a top level, XI1 selectors checked) for the code path that would see it.
 const BARE_ROOT: (i16, i16) = (10, 10);
 
 fn unhit_root(f: &mut NotifyFixture) {
@@ -1929,7 +1931,7 @@ fn i1b_bare_root_xi1_selectors_are_checked() {
     check_row(&I1B);
 }
 
-// ---- Task 4: raw copies and smooth scroll -----------------------------------
+// ---- raw copies and smooth scroll -----------------------------------
 //
 // X is client A, Y is client B, S is the send client.
 

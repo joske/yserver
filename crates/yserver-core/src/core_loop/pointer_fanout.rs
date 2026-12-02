@@ -1792,6 +1792,12 @@ fn pointer_event_fanout_to_state_inner(
         && (replay.is_some()
             || xi_source.slave_deviceid.is_none()
             || xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID));
+    // Whether an XI2 grab owns delivery, and whether a grab decides the master
+    // form's recipients, asked once so the core shadow and the XI2 writer
+    // cannot disagree.
+    let xi2_grab_delivery = pointer_xi2_grab_delivery(state, handle_grabs, event.kind, xi_source);
+    let master_grab_decided =
+        master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let slave_form_emitted = !is_crossing
         && xi_source.slave_deviceid.is_some()
         && replay_has_slave_form
@@ -1863,22 +1869,9 @@ fn pointer_event_fanout_to_state_inner(
         // would compute the set for the wrong window and leak a double
         // (core + XI2) crossing to a client selecting both on the window being
         // left/entered.
-        let (dedup_target, _dedup_top_level) = if is_crossing {
-            (cross_start, state.top_level_for_target(cross_start))
-        } else {
-            (target, top_level_id)
-        };
-        let master_form_written = master_form_emitted
-            && !is_replay
-            && !master_form_decided_by_grab(
-                state,
-                xi_source,
-                replay,
-                pointer_xi2_grab_delivery(state, handle_grabs, event.kind, xi_source),
-            );
-        let (master_route_window, shadowed) = if xi2_evt == 0 {
-            (None, Vec::new())
-        } else {
+        let dedup_target = if is_crossing { cross_start } else { target };
+        let master_form_written = master_form_emitted && !is_replay && !master_grab_decided;
+        let (master_route_window, shadowed) = {
             let window = xi2_route_window_for_source(
                 state,
                 dedup_target,
@@ -2029,7 +2022,6 @@ fn pointer_event_fanout_to_state_inner(
         _ => None,
     };
     let active_source_grab = active_grab_for_source(state, xi_source);
-    let xi2_grab_delivery = pointer_xi2_grab_delivery(state, handle_grabs, event.kind, xi_source);
     let owner_events_slave_route = if xi2_grab_delivery
         && let Some(grab) = grab_for_form(state, xi_source, Xi2PointerForm::Slave, replay)
         && grab.passive
@@ -2203,8 +2195,6 @@ fn pointer_event_fanout_to_state_inner(
     // owner's copy is a fixed recipient, checked at the write), routes its
     // natural selectors by selection only. The slave press route decides its
     // XI2 recipients through the same memo, so they are written as they stand.
-    let master_grab_decided =
-        master_form_decided_by_grab(state, xi_source, replay, xi2_grab_delivery);
     let master_form_checked = master_form_emitted && !master_grab_decided;
     let mut xi2_slave_only_targets: Vec<ClientId> = Vec::new();
     let mut xi2_targets = if matches!(

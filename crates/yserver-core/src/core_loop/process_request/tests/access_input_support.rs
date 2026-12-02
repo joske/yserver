@@ -29,9 +29,9 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
 
 pub(super) const SEND_CLIENT: u32 = 1;
-/// The client that selects on the child window (A in the brief).
+/// The client that selects on the child window (A).
 pub(super) const A: u32 = 2;
-/// The client that selects on the focus window (B in the brief).
+/// The client that selects on the focus window (B).
 pub(super) const B: u32 = 3;
 pub(super) const FOCUS: u32 = 0x0061_0001;
 pub(super) const CHILD: u32 = 0x0061_0002;
@@ -240,10 +240,10 @@ pub(super) struct Row {
     pub(super) drive: Drive,
     /// (client, check, window) Receive calls to deny.
     pub(super) deny: &'static [Call],
-    /// Frames only the denied run writes, pinned in full.
     /// The denied run's grab facts when they differ from allow-all; `None` means
     /// the same as allow-all.
     pub(super) denied_grab: Option<&'static [Grab]>,
+    /// Frames only the denied run writes, pinned in full.
     pub(super) moved: &'static [Moved],
     pub(super) allow: Expect,
     pub(super) denied: Expect,

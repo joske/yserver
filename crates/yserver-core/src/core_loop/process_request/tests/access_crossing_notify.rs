@@ -1,5 +1,5 @@
 //! Receive checks on crossing, focus, barrier and ConfigureNotify sites (PR 4c
-//! plan 2: R1–R4, C1–C5, F1–F2, B1).
+//! pointer: R1–R4, C1–C5, F1–F2, B1).
 //!
 //! Each row drives one site through its production entry under the shared runner
 //! (`access_notify_support::check_row`): the Receive trace, the frames, the pinned
@@ -996,7 +996,7 @@ fn barrier_drive(f: &mut NotifyFixture) {
 }
 
 /// A barrier notification (XI2 BarrierHit 25 or BarrierLeave 26). The drive also moves the
-/// pointer, so the natural core motion copies are checked too (plan 2, Task 1b); this row
+/// pointer, so the natural core motion copies are checked too; this row
 /// pins only the barrier calls.
 fn is_barrier_call(call: &ExpectedReceive) -> bool {
     call.events == [xi2_event(25)] || call.events == [xi2_event(26)]
@@ -1740,7 +1740,7 @@ fn receive_xi_pointer_grab_chain_details() {
 }
 
 /// Natural pointer copies are checked (spec l.381-385: one Receive result per recipient per
-/// attempt; plan 2, Task 1b). DENIED selects core motion, the XTEST slave's XI2 ButtonPress and
+/// attempt). DENIED selects core motion, the XTEST slave's XI2 ButtonPress and
 /// the master's XI2 motion on the child; ALLOWED selects core motion and ButtonPress there. With
 /// every Receive call to DENIED refused, DENIED receives none of its copies and each copy is asked
 /// once with the child as subject. ALLOWED's ButtonPress frame equals the no-policy run's;

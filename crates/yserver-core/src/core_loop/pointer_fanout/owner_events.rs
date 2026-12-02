@@ -170,8 +170,10 @@ pub(super) fn xi2_motion_targets_for_source(
                 && let Some((grab_window, _, gx, gy, ..)) =
                     super::active_pointer_grab_target(state, grab)
                 // The grab window's copy is its own attempt: one fresh check
-                // for this Motion, before anything else decides it
-                // (`dix/events.c:4388-4398`). A denial counts as delivered.
+                // for this Motion (`dix/events.c:4388-4398`), asked only when
+                // this grab writes the Motion (its mask selects it and the
+                // owner is live), so no delivery count depends on it. A denial
+                // counts as delivered.
                 && (receive.is_none()
                     || super::grab_window_allows(
                         state,

@@ -1,5 +1,5 @@
 //! Receive decisions in the focused key walk and XI2-over-core shadowing
-//! (PR 4c part 2, plan 1, task 2).
+//! (PR 4c part 2, keyboard).
 //!
 //! Each row builds its windows, selections, detectable repeat and slave grab
 //! through requests, pins the pointer and focus, drives one host key through a
@@ -1149,7 +1149,7 @@ fn k15_allowed_natural_raw_leg_skips_the_grab_window_check() {
     check_row(&K15_ALLOWED_NATURAL_SKIPS_GRAB_WINDOW);
 }
 
-// ---- XI1 router (plan 2, task 5) -------------------------------------------
+// ---- XI1 router -------------------------------------------
 
 const XI1_KEY_PRESS_CALL: CallKind =
     CallKind::Batch(&[Named::Xi1(crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET as u16)]);
