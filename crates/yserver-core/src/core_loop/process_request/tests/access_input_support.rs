@@ -1,7 +1,8 @@
 //! Shared scenario harness for the key and pointer Receive tests (PR 4c
-//! part 2): request helpers, the run/decode/check machinery and the
-//! `Row` shape. Scenario rows and tests live in the test modules that
-//! import this file.
+//! part 2): request helpers, the run/decode machinery, the old `Row` shape
+//! (the pointer file, until it is ported) and the `InputRow` runner. A test
+//! module holds its scenario setups, one `ROWS` table and one `#[test]` that
+//! calls `check_rows`.
 
 use super::{
     access_notify_support::{DENY, NotifyFixture, dec16, dec32, enc16, enc32, split_frames},
@@ -23,7 +24,7 @@ use crate::{
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
     server::{QueuedInputEvent, ServerState, Xi1SyncState},
-    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_MASTER_POINTER, DEVICEID_XTEST_KEYBOARD},
+    xinput::DEVICEID_XTEST_KEYBOARD,
 };
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use yserver_protocol::x11::{ClientByteOrder, ClientId, RequestHeader, SequenceNumber};
@@ -100,7 +101,7 @@ pub(super) enum CallKind {
 
 /// One event description in its own numbering: core type, XI2 or raw event
 /// type, or the XI1 offset from the XI base (XI1 numbering is not XI2's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Named {
     Core(u16),
     Xi2(u16),
@@ -686,7 +687,7 @@ pub(super) struct ClientBytes {
 
 /// One fact of the grab state after a run. A row states the facts its denied
 /// run must have; the no-policy and allow-all runs must have the same list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Grab {
     /// The active keyboard grab: owner and grab window.
     Keyboard { owner: u32, window: u32 },
@@ -700,18 +701,53 @@ pub(super) enum Grab {
         owner: u32,
         window: u32,
     },
-    /// The master keyboard's XI1 freeze and whether it holds a stored press.
-    KeyboardFreeze {
+    /// One device's XI1 freeze entry: its sync state, the client whose grab
+    /// holds it frozen (`other`) and the event it stores for replay.
+    Freeze {
+        device: u16,
         state: Xi1SyncState,
-        stored: Option<(bool, u8)>,
+        other: Option<u32>,
+        stored: Option<Held>,
     },
-    /// The master pointer's XI1 freeze and whether it holds a stored event.
-    PointerFreeze { state: Xi1SyncState, stored: bool },
+    /// One withheld event in the global `sync_pending` queue, in order.
+    Queued { device: u16, held: Held },
+}
+
+/// A withheld input event, reduced to what the freeze rows state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Held {
+    Key { pressed: bool, keycode: u8 },
+    Raw { pressed: bool, keycode: u8 },
+    Pointer { kind: PointerEventKind, detail: u8 },
+    Xi1 { evcode: u8, detail: u8 },
+}
+
+fn held(event: &QueuedInputEvent) -> Held {
+    match event {
+        QueuedInputEvent::HostPointer(e) | QueuedInputEvent::HostPointerMaster(e, _) => {
+            Held::Pointer {
+                kind: e.kind,
+                detail: e.detail,
+            }
+        }
+        QueuedInputEvent::HostKey(e) | QueuedInputEvent::HostKeyTransition(e, ..) => Held::Key {
+            pressed: e.pressed,
+            keycode: e.keycode,
+        },
+        QueuedInputEvent::Xi1Routed(q) => Held::Xi1 {
+            evcode: q.evcode,
+            detail: q.detail,
+        },
+        QueuedInputEvent::RawKey(e) => Held::Raw {
+            pressed: e.pressed,
+            keycode: e.keycode,
+        },
+    }
 }
 
 /// The active pointer grab: its owner, grab window, the implicit and passive
 /// flags, and whether it was established through XI2 (`via_xi2`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PointerGrab {
     pub(super) owner: u32,
     pub(super) window: u32,
@@ -796,8 +832,8 @@ pub(super) fn run(row: &Row, policy: Option<&'static [Call]>) -> Run {
 }
 
 /// The grab facts of a server state, in a fixed order: keyboard grab, master
-/// pointer grab, slave pointer grabs by device, XI1 grabs by device, then the
-/// master keyboard and pointer freezes.
+/// pointer grab, slave pointer grabs by device, XI1 grabs by device, the freeze
+/// of every device by device id, then the withheld events in queue order.
 pub(super) fn grab_facts(state: &ServerState) -> Vec<Grab> {
     let pointer = |grab: &crate::server::ActivePointerGrab| PointerGrab {
         owner: grab.owner.0,
@@ -833,22 +869,25 @@ pub(super) fn grab_facts(state: &ServerState) -> Vec<Grab> {
             window: grab.grab_window.0,
         });
     }
-    if let Some(freeze) = state.xi1_frozen.get(&DEVICEID_MASTER_KEYBOARD) {
-        let stored = match &freeze.stored {
-            Some(QueuedInputEvent::HostKeyTransition(event, _, _)) => {
-                Some((event.pressed, event.keycode))
-            }
-            _ => None,
-        };
-        facts.push(Grab::KeyboardFreeze {
+    let mut frozen: Vec<_> = state.xi1_frozen.iter().collect();
+    frozen.sort_by_key(|(device, _)| **device);
+    for (device, freeze) in frozen {
+        // A default entry (thawed, nothing stored) is the same as none.
+        if freeze.state == Xi1SyncState::Thawed && freeze.other.is_none() && freeze.stored.is_none()
+        {
+            continue;
+        }
+        facts.push(Grab::Freeze {
+            device: *device,
             state: freeze.state,
-            stored,
+            other: freeze.other.map(|client| client.0),
+            stored: freeze.stored.as_ref().map(held),
         });
     }
-    if let Some(freeze) = state.xi1_frozen.get(&DEVICEID_MASTER_POINTER) {
-        facts.push(Grab::PointerFreeze {
-            state: freeze.state,
-            stored: freeze.stored.is_some(),
+    for pending in &state.sync_pending {
+        facts.push(Grab::Queued {
+            device: pending.device,
+            held: held(&pending.event),
         });
     }
     facts
@@ -865,7 +904,7 @@ pub(super) fn grouped<T: Clone>(
 }
 
 /// The key frames a run wrote, with the client byte order and sequence checked.
-pub(super) fn delivered(name: &str, run: &Run, detail: u32, wheel_press: bool) -> Vec<Frame> {
+pub(super) fn delivered(name: &str, run: &Run, details: &[u32], wheel_press: bool) -> Vec<Frame> {
     let mut frames = Vec::new();
     for client in &run.clients {
         for frame in split_frames(&client.bytes, client.order) {
@@ -886,15 +925,21 @@ pub(super) fn delivered(name: &str, run: &Run, detail: u32, wheel_press: bool) -
                     }
                     // The valuator continuation has no detail byte (byte 1 is
                     // the device).
-                    Kind::Xi1Valuator(_) => detail,
+                    Kind::Xi1Valuator(_) => details[0],
                     Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
                 };
                 // The smooth-scroll Motion of a wheel press carries no button.
                 let is_scroll_motion = wheel_press
                     && matches!(kind, Kind::Xi2(_))
                     && dec16(&frame[8..10], client.order) == 6;
-                let expected = if is_scroll_motion { 0 } else { detail };
-                assert_eq!(keycode, expected, "{name}: frame detail");
+                assert!(
+                    if is_scroll_motion {
+                        keycode == 0
+                    } else {
+                        details.contains(&keycode)
+                    },
+                    "{name}: frame detail {keycode} not in {details:?}"
+                );
                 frames.push((client.client, kind, window));
             }
         }
@@ -918,7 +963,7 @@ pub(super) fn check_run(row: &Row, run: &Run, expect: &Expect, mode: &str) {
     );
     assert_eq!(
         grouped(
-            delivered(name, run, row.drive.detail(), row.drive.is_wheel_press())
+            delivered(name, run, &[row.drive.detail()], row.drive.is_wheel_press())
                 .into_iter()
                 .map(|(c, k, w)| (c, (k, w)))
         ),
@@ -1137,6 +1182,338 @@ pub(super) fn check_row(row: &Row) {
         }
     }
     assert_eq!(moved_seen, row.moved.len(), "{name}: moved frames written");
+}
+
+// ---- the InputRow runner -------------------------------------------------
+
+/// One step of a scenario: an input event the server fans out, or a request
+/// (a grab, an `AllowDeviceEvents`, ...) a client sends in between.
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    Event(Drive),
+    #[expect(dead_code, reason = "first used by the pointer table's step lists")]
+    Request(fn(&mut NotifyFixture)),
+}
+
+/// How a scenario's Receive trace is compared: in total order, in order per
+/// client (`state.clients` is a HashMap, so the order across clients is not a
+/// contract), or as a multiset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallOrder {
+    Total,
+    PerClient,
+    #[expect(dead_code, reason = "first used by the pointer table")]
+    Multiset,
+}
+
+/// A frame the denial moves: the denied run writes it where the allow-all run
+/// has none like it. The decoded event window, child and event coordinates (and
+/// the kind, which carries the device) are what the row states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Move {
+    pub(super) client: u32,
+    pub(super) kind: Kind,
+    pub(super) window: u32,
+    pub(super) child: u32,
+    pub(super) event: (i16, i16),
+}
+
+/// What one run of a scenario produces. In a denied outcome `grab: None` means
+/// the scenario's stated allow grab, or, if it states none, the facts of the
+/// actual allow-all run.
+#[derive(Clone, Copy)]
+pub(super) struct Outcome {
+    pub(super) frames: &'static [Frame],
+    pub(super) moved: &'static [Move],
+    pub(super) calls: &'static [Call],
+    pub(super) grab: Option<&'static [Grab]>,
+}
+
+/// The empty outcome: the base of `..NOTHING` updates.
+pub(super) const NOTHING: Outcome = Outcome {
+    frames: &[],
+    moved: &[],
+    calls: &[],
+    grab: None,
+};
+
+/// A setup, the steps run after it, and the allow-all outcome. Rows that share
+/// a scenario differ in what they deny.
+pub(super) struct Scenario {
+    pub(super) setup: fn(&mut NotifyFixture),
+    pub(super) steps: &'static [Step],
+    pub(super) allow: Outcome,
+    pub(super) order: CallOrder,
+}
+
+pub(super) struct InputRow {
+    pub(super) name: &'static str,
+    pub(super) scenario: &'static Scenario,
+    /// The (client, check, window) Receive calls to deny.
+    pub(super) deny: &'static [Call],
+    pub(super) denied: Outcome,
+}
+
+/// The event type the shorthand calls of a scenario name: its first event.
+fn first_event(scenario: &Scenario) -> Drive {
+    scenario
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            Step::Event(drive) => Some(*drive),
+            Step::Request(_) => None,
+        })
+        .expect("a scenario drives at least one event")
+}
+
+/// Runs a scenario from a fresh fixture. `policy` is `None` for no policy, or
+/// the calls to deny under a recording policy.
+fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run {
+    let mut f = NotifyFixture::new();
+    (scenario.setup)(&mut f);
+    f.state.clients.get_mut(&A).expect("client A").byte_order = ClientByteOrder::BigEndian;
+    for client in [SEND_CLIENT, A, B] {
+        f.drain(ClientId(client));
+    }
+    let ev = first_event(scenario).ev();
+    let calls = policy.map(|denied| f.install_policy(move |_, call| decide(denied, ev, call)));
+    for step in scenario.steps {
+        match step {
+            Step::Event(event) => drive(&mut f, *event),
+            Step::Request(request) => request(&mut f),
+        }
+    }
+    assert!(
+        client_io::failed_writers(&f.state.clients).is_empty(),
+        "{name}: delivery queued a disconnect"
+    );
+    let clients = [SEND_CLIENT, A, B]
+        .into_iter()
+        .map(|client| {
+            let state = &f.state.clients[&client];
+            ClientBytes {
+                client,
+                order: state.byte_order,
+                sequence: state.last_sequence.load(Ordering::Relaxed),
+                bytes: f.drain(ClientId(client)),
+            }
+        })
+        .collect();
+    let calls = calls
+        .map(|calls| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.hook == ExtensionHook::Receive)
+                .filter_map(|call| {
+                    let EventSubject::Window(window) = call.receive? else {
+                        panic!("{name}: Receive subject {:?}", call.receive);
+                    };
+                    Some((call.client.0, names_of(call.events.as_deref()?)?, window.0))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Run {
+        clients,
+        calls,
+        state: format!("{:?}", (f.state.core_focus.raw, f.state.keys_down)),
+        grab: grab_facts(&f.state),
+    }
+}
+
+/// The child window and event coordinates a frame of `kind` carries, decoded.
+fn placement(frame: &[u8], kind: Kind, order: ClientByteOrder) -> (u32, (i16, i16)) {
+    match kind {
+        Kind::Core | Kind::Xi1(_) | Kind::Xi1Key(_) | Kind::Xi1Motion(_) => (
+            dec32(&frame[16..20], order),
+            (
+                dec16(&frame[24..26], order) as i16,
+                dec16(&frame[26..28], order) as i16,
+            ),
+        ),
+        // XI2: child at 28, event x and y as FP16.16 at 40 and 44.
+        Kind::Xi2(_) => (
+            dec32(&frame[28..32], order),
+            (
+                (dec32(&frame[40..44], order) as i32 >> 16) as i16,
+                (dec32(&frame[44..48], order) as i32 >> 16) as i16,
+            ),
+        ),
+        Kind::Raw(_) | Kind::Xi1Valuator(_) => (0, (0, 0)),
+    }
+}
+
+/// The frames the denied run writes that the allow-all run does not: a denied
+/// frame is paired with the allow-all frame of the same kind and window at the
+/// same position among those, and must equal it byte for byte. An unpaired
+/// frame is moved. The valuator continuation rides on its motion frame.
+fn moved_frames(name: &str, allow: &Run, denied: &Run) -> Vec<(u32, Move)> {
+    let mut moved = Vec::new();
+    for got in &denied.clients {
+        let allowed = allow
+            .clients
+            .iter()
+            .find(|c| c.client == got.client)
+            .expect("allow-all stream for the client");
+        let allowed_frames: Vec<_> = split_frames(&allowed.bytes, allowed.order)
+            .into_iter()
+            .filter_map(|frame| decode(frame, allowed.order).map(|(k, w)| (k, w, frame)))
+            .collect();
+        let mut seen: Vec<(Kind, u32)> = Vec::new();
+        for frame in split_frames(&got.bytes, got.order) {
+            let Some((kind, window)) = decode(frame, got.order) else {
+                continue;
+            };
+            let nth = seen.iter().filter(|s| **s == (kind, window)).count();
+            seen.push((kind, window));
+            let same = allowed_frames
+                .iter()
+                .filter(|(k, w, _)| (*k, *w) == (kind, window))
+                .nth(nth);
+            if let Some((.., same)) = same {
+                assert_eq!(
+                    frame, *same,
+                    "{name}: client {} {kind:?} @{window:#x} bytes under denial",
+                    got.client
+                );
+            } else if !matches!(kind, Kind::Xi1Valuator(_)) {
+                let (child, event) = placement(frame, kind, got.order);
+                let client = got.client;
+                moved.push((
+                    client,
+                    Move {
+                        client,
+                        kind,
+                        window,
+                        child,
+                        event,
+                    },
+                ));
+            }
+        }
+    }
+    moved
+}
+
+/// The details a scenario's frames may carry: the one of each event step.
+fn details_of(scenario: &Scenario) -> (Vec<u32>, bool) {
+    let events = scenario.steps.iter().filter_map(|step| match step {
+        Step::Event(drive) => Some(*drive),
+        Step::Request(_) => None,
+    });
+    (
+        events.clone().map(Drive::detail).collect(),
+        events.into_iter().any(Drive::is_wheel_press),
+    )
+}
+
+/// Compares a run's frames and Receive trace with a stated outcome.
+fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &Outcome) {
+    let ev = first_event(scenario).ev();
+    let calls: Vec<Seen> = want.calls.iter().map(|c| expected_call(c, ev)).collect();
+    let calls_match = match scenario.order {
+        CallOrder::Total => run.calls == calls,
+        CallOrder::PerClient => {
+            grouped(run.calls.iter().map(|(c, n, w)| (*c, (n.clone(), *w))))
+                == grouped(calls.iter().map(|(c, n, w)| (*c, (n.clone(), *w))))
+        }
+        CallOrder::Multiset => {
+            let sorted = |mut calls: Vec<Seen>| {
+                calls.sort();
+                calls
+            };
+            sorted(run.calls.clone()) == sorted(calls.clone())
+        }
+    };
+    assert!(
+        calls_match,
+        "{name} [{mode}]: Receive calls ({:?}) differ\n  got:  {:?}\n  want: {calls:?}",
+        scenario.order, run.calls
+    );
+    let (details, wheel) = details_of(scenario);
+    assert_eq!(
+        grouped(
+            delivered(name, run, &details, wheel)
+                .into_iter()
+                .map(|(c, k, w)| (c, (k, w)))
+        ),
+        grouped(want.frames.iter().map(|&(c, k, w)| (c, (k, w)))),
+        "{name} [{mode}]: frames per client"
+    );
+}
+
+/// Runs one row under no policy, an allow-all policy and the row's denial.
+/// Allow-all must equal no policy in bytes, state and grab facts; each run is
+/// compared with its stated outcome; the denied run's moved frames, grab and
+/// freeze facts are compared exactly.
+fn check_input_row(row: &InputRow) {
+    let (name, scenario) = (row.name, row.scenario);
+    let plain = play(name, scenario, None);
+    let allow = play(name, scenario, Some(&[]));
+    let bytes = |run: &Run| {
+        run.clients
+            .iter()
+            .map(|c| c.bytes.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bytes(&allow),
+        bytes(&plain),
+        "{name}: allow-all changed the bytes"
+    );
+    assert_eq!(allow.state, plain.state, "{name}: allow-all changed state");
+    assert_eq!(
+        allow.grab, plain.grab,
+        "{name}: allow-all changed the grab and freeze state"
+    );
+    check_outcome(name, "allow-all", scenario, &allow, &scenario.allow);
+    if let Some(facts) = scenario.allow.grab {
+        assert_eq!(allow.grab, facts, "{name}: allow-all grab and freeze state");
+    }
+
+    let denied = play(name, scenario, Some(row.deny));
+    check_outcome(name, "denial", scenario, &denied, &row.denied);
+    assert_eq!(denied.state, allow.state, "{name}: denial changed state");
+    let expected_grab = row
+        .denied
+        .grab
+        .or(scenario.allow.grab)
+        .map_or_else(|| allow.grab.clone(), <[Grab]>::to_vec);
+    assert_eq!(
+        denied.grab, expected_grab,
+        "{name}: denied grab and freeze state"
+    );
+    assert_eq!(
+        grouped(moved_frames(name, &allow, &denied)),
+        grouped(row.denied.moved.iter().map(|m| (m.client, *m))),
+        "{name}: frames the denial moves"
+    );
+}
+
+/// Checks every row and panics once, listing each failing row by name.
+pub(super) fn check_rows(rows: &[InputRow]) {
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let result = std::panic::catch_unwind(|| check_input_row(row));
+            let panic = result.err()?;
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            Some(format!("  - {}: {message}", row.name))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} rows failed:\n{}",
+        failures.len(),
+        rows.len(),
+        failures.join("\n")
+    );
 }
 
 #[cfg(test)]
