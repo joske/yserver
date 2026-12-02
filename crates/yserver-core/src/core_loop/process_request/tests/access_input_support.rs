@@ -37,14 +37,14 @@ pub(super) const FOCUS: u32 = 0x0061_0001;
 pub(super) const CHILD: u32 = 0x0061_0002;
 pub(super) const POINTER: (i16, i16) = (120, 120);
 pub(super) const KEYCODE: u8 = 38;
-pub(super) const TIME: u32 = 0x5678;
+const TIME: u32 = 0x5678;
 pub(super) const XI_MAJOR: u8 = 137;
 pub(super) const XI_SELECT_EVENTS: u8 = 46;
-pub(super) const CORE_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
-pub(super) const CORE_CREATE_WINDOW: u8 = 1;
-pub(super) const CORE_MAP_WINDOW: u8 = 8;
-pub(super) const CORE_SET_INPUT_FOCUS: u8 = 42;
-pub(super) const CW_EVENT_MASK: u32 = 0x800;
+const CORE_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
+const CORE_CREATE_WINDOW: u8 = 1;
+const CORE_MAP_WINDOW: u8 = 8;
+const CORE_SET_INPUT_FOCUS: u8 = 42;
+const CW_EVENT_MASK: u32 = 0x800;
 pub(super) const KEY_PRESS: u32 = 1;
 pub(super) const KEY_RELEASE: u32 = 2;
 /// XI2 mask word for KeyPress (bit 2) and KeyRelease (bit 3).
@@ -66,8 +66,10 @@ type Call = (u32, CallKind, u32);
 pub(super) enum Kind {
     Core,
     Xi2(u16),
-    /// An XI1 `DeviceButtonPress`: its device. The frame carries the button in
-    /// its detail byte and the event window at byte 12, as a core frame does.
+    /// An XI1 `DeviceButtonPress` or `DeviceButtonRelease`: its device. The
+    /// frame carries the button in its detail byte and the event window at byte
+    /// 12, as a core frame does; a press and a release differ only in the event
+    /// code, so only their order tells them apart.
     Xi1(u16),
     /// An XI1 `DeviceKeyPress` or `DeviceKeyRelease`: its device.
     Xi1Key(u16),
@@ -110,7 +112,7 @@ pub(super) enum Named {
 }
 
 /// A Receive call as traced: (client, ordered descriptions, subject window).
-pub(super) type Seen = (u32, Vec<Named>, u32);
+type Seen = (u32, Vec<Named>, u32);
 
 /// The traced form of an expected call. The shorthand kinds name one
 /// description with the row's event type.
@@ -200,7 +202,7 @@ impl Drive {
 
     /// A wheel press (buttons 4..=7): besides its own press events it writes a
     /// smooth-scroll Motion, so the calls and frames of a row may name Motion.
-    pub(super) fn is_wheel_press(self) -> bool {
+    fn is_wheel_press(self) -> bool {
         matches!(
             self,
             Drive::Pointer {
@@ -599,12 +601,17 @@ pub(super) fn decide(denied: &[Call], evs: &[u16], call: &RecordedExtensionCheck
 /// Decodes a frame the walks write: a core key, button or motion event (event
 /// window at byte 12), an XI2 key, button or motion GenericEvent (device at
 /// byte 10, event window at byte 24) or a raw key GenericEvent (device at byte
-/// 10, always the root). `None` for any other frame.
+/// 10, always the root), or an XI1 device event. `None` for a frame that is no
+/// input event (a reply, a crossing, a mapping notify...); an XI1 event frame or
+/// an XI2 touch frame with no `Kind` panics, so it is never skipped.
 pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)> {
     match frame[0] & 0x7f {
         2..=6 => Some((Kind::Core, dec32(&frame[12..16], order))),
         code if code
-            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET =>
+            == crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET
+            || code
+                == crate::server::XI_FIRST_EVENT
+                    + crate::xinput::XI_DEVICE_BUTTON_RELEASE_OFFSET =>
         {
             Some((
                 Kind::Xi1(u16::from(frame[31] & 0x7f)),
@@ -640,18 +647,25 @@ pub(super) fn decode(frame: &[u8], order: ClientByteOrder) -> Option<(Kind, u32)
                 dec32(&frame[24..28], order),
             )),
             13..=17 => Some((Kind::Raw(dec16(&frame[10..12], order)), ROOT)),
+            touch @ 18..=24 => panic!("undecoded XI2 touch frame {touch}: add a Kind"),
             _ => None,
         },
+        code if (crate::server::XI_FIRST_EVENT
+            ..=crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_PROPERTY_NOTIFY_OFFSET)
+            .contains(&code) =>
+        {
+            panic!("undecoded XI1 frame {code}: add a Kind")
+        }
         _ => None,
     }
 }
 
-pub(super) struct ClientBytes {
-    pub(super) client: u32,
-    pub(super) order: ClientByteOrder,
-    pub(super) bytes: Vec<u8>,
+struct ClientBytes {
+    client: u32,
+    order: ClientByteOrder,
+    bytes: Vec<u8>,
     /// Per step: the byte length after it and the client's sequence then.
-    pub(super) steps: Vec<(usize, u16)>,
+    steps: Vec<(usize, u16)>,
 }
 
 /// One fact of the grab state after a run. A row states the facts its denied
@@ -662,6 +676,14 @@ pub(super) enum Grab {
     Keyboard { owner: u32, window: u32 },
     /// The active master pointer grab.
     Pointer(PointerGrab),
+    /// A slave keyboard's exact XI2 grab, keyed by the slave's device id.
+    SlaveKeyboard {
+        device: u16,
+        owner: u32,
+        window: u32,
+    },
+    /// A slave detached from its master by an explicit XI2 grab.
+    Detached { device: u16, master: u16 },
     /// A slave pointer's XI2 grab, keyed by the slave's device id.
     SlavePointer { device: u16, grab: PointerGrab },
     /// An XI1 device grab (implicit or explicit), keyed by device id.
@@ -761,19 +783,19 @@ pub(super) struct PointerGrab {
     pub(super) via_xi2: bool,
 }
 
-pub(super) struct Run {
-    pub(super) clients: Vec<ClientBytes>,
-    pub(super) calls: Vec<Seen>,
-    /// The event type of the step that made each call, parallel to `calls`.
-    pub(super) call_evs: Vec<u16>,
-    pub(super) state: String,
-    pub(super) grab: Vec<Grab>,
+struct Run {
+    clients: Vec<ClientBytes>,
+    calls: Vec<Seen>,
+    /// The event types of the step that made each call, parallel to `calls`.
+    call_evs: Vec<Vec<u16>>,
+    state: String,
+    grab: Vec<Grab>,
 }
 
-/// The grab facts of a server state, in a fixed order: keyboard grab, master
-/// pointer grab, slave pointer grabs by device, XI1 grabs by device, the freeze
+/// The grab facts of a server state, in a fixed order: keyboard grab, slave
+/// keyboard grabs and detached slaves by device, master pointer grab, slave pointer grabs by device, XI1 grabs by device, the freeze
 /// of every device by device id, then the withheld events in queue order.
-pub(super) fn grab_facts(state: &ServerState) -> Vec<Grab> {
+fn grab_facts(state: &ServerState) -> Vec<Grab> {
     let pointer = |grab: &crate::server::ActivePointerGrab| PointerGrab {
         owner: grab.owner.0,
         window: grab.grab_window.0,
@@ -790,6 +812,23 @@ pub(super) fn grab_facts(state: &ServerState) -> Vec<Grab> {
     }
     if let Some(grab) = state.active_pointer_grab.as_ref() {
         facts.push(Grab::Pointer(pointer(grab)));
+    }
+    let mut keyboards: Vec<_> = state.xi2_keyboard_grabs.iter().collect();
+    keyboards.sort_by_key(|(device, _)| **device);
+    for (device, grab) in keyboards {
+        facts.push(Grab::SlaveKeyboard {
+            device: *device,
+            owner: grab.owner.0,
+            window: grab.grab_window.0,
+        });
+    }
+    let mut detached: Vec<_> = state.xi2_detached_masters.iter().collect();
+    detached.sort_by_key(|(device, _)| **device);
+    for (device, master) in detached {
+        facts.push(Grab::Detached {
+            device: *device,
+            master: *master,
+        });
     }
     let mut slaves: Vec<_> = state.xi2_pointer_grabs.iter().collect();
     slaves.sort_by_key(|(device, _)| **device);
@@ -844,8 +883,9 @@ pub(super) fn grouped<T: Clone>(
 
 /// The frames a run wrote, with the client byte order checked, the sequence
 /// checked against the client's sequence after the step that wrote the frame
-/// and the detail against that step's `(detail, wheel press)`.
-pub(super) fn delivered(name: &str, run: &Run, steps: &[(u32, bool)]) -> Vec<Frame> {
+/// and the detail against the `(detail, wheel press)` of one of the events the
+/// step runs under.
+fn delivered(name: &str, run: &Run, steps: &[Vec<(u32, bool)>]) -> Vec<Frame> {
     let mut frames = Vec::new();
     for client in &run.clients {
         for frame in split_frames(&client.bytes, client.order) {
@@ -853,7 +893,6 @@ pub(super) fn delivered(name: &str, run: &Run, steps: &[(u32, bool)]) -> Vec<Fra
                 let offset = frame.as_ptr() as usize - client.bytes.as_ptr() as usize;
                 let step = client.steps.iter().position(|(end, _)| offset < *end);
                 let step = step.expect("a frame belongs to a step");
-                let (detail, wheel_press) = steps[step];
                 let sequence = match client.order {
                     ClientByteOrder::LittleEndian => client.steps[step].1.to_le_bytes(),
                     ClientByteOrder::BigEndian => client.steps[step].1.to_be_bytes(),
@@ -864,24 +903,25 @@ pub(super) fn delivered(name: &str, run: &Run, steps: &[(u32, bool)]) -> Vec<Fra
                     "{name}: client {} step {step} frame sequence",
                     client.client
                 );
+                // The valuator continuation has no detail byte (byte 1 is the
+                // device).
                 let keycode = match kind {
                     Kind::Core | Kind::Xi1(_) | Kind::Xi1Key(_) | Kind::Xi1Motion(_) => {
-                        u32::from(frame[1])
+                        Some(u32::from(frame[1]))
                     }
-                    // The valuator continuation has no detail byte (byte 1 is
-                    // the device).
-                    Kind::Xi1Valuator(_) => detail,
-                    Kind::Xi2(_) | Kind::Raw(_) => dec32(&frame[16..20], client.order),
+                    Kind::Xi1Valuator(_) => None,
+                    Kind::Xi2(_) | Kind::Raw(_) => Some(dec32(&frame[16..20], client.order)),
                 };
                 // The smooth-scroll Motion of a wheel press carries no button.
-                let is_scroll_motion = wheel_press
-                    && matches!(kind, Kind::Xi2(_))
-                    && dec16(&frame[8..10], client.order) == 6;
-                let expected = if is_scroll_motion { 0 } else { detail };
-                assert_eq!(
-                    keycode, expected,
-                    "{name}: client {} step {step} frame detail",
-                    client.client
+                let scroll_motion =
+                    matches!(kind, Kind::Xi2(_)) && dec16(&frame[8..10], client.order) == 6;
+                assert!(
+                    keycode.is_none_or(|keycode| steps[step].iter().any(|&(detail, wheel)| {
+                        keycode == if wheel && scroll_motion { 0 } else { detail }
+                    })),
+                    "{name}: client {} step {step} frame detail {keycode:?} is none of {:?}",
+                    client.client,
+                    steps[step]
                 );
                 frames.push((client.client, kind, window));
             }
@@ -897,7 +937,10 @@ pub(super) fn delivered(name: &str, run: &Run, steps: &[(u32, bool)]) -> Vec<Fra
 #[derive(Clone, Copy)]
 pub(super) enum Step {
     Event(Drive),
-    Request(fn(&mut NotifyFixture)),
+    /// A request, and the event steps whose events it writes (a thaw or replay
+    /// writes the stored ones, not necessarily the previous step's); none means
+    /// the previous step's event.
+    Request(fn(&mut NotifyFixture), &'static [Step]),
 }
 
 /// How a scenario's Receive trace is compared: in total order, or in order per
@@ -973,22 +1016,26 @@ pub(super) struct InputRow {
     pub(super) denied: Outcome,
 }
 
-/// The event each step runs under: an event step's own, and for a request step
-/// the event before it (a thaw replays that event), or the first one.
-fn step_events(scenario: &Scenario) -> Vec<Drive> {
-    let first = scenario.steps.iter().find_map(|step| match step {
+/// The events each step runs under: an event step's own; a request step's
+/// named ones, or the event before it, or the first one.
+fn step_events(scenario: &Scenario) -> Vec<Vec<Drive>> {
+    let event = |step: &Step| match step {
         Step::Event(drive) => Some(*drive),
-        Step::Request(_) => None,
-    });
-    let mut current = first.expect("a scenario drives at least one event");
+        Step::Request(..) => None,
+    };
+    let mut current = scenario.steps.iter().find_map(event);
     scenario
         .steps
         .iter()
-        .map(|step| {
-            if let Step::Event(drive) = step {
-                current = *drive;
+        .map(|step| match step {
+            Step::Event(drive) => {
+                current = Some(*drive);
+                vec![*drive]
             }
-            current
+            Step::Request(_, []) => {
+                vec![current.expect("a scenario drives at least one event")]
+            }
+            Step::Request(_, replays) => replays.iter().filter_map(event).collect(),
         })
         .collect()
 }
@@ -1003,10 +1050,12 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
     for client in [SEND_CLIENT, A, B] {
         f.drain(ClientId(client));
     }
-    let drives = step_events(scenario);
-    let evs: Vec<u16> = drives.iter().map(|drive| drive.ev()).collect();
+    let step_evs: Vec<Vec<u16>> = step_events(scenario)
+        .iter()
+        .map(|drives| drives.iter().map(|drive| drive.ev()).collect())
+        .collect();
     let recorder = policy.map(|denied| {
-        let evs = evs.clone();
+        let evs: Vec<u16> = step_evs.concat();
         f.install_policy(move |_, call| decide(denied, &evs, call))
     });
     let mut clients: Vec<ClientBytes> = [SEND_CLIENT, A, B]
@@ -1023,7 +1072,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
     for (index, step) in scenario.steps.iter().enumerate() {
         match step {
             Step::Event(event) => drive(&mut f, *event),
-            Step::Request(request) => request(&mut f),
+            Step::Request(request, _) => request(&mut f),
         }
         for client in &mut clients {
             client.bytes.extend(f.drain(ClientId(client.client)));
@@ -1034,7 +1083,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         }
         if let Some(recorder) = &recorder {
             let total = recorder.lock().unwrap().len();
-            call_evs.extend((seen_calls..total).map(|_| evs[index]));
+            call_evs.extend((seen_calls..total).map(|_| step_evs[index].clone()));
             seen_calls = total;
         }
     }
@@ -1145,14 +1194,15 @@ fn moved_frames(name: &str, allow: &Run, denied: &Run) -> Vec<(u32, Move)> {
     moved
 }
 
-/// A recorded call with a shorthand's number zeroed when it names the event of
-/// the step that made it, so it compares with a shorthand entry of a row.
-fn canonical_seen(call: &Seen, ev: u16) -> Seen {
+/// A recorded call with a shorthand's number zeroed when it names one of the
+/// events of the step that made it, so it compares with a shorthand entry of a
+/// row.
+fn canonical_seen(call: &Seen, evs: &[u16]) -> Seen {
     let (client, names, window) = call;
     let own = match names.as_slice() {
-        [Named::Core(n)] if *n == ev => vec![Named::Core(0)],
-        [Named::Xi2(n)] if *n == ev => vec![Named::Xi2(0)],
-        [Named::Raw(n)] if *n == ev => vec![Named::Raw(0)],
+        [Named::Core(n)] if evs.contains(n) => vec![Named::Core(0)],
+        [Named::Xi2(n)] if evs.contains(n) => vec![Named::Xi2(0)],
+        [Named::Raw(n)] if evs.contains(n) => vec![Named::Raw(0)],
         _ => names.clone(),
     };
     (*client, own, *window)
@@ -1170,7 +1220,7 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         .calls
         .iter()
         .zip(&run.call_evs)
-        .map(|(call, ev)| canonical_seen(call, *ev))
+        .map(|(call, evs)| canonical_seen(call, evs))
         .collect();
     let calls: Vec<Seen> = want.calls.iter().map(canonical_call).collect();
     let calls_match = match scenario.order {
@@ -1185,9 +1235,14 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
         "{name} [{mode}]: Receive calls ({:?}) differ\n  got:  {got:?}\n  want: {calls:?}",
         scenario.order
     );
-    let steps: Vec<(u32, bool)> = step_events(scenario)
-        .into_iter()
-        .map(|drive| (drive.detail(), drive.is_wheel_press()))
+    let steps: Vec<Vec<(u32, bool)>> = step_events(scenario)
+        .iter()
+        .map(|drives| {
+            drives
+                .iter()
+                .map(|drive| (drive.detail(), drive.is_wheel_press()))
+                .collect()
+        })
         .collect();
     assert_eq!(
         grouped(
@@ -1223,6 +1278,10 @@ fn check_input_row(row: &InputRow) {
     assert_eq!(
         allow.grab, plain.grab,
         "{name}: allow-all changed the grab and freeze state"
+    );
+    assert!(
+        scenario.allow.moved.is_empty(),
+        "{name}: an allow outcome has no moved frames"
     );
     check_outcome(name, "allow-all", scenario, &allow, &scenario.allow);
     if let Some(facts) = scenario.allow.grab {
@@ -1272,7 +1331,6 @@ pub(super) fn check_rows(rows: &[InputRow]) {
     );
 }
 
-#[cfg(test)]
 mod batch_naming {
     use super::*;
 
@@ -1304,9 +1362,28 @@ mod batch_naming {
     fn a_shorthand_call_resolves_per_step() {
         let recorded: Seen = (A, vec![Named::Core(6)], CHILD);
         let shorthand: Call = (A, CallKind::Core, CHILD);
-        assert_eq!(canonical_seen(&recorded, 6), canonical_call(&shorthand));
-        assert_ne!(canonical_seen(&recorded, 4), canonical_call(&shorthand));
+        assert_eq!(canonical_seen(&recorded, &[6]), canonical_call(&shorthand));
+        assert_ne!(canonical_seen(&recorded, &[4]), canonical_call(&shorthand));
         let explicit: Call = (A, CallKind::Batch(&[Named::Core(6)]), CHILD);
-        assert_eq!(canonical_seen(&recorded, 4), canonical_call(&explicit));
+        assert_eq!(canonical_seen(&recorded, &[4]), canonical_call(&explicit));
+    }
+
+    /// An XI1 `DeviceButtonRelease` decodes like the press, and an XI1 event frame
+    /// the runner has no `Kind` for fails instead of being skipped.
+    #[test]
+    fn xi1_releases_decode_and_unknown_xi1_frames_fail() {
+        let frame = |offset: u8| {
+            let mut frame = [0_u8; 32];
+            frame[0] = crate::server::XI_FIRST_EVENT + offset;
+            frame[1] = 1;
+            frame[12..16].copy_from_slice(&CHILD.to_le_bytes());
+            frame[31] = 4;
+            frame
+        };
+        let order = ClientByteOrder::LittleEndian;
+        let release = frame(crate::xinput::XI_DEVICE_BUTTON_RELEASE_OFFSET);
+        assert_eq!(decode(&release, order), Some((Kind::Xi1(4), CHILD)));
+        let focus = frame(crate::xinput::XI_DEVICE_FOCUS_IN_OFFSET);
+        assert!(std::panic::catch_unwind(|| decode(&focus, order)).is_err());
     }
 }

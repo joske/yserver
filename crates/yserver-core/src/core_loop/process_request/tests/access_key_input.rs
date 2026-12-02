@@ -284,6 +284,20 @@ const XTEST_RAW_PRESS: Step = Step::Event(Drive::Raw {
     pressed: true,
 });
 
+/// The grab facts of A's exact XI2 grab of the slave keyboard on FOCUS (it
+/// detaches the slave from its master).
+const A_GRABS_SLAVE: &[Grab] = &[
+    Grab::SlaveKeyboard {
+        device: DEVICEID_XTEST_KEYBOARD,
+        owner: A,
+        window: FOCUS,
+    },
+    Grab::Detached {
+        device: DEVICEID_XTEST_KEYBOARD,
+        master: DEVICEID_MASTER_KEYBOARD,
+    },
+];
+
 /// The grab facts of an active core keyboard grab by A on the root.
 const A_GRABS_ROOT: &[Grab] = &[Grab::Keyboard {
     owner: A,
@@ -367,6 +381,7 @@ const K5C_GRAB_SCENARIO: Scenario = Scenario {
     setup: setup_k5c_grab,
     steps: &[SLAVE_PRESS],
     allow: Outcome {
+        grab: Some(A_GRABS_SLAVE),
         frames: &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
         calls: &[(A, CallKind::Xi2, FOCUS)],
         ..NOTHING
@@ -763,7 +778,10 @@ const ROWS: &[InputRow] = &[
                 master: false,
                 synthetic: true,
             })],
-            allow: NOTHING,
+            allow: Outcome {
+                grab: Some(A_GRABS_SLAVE),
+                ..NOTHING
+            },
             order: CallOrder::Total,
         },
         deny: &[],

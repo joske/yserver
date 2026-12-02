@@ -7,7 +7,8 @@
 //! compares frames, Receive trace, moved frames and grab and freeze facts with
 //! the stated outcomes. A multi-step scenario (p14, p15, p28) has one row per
 //! intermediate assertion, named `<test>@<step>`, whose steps are the prefix.
-//! The mutation each row must kill is named in its comment.
+//! A row's comment names the mutation it kills where probes.md records a probe
+//! for it; a row without one is caught through its siblings.
 
 use super::{
     access_input_support::*, access_notify_support::NotifyFixture, access_xi_notify::xi1_class,
@@ -224,16 +225,19 @@ fn xi1_passive_grab(f: &mut NotifyFixture, owner: u32, window: u32, sync: bool) 
         });
 }
 
-/// The requests of the p14 and p28 step lists: `XIAllowEvents(AsyncDevice)` of
-/// the master pointer by A, and the XI1 `AllowDeviceEvents(ReplayThisDevice)`
+/// The requests of the p14 and p28 step lists: `XIAllowEvents` of the master
+/// pointer by A with mode `MODE`, and the XI1 `AllowDeviceEvents(ReplayThisDevice)`
 /// of the slave by the requester. Both use `request`, not `send`: a thaw may
 /// write events to its own requester, and the runner, which drains after every
 /// step, must see them rather than have the request helper swallow or reject them.
-fn thaw_master(f: &mut NotifyFixture) {
+const XI_ASYNC_DEVICE: u8 = 0;
+const XI_REPLAY_DEVICE: u8 = 2;
+
+fn allow_master<const MODE: u8>(f: &mut NotifyFixture) {
     let mut body = Vec::with_capacity(8);
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
     body.extend_from_slice(&DEVICEID_MASTER_POINTER.to_le_bytes());
-    body.extend_from_slice(&[0, 0]); // XIAsyncDevice
+    body.extend_from_slice(&[MODE, 0]);
     request(f, A, XI_MAJOR, XI_ALLOW_EVENTS, &body);
 }
 
@@ -659,6 +663,9 @@ const XI1_MOTION_CALL: CallKind = CallKind::Batch(&[
     Named::Xi1(crate::xinput::XI_DEVICE_VALUATOR_OFFSET as u16),
 ]);
 
+/// The XI2 Motion description, for a request step that replays a press and then
+/// releases the motion queued behind it.
+const MOTION_CALL: CallKind = CallKind::Batch(&[Named::Xi2(6)]);
 const RAW_BUTTON_PRESS_CALL: CallKind = CallKind::Batch(&[Named::Raw(15)]);
 /// The scroll Motion of a wheel press: not the press's own event, so a batch.
 const SCROLL_MOTION_CALL: CallKind = CallKind::Batch(&[Named::Xi2(6)]);
@@ -1277,8 +1284,7 @@ const ROWS: &[InputRow] = &[
     },
     // Mutation: the foreign selectors are evaluated before the owner (an extra
     // call for B when A qualifies), B's master XI2 copy is asked under the
-    // grab-owned master form (a call for B in the allowed run), or the owner
-    // qualifies only through the first protocol it selected.
+    // grab-owned master form (a call for B in the allowed run).
     InputRow {
         name: "p11_owner_qualifies_in_a_later_protocol",
         scenario: &Scenario {
@@ -1299,6 +1305,8 @@ const ROWS: &[InputRow] = &[
             grab: None,
         },
     },
+    // Mutation: the owner qualifies only through the first protocol it selected
+    // (this row then falls back to the grab window).
     InputRow {
         name: "p11_owner_qualifies_in_a_later_protocol_own_protocols",
         scenario: &Scenario {
@@ -1391,7 +1399,8 @@ const ROWS: &[InputRow] = &[
             grab: None,
         },
     },
-    // Mutation: the fallback reuses the memo for G (one call for A at C here).
+    // The fallback reuses the memo for G (one call for A at C here): no probe
+    // replays this edit.
     InputRow {
         name: "p13_xi2_owner_events_fallback_is_fresh_same_window",
         scenario: &Scenario {
@@ -1413,10 +1422,8 @@ const ROWS: &[InputRow] = &[
     // A sync `GrabButton` on G: the activating press is denied to its owner, and
     // the grab still activates, freezes and stores the press; the next motion is
     // queued behind the freeze.
-    // Mutation (all p14 rows): the denial skips the activation, the freeze or the
-    // stored press (a `delivered` gate on the freeze), or a second owner call is
-    // made, or the unchecked owner write under `xi2_grab_delivery` delivers the
-    // denied copy.
+    // Mutation: the passive core activating write is unchecked (p14 core rows and
+    // the activation row).
     InputRow {
         name: "p14_denied_activating_press_still_activates_and_freezes@press",
         scenario: &P14_CORE,
@@ -1441,9 +1448,9 @@ const ROWS: &[InputRow] = &[
     // freezes with the press stored. The next motion delivers its slave part and
     // defers the master part behind the freeze; thawing runs the master part,
     // which is the one attempt, asked once.
-    // Mutation: the XI2 master block asks for the grab window without the
-    // emitted-form gate (a phantom call after the motion, and a second one at
-    // the thaw).
+    // Mutation: the grab-window result is ignored, or the XI2 master block asks
+    // for the grab window without the emitted-form gate (a phantom call after the
+    // motion, and a second one at the thaw); the slave rows catch both.
     InputRow {
         name: "p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin@press",
         scenario: &P14_FROM_SLAVE,
@@ -1469,7 +1476,7 @@ const ROWS: &[InputRow] = &[
             steps: &[
                 press(XTEST_SLAVE),
                 motion(XTEST_SLAVE),
-                Step::Request(thaw_master),
+                Step::Request(allow_master::<XI_ASYNC_DEVICE>, &[]),
             ],
             allow: Outcome {
                 frames: &[
@@ -1491,11 +1498,45 @@ const ROWS: &[InputRow] = &[
     // The same grab from a master origin (`xi2_grab_delivery`): A also selects the
     // master XI2 press on C, which is the window its copy is routed to. Denying
     // that copy writes nothing, asks once, and still freezes with the press stored.
+    // Mutation: the unchecked owner write under `xi2_grab_delivery` delivers the
+    // denied copy.
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@press",
         scenario: &P14_FROM_MASTER,
         deny: &[(A, CallKind::Xi2, CHILD)],
         denied: ASKED_A_XI2_CHILD,
+    },
+    // XIAllowEvents(ReplayDevice) replays the stored press, not the motion queued
+    // behind it: the request step states the event it writes.
+    InputRow {
+        name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes@replay",
+        scenario: &Scenario {
+            steps: &[
+                press(XTEST_MASTER),
+                motion(XTEST_MASTER),
+                Step::Request(allow_master::<XI_REPLAY_DEVICE>, &[press(XTEST_MASTER)]),
+            ],
+            allow: Outcome {
+                frames: &[
+                    (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+                    (A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+                ],
+                calls: &[
+                    (A, CallKind::Xi2, CHILD),
+                    (A, CallKind::Xi2, CHILD),
+                    (A, MOTION_CALL, CHILD),
+                ],
+                grab: Some(&[implicit(A, CHILD, true)]),
+                ..P14_FROM_MASTER.allow
+            },
+            ..P14_FROM_MASTER
+        },
+        deny: &[(A, CallKind::Xi2, CHILD)],
+        denied: Outcome {
+            calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Xi2, CHILD)],
+            grab: Some(&[]),
+            ..NOTHING
+        },
     },
     InputRow {
         name: "p14_denied_xi2_activating_press_from_a_master_origin_still_freezes",
@@ -1513,14 +1554,14 @@ const ROWS: &[InputRow] = &[
     // The same sync master grab with owner_events, and A selecting the master XI2
     // motion on C: the follow-up slave motion defers its master part, so the
     // route that would ask A@C for that copy must not ask yet.
-    // Mutation: the master block's route takes the memo although the master form
-    // is not emitted in this dispatch (a phantom A@C call).
     InputRow {
         name: "p14_deferred_master_part_asks_nothing_in_the_route@press",
         scenario: &P14_OWNER_EVENTS,
         deny: &[(A, CallKind::Xi2, ROOT)],
         denied: ASKED_A_XI2_ROOT,
     },
+    // Mutation: the master block's route takes the memo although the master form
+    // is not emitted in this dispatch (a phantom A@C call, after the motion).
     InputRow {
         name: "p14_deferred_master_part_asks_nothing_in_the_route",
         scenario: &Scenario {
@@ -1625,8 +1666,8 @@ const ROWS: &[InputRow] = &[
         },
     },
     // Both select the master pointer's XI2 press on C; A is the window's owner and
-    // wins with allow-all, and with A denied B owns the grab.
-    // Mutation (the XI2 candidate): a denied copy still enters the owner preference.
+    // wins with allow-all, and with A denied B owns the grab. (The mutation that a
+    // denied copy still enters the owner preference is not caught by any probe.)
     InputRow {
         name: "p17_xi2_owner_preference_among_allowed",
         scenario: &Scenario {
@@ -2013,8 +2054,7 @@ const ROWS: &[InputRow] = &[
     // (the allow-all run). With A denied, B (allowed) sends the event to G: A
     // gets one fresh check there.
     // Mutations: the owner copy is not checked in the route (selection decides);
-    // the foreign selector is asked before the owner; the grab-window copy is
-    // written unchecked.
+    // the grab-window copy is written unchecked (the three p26 rows).
     InputRow {
         name: "p26_xi1_grab_owner_denied_falls_to_the_grab_window",
         scenario: &P26_OWNER_EVENTS,
@@ -2043,7 +2083,7 @@ const ROWS: &[InputRow] = &[
             ..NOTHING
         },
     },
-    // O denied on C, F allowed on C: F's copy rejects the walk, so O does not
+    // A denied on C, B allowed on C: B's copy rejects the walk, so A does not
     // reach its own selector on P: it gets the event at G.
     InputRow {
         name: "p26_xi1_grab_foreign_copy_rejects_the_walk",
@@ -2134,7 +2174,7 @@ const ROWS: &[InputRow] = &[
     InputRow {
         name: "p28_thawed_xi1_press_picks_the_owner_from_allowed",
         scenario: &Scenario {
-            steps: &[press(XTEST_SLAVE), Step::Request(replay_slave)],
+            steps: &[press(XTEST_SLAVE), Step::Request(replay_slave, &[])],
             allow: Outcome {
                 frames: &[
                     (SEND_CLIENT, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS),
