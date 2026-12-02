@@ -445,9 +445,11 @@ const K12_GRABS: &[Grab] = &[
         device: DEVICEID_MASTER_KEYBOARD,
         state: Xi1SyncState::FrozenWithEvent,
         other: None,
-        stored: Some(Held::Key {
+        stored: Some(Held::HostKeyTransition {
             pressed: true,
             keycode: KEYCODE,
+            master: true,
+            synthetic: false,
         }),
     },
 ];
@@ -864,6 +866,7 @@ const ROWS: &[InputRow] = &[
     },
     // X selects the XI1 `DeviceKeyPress` on C (the pointer window, under focus
     // F), Y on F. X's copy is denied: the focus walk goes on and Y gets it at F.
+    // Mutation: a denied XI1 selector stops the walk.
     InputRow {
         name: "k16_xi1_focused_key_denial_advances_the_focus_walk",
         scenario: &Scenario {
@@ -895,6 +898,7 @@ const ROWS: &[InputRow] = &[
     },
     // A synthetic repeat release to a detectable-repeat client gets no copy but
     // stops the walk: nothing is written, X is not asked, Y is not reached.
+    // Mutation: X is asked (a call) or the walk goes past it (Y gets a frame).
     InputRow {
         name: "k17_xi1_detectable_repeat_release_stops_without_a_check",
         scenario: &Scenario {
