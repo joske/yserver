@@ -19,10 +19,11 @@
 - No production change: `git diff 44f7dfb3 -- ':!crates/yserver-core/src/core_loop/process_request/tests' ':!docs'` stays empty. `access_notify_support.rs` gets additions only, if any.
 - Plan 1/2 test names (p1–p28 incl. p4b, p4c, p5b, p5c, p20b, i1a, i1b, k1–k17) live on as row names (or focused-test names); a failing row's panic message names it. Rows removed as duplicates are listed in the commit message with the row that covers them.
 - The runner asserts, for every row: the Receive trace (client, subject window, ordered description batch) in the row's stated order (total, per client, or multiset — p6 keeps Core before XI2); which frames each client gets (kind, device, event window), and for frames the denial moves, the decoded event window, child, event x/y and device; the denied run's grab and freeze state, freeze keyed by device (plan 3 needs every device); allow-all equal to no policy in bytes and grab state (pins the plan 2 memo under an allow-all policy; no row lines).
-- The denied expectation is a full outcome compared exactly, per client and in order. It is never derived from the actual allow-all run.
+- The denied expectation is a full outcome compared exactly, per client and in order. It is never derived from the actual allow-all run. The one fallback: `grab: None` in a denied outcome means "as the scenario's stated allow grab"; scenarios whose point is grab ownership or freeze (p6, p14–p20, p26, p28, the key grab rows) state their allow grab explicitly.
+- Checkpoints: a row may run only the first k steps of its scenario (`steps_until: Option<usize>`); a multi-step test's intermediate assertions (calls after the press, none after the follow-up motion, the freeze right after the press, the queued events) become prefix rows. The state facts include each device's freeze state and its queued events (`sync_pending` shape), so plan 3's replay/thaw checkpoints are rows too.
 - No literal frame encoders (`literal_moved` and its per-kind patches go). An exception needs a baseline probe that only those bytes catch, named in the code.
 - No `rustfmt::skip`, no macro DSL for rows.
-- Size budget, counting all four support/test files' change against baseline: rows ≤ 1000, setups ≤ 450, focused tests ≤ 350, harness ≤ 950; total about 3300 (from 5049). Over budget is allowed only with the probe that forces it named in the report.
+- Size budget, counting all four support/test files' change against baseline: rows ≤ 1500, setups ≤ 450, focused tests ≤ 350, harness ≤ 950; total about 3700 (from 5049). Overage is reported with its cause: a probe that forces it (named), or the row format (with the per-row line count). Never compress rows (DSL-like packing, one-letter names, dropped comments naming probes) to meet the number.
 - Commits signed (`-S`), blank line before trailers `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and `Implemented-By: Claude <model> 5.5`; no URLs. Gate per task: `cargo +nightly fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p yserver-core --lib`.
 
 ## Review Focus
@@ -44,12 +45,13 @@
 ```rust
 pub(super) enum Step { Event(Drive), Request(fn(&mut NotifyFixture)) }
 pub(super) struct Outcome {
-    pub(super) frames: &'static [Frame],   // (client, Kind, event window [, Moved fields])
+    pub(super) frames: &'static [Frame],   // (client, Kind, event window)
+    pub(super) moved: &'static [Moved],    // decoded event window, child, event x/y, device of frames the denial moves
     pub(super) calls: &'static [Call],     // (client, CallKind/batch, subject window)
-    pub(super) grab: Option<&'static [Grab]>, // None = as allow-all; freeze facts keyed by device
+    pub(super) grab: Option<&'static [Grab]>, // grab, freeze and queued-event facts keyed by device; None in `denied` = as the stated allow grab
 }
 pub(super) struct Scenario { pub(super) setup: fn(&mut NotifyFixture), pub(super) steps: &'static [Step], pub(super) allow: Outcome, pub(super) order: CallOrder }
-pub(super) struct InputRow { pub(super) name: &'static str, pub(super) scenario: &'static Scenario, pub(super) deny: &'static [Call], pub(super) denied: Outcome }
+pub(super) struct InputRow { pub(super) name: &'static str, pub(super) scenario: &'static Scenario, pub(super) steps_until: Option<usize>, pub(super) deny: &'static [Call], pub(super) denied: Outcome }
 pub(super) fn check_rows(rows: &[InputRow]); // runs every row, collects failures, panics once listing each failing row name and its message
 ```
 Names may differ if they avoid clashing with `access_notify_support`'s `Row`/`check_row`; shapes may gain a field only with a reason in the report. Defaults through a const base and `..BASE`.
@@ -65,6 +67,6 @@ Names may differ if they avoid clashing with `access_notify_support`'s `Row`/`ch
 
 **Interfaces (consumes):** Task 1's runner.
 
-- [ ] **Step 1:** Port p1–p28 to `ROWS`; p14, p15 and p28 become step lists (press, follow-up motion, `AllowDeviceEvents`, thaw…) on the shared runner; `Activation`, `activate_denied`, `follow_with_motion`, `Replay`, `replay_p28` and the inline second run in p15 go. Drop `P4_ALLOWED`/`P5_ALLOWED` (named in the commit message).
+- [ ] **Step 1:** Port p1–p28 to `ROWS`; p14, p15 and p28 become step lists (press, follow-up motion, `AllowDeviceEvents`, thaw…) on the shared runner, with every intermediate assertion they make today carried over as a prefix row (`steps_until`); `Activation`, `activate_denied`, `follow_with_motion`, `Replay`, `replay_p28` and the inline second run in p15 go. Drop `P4_ALLOWED`/`P5_ALLOWED` (named in the commit message).
 - [ ] **Step 2:** replay every probe (key and pointer); each caught by the same row/test as at baseline. Record before/after and the per-component line counts in `probes.md` and the report.
 - [ ] **Step 3:** Gate, plus `cargo test --workspace --features xdmcp`. Commit `test(access): pointer table`.
