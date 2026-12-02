@@ -686,6 +686,14 @@ fn setup_p27_thawed_xi1_filter(f: &mut NotifyFixture) {
     xi_passive_grab_device(f, A, DEVICEID_XTEST_POINTER, true, XI_BUTTON_PRESS);
 }
 
+/// The thaw fixture without A's XI2 selection on C: the queued XI1 press is
+/// observable at thaw, while the same slave passive grab still freezes it.
+fn setup_p27_thawed_xi1_delivery(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    xi_passive_grab_device(f, A, DEVICEID_XTEST_POINTER, true, XI_BUTTON_PRESS);
+}
+
 /// The same selections as the thaw case, under an already active asynchronous
 /// slave XI2 grab, so the XI1 filter shares the live dispatch's ReceiveMemo.
 fn setup_p27_live_filter(f: &mut NotifyFixture) {
@@ -1018,6 +1026,65 @@ const P27_THAWED_XI1_FILTER: Scenario = Scenario {
     allow: Outcome {
         frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
         calls: &[(A, CallKind::Xi2, ROOT)],
+        grab: Some(&[
+            Grab::Detached {
+                device: DEVICEID_XTEST_POINTER,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            SLAVE_PASSIVE_GRAB,
+        ]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const P27_THAWED_XI1_FILTER_PRESS: Scenario = Scenario {
+    setup: setup_p27_thawed_xi1_filter,
+    steps: &[press(XTEST_SLAVE)],
+    allow: Outcome {
+        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+        calls: &[(A, CallKind::Xi2, ROOT)],
+        grab: Some(&[
+            Grab::Detached {
+                device: DEVICEID_XTEST_POINTER,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            SLAVE_PASSIVE_GRAB,
+            Grab::Freeze {
+                device: DEVICEID_XTEST_POINTER,
+                state: Xi1SyncState::FrozenWithEvent,
+                other: None,
+                stored: Some(Held::HostPointer {
+                    kind: PointerEventKind::ButtonPress,
+                    detail: 1,
+                }),
+            },
+            Grab::Queued {
+                device: DEVICEID_XTEST_POINTER,
+                held: Held::Xi1Routed {
+                    evcode: crate::server::XI_FIRST_EVENT
+                        + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+                    detail: 1,
+                },
+            },
+        ]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const P27_THAWED_XI1_DELIVERY: Scenario = Scenario {
+    setup: setup_p27_thawed_xi1_delivery,
+    steps: &[
+        press(XTEST_SLAVE),
+        Step::Request(allow_slave::<XI_ASYNC_DEVICE>, &[]),
+    ],
+    allow: Outcome {
+        frames: &[
+            (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+            (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+        ],
+        calls: &[(A, CallKind::Xi2, ROOT), (A, XI1_PRESS_CALL, CHILD)],
         grab: Some(&[
             Grab::Detached {
                 device: DEVICEID_XTEST_POINTER,
@@ -2361,12 +2428,39 @@ const ROWS: &[InputRow] = &[
     // Mutation: pass xi2_known_only=false from the thaw filter, adding its
     // phantom XI2 call to the thaw trace.
     InputRow {
+        name: "p27_thawed_xi1_press_filter_asks_no_xi2_copy@press",
+        scenario: &P27_THAWED_XI1_FILTER_PRESS,
+        deny: &[(A, XI2_PRESS_CALL, CHILD)],
+        denied: P27_THAWED_XI1_FILTER_PRESS.allow,
+    },
+    InputRow {
         name: "p27_thawed_xi1_press_filter_asks_no_xi2_copy",
         scenario: &P27_THAWED_XI1_FILTER,
         deny: &[(A, XI2_PRESS_CALL, CHILD)],
         denied: Outcome {
             frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
             calls: &[(A, CallKind::Xi2, ROOT)],
+            grab: Some(&[
+                Grab::Detached {
+                    device: DEVICEID_XTEST_POINTER,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                SLAVE_PASSIVE_GRAB,
+            ]),
+            ..NOTHING
+        },
+    },
+    // This sibling leaves XI2 unselected on C while retaining the sync slave
+    // passive grab and XI1 selection. The queued Xi1Routed press then produces
+    // an observable XI1 copy at thaw. Mutation: drop the dequeued Xi1Routed
+    // entry in xi1_compute_freezes without routing it.
+    InputRow {
+        name: "p27_thawed_xi1_routed_entry_delivers_xi1_copy",
+        scenario: &P27_THAWED_XI1_DELIVERY,
+        deny: &[(A, XI1_PRESS_CALL, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT)],
+            calls: &[(A, CallKind::Xi2, ROOT), (A, XI1_PRESS_CALL, CHILD)],
             grab: Some(&[
                 Grab::Detached {
                     device: DEVICEID_XTEST_POINTER,
