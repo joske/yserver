@@ -1111,6 +1111,13 @@ fn spawn_signal_thread(
                             }
                             continue;
                         }
+                        if signo == scanout_dump_signal() {
+                            log::info!("scanout dump requested by signal");
+                            if signal_sender.send(Message::DumpScanout).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         if signo == nix::libc::SIGUSR1 {
                             log::info!("yserver: received SIGUSR1, forwarding VT release");
                             if signal_sender.send(Message::VtRelease).is_err() {
@@ -1228,9 +1235,6 @@ fn signal_action(signo: i32, policy: ResetPolicy) -> (Message, &'static str) {
     (Message::Shutdown, "shutdown")
 }
 
-/// `SIGRTMIN+3` requests the drawable dump the Ctrl+Alt+F12 hotkey does
-/// (`kill -RTMIN+3 $(pidof yserver)`), for sessions where a client reacts to
-/// the modifiers.
 /// Every client, DRM device and the probe helper's inherited slots (fds 198,
 /// 199 and copies from 256) need descriptors. OpenBSD's daemon login class,
 /// which a display manager runs as, starts at 128; raise the soft limit to
@@ -1292,9 +1296,20 @@ type SignalSource = SignalFd;
 #[cfg(kqueue)]
 type SignalSource = nix::sys::event::Kqueue;
 
+/// `SIGRTMIN+3` requests the drawable dump the Ctrl+Alt+F12 hotkey does
+/// (`kill -RTMIN+3 $(pidof yserver)`), for sessions where a client reacts to
+/// the modifiers.
 #[cfg(target_os = "linux")]
 fn drawable_dump_signal() -> i32 {
     nix::libc::SIGRTMIN() + 3
+}
+
+/// `SIGRTMIN+2` requests the scanout-only dump the Ctrl+Alt+Enter hotkey
+/// does (`kill -RTMIN+2 $(pidof yserver)`): what is on screen, cheaply
+/// enough to capture repeatedly from a script.
+#[cfg(target_os = "linux")]
+fn scanout_dump_signal() -> i32 {
+    nix::libc::SIGRTMIN() + 2
 }
 
 #[cfg(target_os = "linux")]
@@ -1324,12 +1339,14 @@ fn signalfd_mask() -> SigSet {
     mask.add(Signal::SIGUSR1);
     // SIGUSR2 → VT acquire. Same blocking rationale as SIGUSR1.
     mask.add(Signal::SIGUSR2);
-    // SIGRTMIN+3 → drawable dump; its default action would terminate us.
+    // SIGRTMIN+3 → drawable dump, SIGRTMIN+2 → scanout dump; their
+    // default action would terminate us.
     let mut raw = *mask.as_ref();
-    // SAFETY: `raw` is an initialised sigset and the signal number is a
-    // valid real-time signal.
+    // SAFETY: `raw` is an initialised sigset and the signal numbers are
+    // valid real-time signals.
     unsafe {
         nix::libc::sigaddset(&raw mut raw, drawable_dump_signal());
+        nix::libc::sigaddset(&raw mut raw, scanout_dump_signal());
         SigSet::from_sigset_t_unchecked(raw)
     }
 }
@@ -1433,12 +1450,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn signalfd_consumes_the_drawable_dump_signal_and_the_vt_signals() {
+    fn signalfd_consumes_the_dump_signals_and_the_vt_signals() {
         let mask = super::signalfd_mask();
         let dump = super::drawable_dump_signal();
         assert_eq!(dump, nix::libc::SIGRTMIN() + 3);
+        let scanout = super::scanout_dump_signal();
+        assert_eq!(scanout, nix::libc::SIGRTMIN() + 2);
         for signo in [
             dump,
+            scanout,
             nix::libc::SIGUSR1,
             nix::libc::SIGUSR2,
             nix::libc::SIGTERM,
