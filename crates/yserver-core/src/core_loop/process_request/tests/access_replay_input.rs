@@ -742,6 +742,8 @@ const ROWS: &[InputRow] = &[
     // Mutation: make the replay's core selection route selection-only. B's
     // denial must let A at FOCUS receive the press; Xorg 21.1.24 replay
     // rematches below the released grab (`dix/events.c:1318-1371`).
+    // Kill probe: `t4-r4-extra-receive-on-replay-choice` rejects a check made
+    // when AllowEvents chooses the stored press.
     InputRow {
         name: "r4_replay_pointer_rechecks_the_natural_target",
         scenario: &R4_REPLAY,
@@ -962,6 +964,30 @@ const ROWS: &[InputRow] = &[
         denied: Outcome {
             frames: &[(A, Kind::Core, ROOT)],
             moved: &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
+            calls: &[
+                (B, CallKind::Batch(&[Named::Raw(13)]), ROOT),
+                (A, CallKind::Batch(&[Named::Core(2)]), CHILD),
+                (A, CallKind::Batch(&[Named::Core(2)]), ROOT),
+            ],
+            grab: Some(&[Grab::Keyboard {
+                owner: A,
+                window: ROOT,
+            }]),
+            ..NOTHING
+        },
+    },
+    // Mutation: playback calls Receive for the ROOT fallback but discards its
+    // denial. Kill probe: `t4-r7-playback-discards-root-receive-denial`.
+    InputRow {
+        name: "r7_thawed_queued_key_denied_at_child_and_root_stays_grabbed",
+        scenario: &R7_THAW,
+        deny: &[
+            (B, RAW_KEY_PRESS_CALL, ROOT),
+            (A, CORE_KEY_PRESS_CALL, CHILD),
+            (A, CORE_KEY_PRESS_CALL, ROOT),
+        ],
+        denied: Outcome {
+            frames: &[],
             calls: &[
                 (B, CallKind::Batch(&[Named::Raw(13)]), ROOT),
                 (A, CallKind::Batch(&[Named::Core(2)]), CHILD),

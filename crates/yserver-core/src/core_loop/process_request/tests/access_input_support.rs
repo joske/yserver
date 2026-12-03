@@ -1422,10 +1422,11 @@ fn moved_frames(name: &str, allow: &Run, denied: &Run) -> Vec<(u32, Move)> {
 /// row.
 pub(super) fn canonical_seen(call: &Seen, evs: &[u16]) -> Seen {
     let (client, names, window) = call;
+    let is_current_event = |event| evs.len() == 1 && evs[0] == event;
     let own = match names.as_slice() {
-        [Named::Core(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Core(0)],
-        [Named::Xi2(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Xi2(0)],
-        [Named::Raw(n)] if evs.len() == 1 && evs[0] == *n => vec![Named::Raw(0)],
+        [Named::Core(n)] if is_current_event(*n) => vec![Named::Core(0)],
+        [Named::Xi2(n)] if is_current_event(*n) => vec![Named::Xi2(0)],
+        [Named::Raw(n)] if is_current_event(*n) => vec![Named::Raw(0)],
         _ => names.clone(),
     };
     (*client, own, *window)
@@ -1699,6 +1700,10 @@ pub(super) fn check_rows(rows: &[InputRow]) {
 mod batch_naming {
     use super::*;
 
+    fn no_setup(_: &mut NotifyFixture) {}
+
+    fn no_request(_: &mut NotifyFixture) {}
+
     fn run_with_xi2_frame(evtype: u16, detail: u32) -> Run {
         let order = ClientByteOrder::BigEndian;
         let mut frame = [0_u8; 32];
@@ -1787,6 +1792,62 @@ mod batch_naming {
         assert_ne!(canonical_seen(&recorded, &[4]), canonical_call(&shorthand));
         let explicit: Call = (A, CallKind::Batch(&[Named::Core(6)]), CHILD);
         assert_eq!(canonical_seen(&recorded, &[4]), canonical_call(&explicit));
+    }
+
+    /// A two-press request step cannot make two explicit XI2 checks match two
+    /// shorthand expectations just because both presses have the same type.
+    #[test]
+    fn two_press_request_rejects_shorthand_expectations() {
+        const PRESS: Step = Step::Event(Drive::Pointer {
+            origin: InputOrigin::XTest(crate::xinput::DEVICEID_MASTER_POINTER),
+            kind: PointerEventKind::ButtonPress,
+            button: 1,
+            to: POINTER,
+            delta: (0, 0),
+        });
+        const REQUEST_EVENTS: &[Step] = &[PRESS, PRESS];
+        const REQUEST_STEP: &[Step] = &[Step::Request(no_request, REQUEST_EVENTS)];
+        const SHORTHAND: &[Call] = &[(A, CallKind::Xi2, CHILD), (A, CallKind::Xi2, CHILD)];
+
+        let scenario = Scenario {
+            setup: no_setup,
+            steps: REQUEST_STEP,
+            allow: Outcome {
+                calls: SHORTHAND,
+                ..NOTHING
+            },
+            order: CallOrder::Total,
+        };
+        let one_press_call = (A, vec![Named::Xi2(4)], CHILD);
+        let run = Run {
+            clients: Vec::new(),
+            calls: vec![one_press_call.clone(), one_press_call],
+            call_evs: vec![vec![4, 4], vec![4, 4]],
+            hooks: Vec::new(),
+            requests: vec![(0, A, 35, 0)],
+            replies: Vec::new(),
+            state: String::new(),
+            grab: Vec::new(),
+        };
+        let rejected = std::panic::catch_unwind(|| {
+            check_outcome(
+                "two-press request shorthand",
+                "allow-all",
+                &scenario,
+                &run,
+                &scenario.allow,
+            );
+        });
+        let panic = rejected.expect_err("a two-press step must reject shorthand expectations");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("Receive calls"),
+            "shorthand rejection must come from the call trace comparison, got {message:?}"
+        );
     }
 
     /// An XI1 `DeviceButtonRelease` decodes like the press, and an XI1 event frame
