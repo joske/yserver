@@ -64,7 +64,22 @@ fn setup_k5c_grab(f: &mut NotifyFixture) {
     grab_slave_keyboard(f, A, FOCUS);
 }
 
+/// Only A selects core on CHILD and FOCUS, so denial exhausts the bounded walk.
+fn setup_k6b(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, A, FOCUS, KEY_PRESS);
+}
+
 // Grabbed rows: A is the grab owner, B the foreign selector.
+
+/// A grabs with owner_events on the root and selects core on CHILD and FOCUS.
+fn setup_k7(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, A, CHILD, KEY_PRESS);
+    select_core(f, A, FOCUS, KEY_PRESS);
+}
 
 /// A grabs with owner_events on the root and selects core on CHILD; B selects
 /// core on CHILD too. With A denied at CHILD, B's allowed copy is the foreign
@@ -75,6 +90,15 @@ fn setup_k8(f: &mut NotifyFixture) {
     grab_keyboard(f, A, ROOT, true);
     select_core(f, A, CHILD, KEY_PRESS);
     select_core(f, B, CHILD, KEY_PRESS);
+}
+
+/// B selects core on CHILD and is denied; A's core selection on FOCUS remains
+/// eligible and does not fall back to the grab window.
+fn setup_k9(f: &mut NotifyFixture) {
+    tree(f);
+    grab_keyboard(f, A, ROOT, true);
+    select_core(f, B, CHILD, KEY_PRESS);
+    select_core(f, A, FOCUS, KEY_PRESS);
 }
 
 /// A grabs with owner_events on the root. A, B and SEND_CLIENT select core
@@ -116,11 +140,31 @@ fn setup_k13_natural(f: &mut NotifyFixture) {
     select_core(f, B, FOCUS, KEY_RELEASE);
 }
 
+/// A and B select master RawKeyPress on ROOT; SEND_CLIENT selects the slave
+/// raw form there.
+fn setup_k13_raw(f: &mut NotifyFixture) {
+    tree(f);
+    for client in [A, B] {
+        select_xi2(f, client, ROOT, DEVICEID_MASTER_KEYBOARD, XI_RAW_KEY_PRESS);
+    }
+    select_xi2(
+        f,
+        SEND_CLIENT,
+        ROOT,
+        DEVICEID_XTEST_KEYBOARD,
+        XI_RAW_KEY_PRESS,
+    );
+}
+
 /// A holds the master keyboard's XI2 grab on CHILD with owner_events, the grab
 /// mask selects RawKeyPress, and focus is PointerRoot. A selects RawKeyPress on
 /// the root for the master keyboard, so the natural walk reaches it.
 fn setup_k14(f: &mut NotifyFixture) {
     setup_k14_with_mask(f, XI_KEY_PRESS | XI_RAW_KEY_PRESS);
+}
+
+fn setup_k14_without_raw_bit(f: &mut NotifyFixture) {
+    setup_k14_with_mask(f, XI_KEY_PRESS);
 }
 
 fn setup_k14_with_mask(f: &mut NotifyFixture, mask: u32) {
@@ -133,9 +177,19 @@ fn setup_k14_with_mask(f: &mut NotifyFixture, mask: u32) {
 const XI1_KEY_RELEASE_CALL: CallKind = CallKind::Batch(&[Named::Xi1(
     crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET as u16,
 )]);
+const XI1_KEY_PRESS_CALL: CallKind =
+    CallKind::Batch(&[Named::Xi1(crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET as u16)]);
 
 fn xi1_key_class(offset: u8) -> u32 {
     (u32::from(DEVICEID_XTEST_KEYBOARD) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
+}
+
+/// A selects the slave key-press class on CHILD; B selects it on FOCUS.
+fn setup_k16(f: &mut NotifyFixture) {
+    tree(f);
+    let class = xi1_key_class(crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET);
+    select_xi1(f, A, CHILD, &[class]);
+    select_xi1(f, B, FOCUS, &[class]);
 }
 
 /// The same for `DeviceKeyRelease`, with A on detectable repeat.
@@ -237,6 +291,34 @@ const K8_SCENARIO: Scenario = Scenario {
         grab: Some(A_GRABS_ROOT),
         ..A_CORE_CHILD
     },
+    order: CallOrder::PerClient,
+};
+
+const K7_SCENARIO: Scenario = Scenario {
+    setup: setup_k7,
+    steps: &[PRESS],
+    allow: Outcome {
+        grab: Some(A_GRABS_ROOT),
+        ..A_CORE_CHILD
+    },
+    order: CallOrder::Total,
+};
+
+const K13_RAW_SCENARIO: Scenario = Scenario {
+    setup: setup_k13_raw,
+    steps: &[XTEST_RAW_PRESS],
+    allow: frames_and_calls(
+        &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (B, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_KEYBOARD), ROOT),
+        ],
+        &[
+            (SEND_CLIENT, CallKind::Raw, ROOT),
+            (A, CallKind::Raw, ROOT),
+            (B, CallKind::Raw, ROOT),
+        ],
+    ),
     order: CallOrder::PerClient,
 };
 
@@ -348,6 +430,29 @@ const ROWS: &[InputRow] = &[
         deny: &[(A, CallKind::Xi2, CHILD)],
         denied: NOTHING,
     },
+    InputRow {
+        name: "k6_only_selector_denied_lands_on_focus_and_writes_nothing",
+        scenario: &Scenario {
+            setup: setup_k6b,
+            steps: &[PRESS],
+            allow: A_CORE_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+        denied: calls_only(&[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)]),
+    },
+    InputRow {
+        name: "k7_denied_owner_copy_continues_the_natural_walk",
+        scenario: &K7_SCENARIO,
+        deny: &[(A, CallKind::Core, CHILD)],
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, FOCUS)],
+                &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            ),
+            &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
+    },
     // A and B both select on CHILD and B is denied. A qualifies first, so the
     // walk stops at CHILD and no check is made for B.
     InputRow {
@@ -355,6 +460,29 @@ const ROWS: &[InputRow] = &[
         scenario: &K8_SCENARIO,
         deny: &[(B, CallKind::Core, CHILD)],
         denied: K8_SCENARIO.allow,
+    },
+    InputRow {
+        name: "k9_denied_foreign_selector_does_not_reject",
+        scenario: &Scenario {
+            setup: setup_k9,
+            steps: &[PRESS],
+            allow: with_grab(
+                frames_and_calls(
+                    &[(A, Kind::Core, ROOT)],
+                    &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
+                ),
+                A_GRABS_ROOT,
+            ),
+            order: CallOrder::Total,
+        },
+        deny: &[(B, CallKind::Core, CHILD)],
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, FOCUS)],
+                &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            ),
+            &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     InputRow {
         name: "k9b_every_foreign_selector_is_checked",
@@ -461,6 +589,59 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Raw, CHILD),
                 (A, CallKind::Raw, ROOT),
             ],
+        ),
+    },
+    InputRow {
+        name: "k13_denied_raw_root_copy_drops_only_that_copy",
+        scenario: &K13_RAW_SCENARIO,
+        deny: &[(A, CallKind::Raw, ROOT)],
+        denied: Outcome {
+            frames: &[
+                (B, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+                (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_KEYBOARD), ROOT),
+            ],
+            calls: K13_RAW_SCENARIO.allow.calls,
+            ..NOTHING
+        },
+    },
+    InputRow {
+        name: "k14b_denied_raw_owner_without_raw_grab_bit_gets_nothing",
+        scenario: &Scenario {
+            setup: setup_k14_without_raw_bit,
+            steps: &[XTEST_RAW_PRESS],
+            allow: K14_ALLOW,
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Raw, ROOT)],
+        denied: calls_only(K14_ALLOW.calls),
+    },
+    InputRow {
+        name: "k16_xi1_focused_key_denial_advances_the_focus_walk",
+        scenario: &Scenario {
+            setup: setup_k16,
+            steps: &[XTEST_PRESS],
+            allow: frames_and_calls(
+                &[(A, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), CHILD)],
+                &[(A, XI1_KEY_PRESS_CALL, CHILD)],
+            ),
+            order: CallOrder::Total,
+        },
+        deny: &[(A, XI1_KEY_PRESS_CALL, CHILD)],
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+                &[
+                    (A, XI1_KEY_PRESS_CALL, CHILD),
+                    (B, XI1_KEY_PRESS_CALL, FOCUS),
+                ],
+            ),
+            &[moved(
+                B,
+                Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD),
+                FOCUS,
+                CHILD,
+                (20, 20),
+            )],
         ),
     },
     // A synthetic repeat release to a detectable-repeat client gets no copy but

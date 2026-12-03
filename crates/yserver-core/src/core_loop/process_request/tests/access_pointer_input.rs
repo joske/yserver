@@ -116,7 +116,6 @@ const CORE_GRAB_POINTER: u8 = 26;
 const CORE_GRAB_BUTTON: u8 = 28;
 const XI_PASSIVE_GRAB_DEVICE: u8 = 54;
 const XI_ALLOW_EVENTS: u8 = 53;
-const XI_GRAB_DEVICE_XI1: u8 = 13;
 
 /// `GrabPointer` by `owner` on `window`, asynchronous, with the core event mask.
 fn grab_pointer(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool, mask: u32) {
@@ -174,16 +173,7 @@ fn xi_passive_grab_device(
 
 /// The XI1 `GrabDevice` of the slave pointer by `owner` on `window`.
 fn xi1_grab_device(f: &mut NotifyFixture, owner: u32, window: u32, owner_events: bool) {
-    let mut body = Vec::with_capacity(16);
-    body.extend_from_slice(&window.to_le_bytes());
-    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
-    body.extend_from_slice(&0_u16.to_le_bytes()); // no event classes
-    body.extend_from_slice(&[1, 1, u8::from(owner_events)]); // async modes
-    body.push(DEVICEID_XTEST_POINTER as u8);
-    body.extend_from_slice(&[0, 0]);
-    let bytes = send_with_reply(f, owner, XI_MAJOR, XI_GRAB_DEVICE_XI1, &body);
-    let reply = &bytes[bytes.len() - 32..];
-    assert_eq!((reply[0], reply[8]), (1, 0), "GrabDevice replies Success");
+    send_xi1_grab_device(f, owner, window, DEVICEID_XTEST_POINTER, owner_events, 1, 1);
 }
 
 /// The requests of the p14 and p28 step lists: `XIAllowEvents` of the master
@@ -219,10 +209,28 @@ fn allow_slave<const MODE: u8>(f: &mut NotifyFixture) {
 /// live target is C.
 const OUTSIDE_C: (i16, i16) = (105, 105);
 
+fn setup_p3(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_xi2(f, A, FOCUS, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+}
+
+fn setup_p4(f: &mut NotifyFixture) {
+    tree(f);
+    park_pointer(f);
+    select_xi2(f, B, CHILD, XI_ALL_DEVICES, XI_MOTION);
+    select_xi2(f, A, FOCUS, DEVICEID_MASTER_POINTER, XI_MOTION);
+}
+
 fn setup_p4b(f: &mut NotifyFixture) {
     tree(f);
     park_pointer_at(f, OUTSIDE_C);
     select_xi2(f, B, CHILD, DEVICEID_XTEST_POINTER, XI_MOTION);
+}
+
+fn setup_p4c(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, B, CHILD, XI_ALL_DEVICES, XI_BUTTON_PRESS);
 }
 
 fn setup_p5(f: &mut NotifyFixture) {
@@ -283,6 +291,13 @@ fn setup_p11(f: &mut NotifyFixture) {
     grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
 }
 
+/// A selects the master XI2 and core press on C; the denied XI2 leg leaves its
+/// core leg eligible at the same window.
+fn setup_p11_own_protocols(f: &mut NotifyFixture) {
+    setup_p5(f);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
 /// B selects the core press on C; A grabs the pointer on G with `mask`
 /// (without owner_events). With a mask lacking ButtonPress there is no frame in
 /// any mode, but the check still comes first, so the trace has the call at G.
@@ -290,6 +305,15 @@ fn setup_p12<const MASK: u32>(f: &mut NotifyFixture) {
     tree(f);
     select_core(f, B, CHILD, CORE_BUTTON_PRESS);
     grab_pointer(f, A, ROOT, false, MASK);
+}
+
+/// A and B select the master XI2 press on C; A's owner-events grab window is
+/// parameterized so the fallback can share or miss the natural memo key.
+fn setup_p13<const GRAB: u32>(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+    xi_grab_device(f, A, DEVICEID_MASTER_POINTER, GRAB, true, XI_BUTTON_PRESS);
 }
 
 /// A sync `XIPassiveGrabDevice` on the master, to be activated from an attached
@@ -371,6 +395,12 @@ fn setup_p18(f: &mut NotifyFixture) {
     select_xi1(f, B, CHILD, &[xi1_slave_press()]);
 }
 
+fn setup_p19(f: &mut NotifyFixture) {
+    tree(f);
+    select_xi1(f, A, CHILD, &[xi1_slave_press()]);
+    select_xi1(f, B, FOCUS, &[xi1_slave_press()]);
+}
+
 /// Two XI1 press selectors on C; B also selected the button grab class.
 fn setup_p20(f: &mut NotifyFixture) {
     tree(f);
@@ -408,6 +438,7 @@ fn setup_scroll_stop_two_forms(f: &mut NotifyFixture) {
     tree(f);
     register_physical_pointer(f);
     select_xi2(f, A, CHILD, XI_ALL_DEVICES, XI_MOTION);
+    select_xi2(f, B, FOCUS, DEVICEID_MASTER_POINTER, XI_MOTION);
 }
 
 fn setup_p25(f: &mut NotifyFixture) {
@@ -593,8 +624,6 @@ const P26_FALLS_TO_ROOT: Outcome = Outcome {
         (A, XI1_PRESS_CALL, ROOT),
     ],
     grab: None,
-
-    ..NOTHING
 };
 
 /// The allow-all outcomes several scenarios share, and the denied outcome that
@@ -602,6 +631,17 @@ const P26_FALLS_TO_ROOT: Outcome = Outcome {
 const A_XI2_AT_CHILD: Outcome = frames_and_calls(
     &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
     &[(A, CallKind::Xi2, CHILD)],
+);
+const B_XI2_AT_CHILD: Outcome = frames_and_calls(
+    &[(B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD)],
+    &[(B, CallKind::Xi2, CHILD)],
+);
+const B_BOTH_FORMS_AT_CHILD: Outcome = frames_and_calls(
+    &[
+        (B, Kind::Xi2(DEVICEID_XTEST_POINTER), CHILD),
+        (B, Kind::Xi2(DEVICEID_MASTER_POINTER), CHILD),
+    ],
+    &[(B, CallKind::Xi2, CHILD)],
 );
 /// A gets the slave motion and its valuator continuation at C from one check.
 const A_XI1_MOTION_AT_CHILD: Outcome = frames_and_calls(
@@ -677,6 +717,65 @@ const P27_THAWED_XI1_FILTER: Scenario = Scenario {
 // ---- rows ----------------------------------------------------------------
 
 const ROWS: &[InputRow] = &[
+    InputRow {
+        name: "p3_xi2_walk_skips_a_denied_window",
+        scenario: &Scenario {
+            setup: setup_p3,
+            steps: &[press(XTEST_MASTER)],
+            allow: B_XI2_AT_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(B, CallKind::Xi2, CHILD)],
+        denied: with_grab(
+            with_moved(
+                frames_and_calls(
+                    &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS)],
+                    &[(B, CallKind::Xi2, CHILD), (A, CallKind::Xi2, FOCUS)],
+                ),
+                &[moved(
+                    A,
+                    Kind::Xi2(DEVICEID_MASTER_POINTER),
+                    FOCUS,
+                    CHILD,
+                    P_EVENT,
+                )],
+            ),
+            &[implicit(A, FOCUS, true)],
+        ),
+    },
+    InputRow {
+        name: "p4_slave_and_master_forms_share_one_check",
+        scenario: &Scenario {
+            setup: setup_p4,
+            steps: &[motion(XTEST_SLAVE)],
+            allow: B_BOTH_FORMS_AT_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(B, CallKind::Xi2, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Xi2(DEVICEID_MASTER_POINTER), FOCUS)],
+            moved: &[moved(
+                A,
+                Kind::Xi2(DEVICEID_MASTER_POINTER),
+                FOCUS,
+                CHILD,
+                MOTION_EVENT_AT_P,
+            )],
+            calls: &[(B, CallKind::Xi2, CHILD), (A, CallKind::Xi2, FOCUS)],
+            grab: None,
+        },
+    },
+    InputRow {
+        name: "p4c_slave_press_and_master_forms_share_one_check",
+        scenario: &Scenario {
+            setup: setup_p4c,
+            steps: &[press(XTEST_SLAVE)],
+            allow: B_BOTH_FORMS_AT_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(B, CallKind::Xi2, CHILD)],
+        denied: with_grab(calls_only(&[(B, CallKind::Xi2, CHILD)]), &[]),
+    },
     // A slave motion moves the sprite from P into C. B selects the slave form on C
     // only, so the slave form (routed from P) has no recipient and B gets nothing,
     // in every mode. The route from the live target C writes no slave copy, so it
@@ -780,7 +879,6 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Core, CHILD),
             ],
             grab: None,
-            ..NOTHING
         },
     },
     // Guard: a master form that is not written asks nothing, so denying B's copy
@@ -837,9 +935,34 @@ const ROWS: &[InputRow] = &[
                 (A, CallKind::Core, ROOT),
             ],
             grab: None,
-
-            ..NOTHING
         },
+    },
+    InputRow {
+        name: "p11_owner_qualifies_in_a_later_protocol_own_protocols",
+        scenario: &Scenario {
+            setup: setup_p11_own_protocols,
+            steps: &[press(XTEST_MASTER)],
+            allow: A_XI2_AT_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Xi2, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Core, CHILD)],
+            moved: &[moved(A, Kind::Core, CHILD, 0, C_EVENT)],
+            calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+            grab: None,
+        },
+    },
+    InputRow {
+        name: "p12_grab_window_denial_counts_as_delivered",
+        scenario: &Scenario {
+            setup: setup_p12::<CORE_BUTTON_PRESS>,
+            steps: &[press(XTEST_MASTER)],
+            allow: frames_and_calls(&[(A, Kind::Core, ROOT)], &[(A, CallKind::Core, ROOT)]),
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Core, ROOT)],
+        denied: ASKED_A_CORE_ROOT,
     },
     // Mutation: the check moves behind the grab mask (no call here).
     InputRow {
@@ -852,6 +975,21 @@ const ROWS: &[InputRow] = &[
         },
         deny: &[(A, CallKind::Core, ROOT)],
         denied: ASKED_A_CORE_ROOT,
+    },
+    InputRow {
+        name: "p13_xi2_owner_events_fallback_is_fresh_same_window",
+        scenario: &Scenario {
+            setup: setup_p13::<CHILD>,
+            steps: &[press(XTEST_MASTER)],
+            allow: A_XI2_AT_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Xi2, CHILD)],
+        denied: calls_only(&[
+            (A, CallKind::Xi2, CHILD),
+            (B, CallKind::Xi2, CHILD),
+            (A, CallKind::Xi2, CHILD),
+        ]),
     },
     InputRow {
         name: "p14_denied_xi2_activating_press_still_freezes_from_a_slave_origin",
@@ -1039,6 +1177,38 @@ const ROWS: &[InputRow] = &[
             &[xi1_implicit(B, CHILD)],
         ),
     },
+    InputRow {
+        name: "p19_denied_xi1_press_continues",
+        scenario: &Scenario {
+            setup: setup_p19,
+            steps: &[press(XTEST_SLAVE)],
+            allow: with_grab(
+                frames_and_calls(
+                    &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
+                    &[(A, XI1_PRESS_CALL, CHILD)],
+                ),
+                &[xi1_implicit(A, CHILD)],
+            ),
+            order: CallOrder::Total,
+        },
+        deny: &[(A, XI1_PRESS_CALL, CHILD)],
+        denied: with_grab(
+            with_moved(
+                frames_and_calls(
+                    &[(B, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+                    &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, FOCUS)],
+                ),
+                &[moved(
+                    B,
+                    Kind::Xi1(DEVICEID_XTEST_POINTER),
+                    FOCUS,
+                    CHILD,
+                    P_EVENT,
+                )],
+            ),
+            &[xi1_implicit(B, FOCUS)],
+        ),
+    },
     // Two XI1 press selectors on C, the one that also selected the button grab
     // class is denied: the other owns the XI1 implicit grab (allow-all: the grab
     // class holder).
@@ -1137,12 +1307,10 @@ const ROWS: &[InputRow] = &[
                 (B, SCROLL_MOTION_CALL, FOCUS),
             ],
             grab: None,
-
-            ..NOTHING
         },
     },
-    // A client with both device forms on one window is asked once for both forms'
-    // four events.
+    // A client with both device forms on C is asked once for all four stop events.
+    // B's XI2 selector on P makes a resumed walk observable under denial.
     // Mutation: one check per form (two calls here).
     InputRow {
         name: "p23_scroll_stop_is_not_rerouted_two_forms_denied",
@@ -1190,8 +1358,6 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(A, XI1_MOTION_CALL, CHILD), (B, XI1_MOTION_CALL, FOCUS)],
             grab: None,
-
-            ..NOTHING
         },
     },
     // The motion event and its valuator continuation are decided by one call with
@@ -1297,8 +1463,6 @@ const ROWS: &[InputRow] = &[
             )],
             calls: &[(B, XI1_PRESS_CALL, CHILD), (A, XI1_PRESS_CALL, FOCUS)],
             grab: None,
-
-            ..NOTHING
         },
     },
     InputRow {

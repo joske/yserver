@@ -21,11 +21,14 @@ const XTEST_SLAVE_POINTER: InputOrigin = InputOrigin::XTest(DEVICEID_XTEST_POINT
 const XTEST_MASTER_KEYBOARD: InputOrigin = InputOrigin::XTest(DEVICEID_MASTER_KEYBOARD);
 const XTEST_SLAVE_KEYBOARD: InputOrigin = InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD);
 const CORE_BUTTON_PRESS: u32 = 1 << 2;
+const CORE_MOTION: u32 = 1 << 6;
 const XI_BUTTON_PRESS: u32 = 1 << 4;
 const XI_RAW_KEY_PRESS: u32 = 1 << 13;
+const MOTION_TO: (i16, i16) = (125, 125);
 const FOCUS_EVENT: (i16, i16) = (20, 20);
 
 const CORE_BUTTON_PRESS_CALL: CallKind = CallKind::Core;
+const CORE_MOTION_CALL: CallKind = CallKind::Core;
 const CORE_KEY_PRESS_CALL: CallKind = CallKind::Core;
 const XI1_BUTTON_PRESS_CALL: CallKind =
     CallKind::Batch(&[Named::Xi1(XI_DEVICE_BUTTON_PRESS_OFFSET as u16)]);
@@ -50,6 +53,10 @@ const fn pointer_event(origin: InputOrigin, kind: PointerEventKind, to: (i16, i1
 
 const fn button_press(origin: InputOrigin) -> Step {
     pointer_event(origin, PointerEventKind::ButtonPress, POINTER)
+}
+
+const fn motion(origin: InputOrigin) -> Step {
+    pointer_event(origin, PointerEventKind::MotionNotify, MOTION_TO)
 }
 
 const fn key_press(origin: InputOrigin) -> Step {
@@ -117,6 +124,12 @@ fn setup_r1_equal_key_xi1_queue(f: &mut NotifyFixture) {
     xi2_passive_button_grab(f, PHYSICAL_DEVICE);
 }
 
+fn setup_r6_queued_motion(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, CHILD, CORE_MOTION);
+    grab_core_button(f, A, ROOT, true, 0);
+}
+
 fn setup_r7_queued_key(f: &mut NotifyFixture) {
     tree(f);
     select_core(f, A, CHILD, KEY_PRESS);
@@ -160,6 +173,14 @@ const XI1_POINTER_PRESS_STORED: Grab = Grab::Freeze {
         detail: 1,
     }),
 };
+
+const PASSIVE_CORE_POINTER: Grab = Grab::Pointer(PointerGrab {
+    owner: A,
+    window: ROOT,
+    implicit: false,
+    passive: true,
+    via_xi2: false,
+});
 
 const R1_XTEST_PASSIVE_GRAB: Grab = Grab::SlavePointer {
     device: DEVICEID_XTEST_POINTER,
@@ -288,6 +309,26 @@ const R7_THAW: Scenario = Scenario {
             ],
         ),
         &[A_ROOT_KEYBOARD_GRAB],
+    ),
+    order: CallOrder::Total,
+};
+
+const R6_THAW: Scenario = Scenario {
+    setup: setup_r6_queued_motion,
+    steps: &[
+        button_press(XTEST_MASTER_POINTER),
+        motion(XTEST_MASTER_POINTER),
+        Step::Request(allow_core_events::<0>, &[]),
+    ],
+    allow: with_grab(
+        frames_and_calls(
+            &[(A, Kind::Core, ROOT), (A, Kind::Core, CHILD)],
+            &[
+                (A, CORE_BUTTON_PRESS_CALL, ROOT),
+                (A, CORE_MOTION_CALL, CHILD),
+            ],
+        ),
+        &[PASSIVE_CORE_POINTER],
     ),
     order: CallOrder::Total,
 };
@@ -422,6 +463,25 @@ const ROWS: &[InputRow] = &[
             &[],
         ),
     },
+    InputRow {
+        name: "r6_thawed_queued_motion_is_checked_at_its_write",
+        scenario: &R6_THAW,
+        deny: &[(A, CallKind::Batch(&[Named::Core(6)]), CHILD)],
+        denied: with_grab(
+            with_moved(
+                frames_and_calls(
+                    &[(A, Kind::Core, ROOT), (A, Kind::Core, ROOT)],
+                    &[
+                        (A, CORE_BUTTON_PRESS_CALL, ROOT),
+                        (A, CORE_MOTION_CALL, CHILD),
+                        (A, CORE_MOTION_CALL, ROOT),
+                    ],
+                ),
+                &[moved(A, Kind::Core, ROOT, FOCUS, MOTION_TO)],
+            ),
+            &[PASSIVE_CORE_POINTER],
+        ),
+    },
     // Mutation: skip Receive during `playing_sync_events`. Both the queued
     // RawKey root copy and HostKeyTransition natural copy are fresh writes;
     // Xorg 21.1.24 routes each on thaw at `dix/events.c:1320-1371`.
@@ -444,6 +504,23 @@ const ROWS: &[InputRow] = &[
                 ),
                 &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
             ),
+            &[A_ROOT_KEYBOARD_GRAB],
+        ),
+    },
+    InputRow {
+        name: "r7_thawed_queued_key_denied_at_child_and_root_stays_grabbed",
+        scenario: &R7_THAW,
+        deny: &[
+            (B, RAW_KEY_PRESS_CALL, ROOT),
+            (A, CORE_KEY_PRESS_CALL, CHILD),
+            (A, CORE_KEY_PRESS_CALL, ROOT),
+        ],
+        denied: with_grab(
+            calls_only(&[
+                (B, CallKind::Batch(&[Named::Raw(13)]), ROOT),
+                (A, CallKind::Batch(&[Named::Core(2)]), CHILD),
+                (A, CallKind::Batch(&[Named::Core(2)]), ROOT),
+            ]),
             &[A_ROOT_KEYBOARD_GRAB],
         ),
     },
