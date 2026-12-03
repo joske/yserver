@@ -41,6 +41,8 @@ const TIME: u32 = 0x5678;
 pub(super) const XI_MAJOR: u8 = 137;
 pub(super) const XI_SELECT_EVENTS: u8 = 46;
 const CORE_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
+const CORE_GRAB_BUTTON: u8 = 28;
+const CORE_ALLOW_EVENTS: u8 = 35;
 const CORE_CREATE_WINDOW: u8 = 1;
 const CORE_MAP_WINDOW: u8 = 8;
 const CORE_SET_INPUT_FOCUS: u8 = 42;
@@ -458,6 +460,95 @@ pub(super) fn grab_keyboard(f: &mut NotifyFixture, owner: u32, window: u32, owne
     let bytes = send_with_reply(f, owner, CORE_GRAB_KEYBOARD, u8::from(owner_events), &body);
     let reply = &bytes[bytes.len() - 32..];
     assert_eq!((reply[0], reply[1]), (1, 0), "GrabKeyboard replies Success");
+}
+
+/// A core `GrabKeyboard` with independently chosen pointer and keyboard modes.
+pub(super) fn grab_keyboard_modes(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    owner_events: bool,
+    pointer_mode: u8,
+    keyboard_mode: u8,
+) {
+    const CORE_GRAB_KEYBOARD: u8 = 31;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&[0; 4]); // CurrentTime
+    body.extend_from_slice(&[pointer_mode, keyboard_mode, 0, 0]);
+    let bytes = send_with_reply(f, owner, CORE_GRAB_KEYBOARD, u8::from(owner_events), &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!((reply[0], reply[1]), (1, 0), "GrabKeyboard replies Success");
+}
+
+/// A core `GrabButton` of button 1 by `owner` on `window`, with the core
+/// press/release mask and the requested pointer mode.
+pub(super) fn grab_core_button(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    owner_events: bool,
+    pointer_mode: u8,
+) {
+    let mut body = Vec::with_capacity(20);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0x004c_u16.to_le_bytes()); // ButtonPress|ButtonRelease|PointerMotion
+    body.extend_from_slice(&[pointer_mode, 1]); // pointer mode, async keyboard
+    body.extend_from_slice(&[0; 8]); // no confinement, no cursor
+    body.extend_from_slice(&[1, 0]); // button 1, pad
+    body.extend_from_slice(&0x8000_u16.to_le_bytes()); // AnyModifier
+    send(f, owner, CORE_GRAB_BUTTON, u8::from(owner_events), &body);
+}
+
+/// A synchronous XI1 `GrabDevice` on `device` by `owner` on `window`.
+pub(super) fn grab_xi1_device(
+    f: &mut NotifyFixture,
+    owner: u32,
+    window: u32,
+    device: u16,
+    synchronous: bool,
+) {
+    const XI1_GRAB_DEVICE: u8 = 13;
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&0_u16.to_le_bytes()); // no event classes
+    body.extend_from_slice(&[u8::from(!synchronous), 1, 0, device as u8]);
+    body.extend_from_slice(&[0, 0]); // pad
+    let bytes = send_with_reply(f, owner, XI_MAJOR, XI1_GRAB_DEVICE, &body);
+    let reply = &bytes[bytes.len() - 32..];
+    assert_eq!(
+        (reply[0], reply[8]),
+        (1, 0),
+        "XI1 GrabDevice replies Success"
+    );
+}
+
+/// A synchronous XI1 `GrabDeviceButton` for button 1 by `owner` on `window`.
+pub(super) fn grab_xi1_device_button(f: &mut NotifyFixture, owner: u32, window: u32) {
+    const XI1_GRAB_DEVICE_BUTTON: u8 = 17;
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&window.to_le_bytes());
+    body.extend_from_slice(&[crate::xinput::DEVICEID_XTEST_POINTER as u8, 255]); // device, X keyboard modifiers
+    body.extend_from_slice(&0_u16.to_le_bytes()); // no event classes
+    body.extend_from_slice(&0x8000_u16.to_le_bytes()); // AnyModifier
+    body.extend_from_slice(&[0, 1, 1, 0]); // sync, async other device, button 1, owner_events false
+    body.extend_from_slice(&[0, 0]); // pad
+    send(f, owner, XI_MAJOR, XI1_GRAB_DEVICE_BUTTON, &body);
+}
+
+/// Core `AllowEvents` with `mode` from its header data byte and CurrentTime.
+pub(super) fn allow_core_events<const MODE: u8>(f: &mut NotifyFixture) {
+    request(f, A, CORE_ALLOW_EVENTS, MODE, &[0; 4]);
+}
+
+/// XI1 `AllowDeviceEvents` for the XTEST pointer, sent by A.
+pub(super) fn allow_xi1_pointer_events<const MODE: u8>(f: &mut NotifyFixture) {
+    const XI1_ALLOW_DEVICE_EVENTS: u8 = 19;
+    let mut body = vec![0; 4]; // CurrentTime
+    body.extend_from_slice(&[MODE, crate::xinput::DEVICEID_XTEST_POINTER as u8]);
+    body.extend_from_slice(&[0; 2]);
+    request(f, A, XI_MAJOR, XI1_ALLOW_DEVICE_EVENTS, &body);
 }
 
 /// The core GrabKey request by `owner` on `window` for `KEYCODE` with no

@@ -22,6 +22,7 @@ mod access_properties;
 mod access_randr;
 mod access_record;
 mod access_render;
+mod access_replay_input;
 mod access_resources;
 mod access_saver;
 mod access_send;
