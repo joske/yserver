@@ -6,12 +6,12 @@
 
 use super::{access_input_support::*, access_notify_support::NotifyFixture};
 use crate::{
-    core_loop::InputOrigin,
+    core_loop::{DeviceInfo, InputOrigin},
     host_x11::PointerEventKind,
     server::Xi1SyncState,
     xinput::{
         DEVICEID_MASTER_KEYBOARD, DEVICEID_MASTER_POINTER, DEVICEID_XTEST_KEYBOARD,
-        DEVICEID_XTEST_POINTER, XI_DEVICE_BUTTON_PRESS_OFFSET,
+        DEVICEID_XTEST_POINTER, InputCapabilities, InputSourceId, XI_DEVICE_BUTTON_PRESS_OFFSET,
     },
 };
 use yserver_protocol::x11::ClientId;
@@ -20,8 +20,12 @@ const XTEST_MASTER_POINTER: InputOrigin = InputOrigin::XTest(DEVICEID_MASTER_POI
 const XTEST_SLAVE_POINTER: InputOrigin = InputOrigin::XTest(DEVICEID_XTEST_POINTER);
 const XTEST_MASTER_KEYBOARD: InputOrigin = InputOrigin::XTest(DEVICEID_MASTER_KEYBOARD);
 const XTEST_SLAVE_KEYBOARD: InputOrigin = InputOrigin::XTest(DEVICEID_XTEST_KEYBOARD);
+const PHYSICAL_SOURCE: u64 = 0xA75_400;
+const PHYSICAL_DEVICE: u16 = 6;
+const PHYSICAL_POINTER: InputOrigin = InputOrigin::Physical(InputSourceId(PHYSICAL_SOURCE));
 const CORE_BUTTON_PRESS: u32 = 1 << 2;
 const CORE_MOTION: u32 = 1 << 6;
+const XI_BUTTON_PRESS: u32 = 1 << 4;
 const XI_RAW_KEY_PRESS: u32 = 1 << 13;
 const MOTION_TO: (i16, i16) = (125, 125);
 const FOCUS_EVENT: (i16, i16) = (20, 20);
@@ -72,8 +76,51 @@ const fn raw_key_press(origin: InputOrigin) -> Step {
     })
 }
 
+fn xi1_pointer_class_for(device: u16, offset: u8) -> u32 {
+    (u32::from(device) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
+}
+
 fn xi1_pointer_class(offset: u8) -> u32 {
-    (u32::from(DEVICEID_XTEST_POINTER) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
+    xi1_pointer_class_for(DEVICEID_XTEST_POINTER, offset)
+}
+
+fn register_physical_pointer(f: &mut NotifyFixture) {
+    let info = DeviceInfo {
+        source_id: InputSourceId(PHYSICAL_SOURCE),
+        enabled: true,
+        resume_key: None,
+        capabilities: InputCapabilities {
+            keyboard: false,
+            pointer: true,
+            touch: false,
+        },
+        name: format!("pointer source {PHYSICAL_SOURCE}"),
+        device_node: format!("/dev/input/event{PHYSICAL_SOURCE}"),
+        sysname: format!("event{PHYSICAL_SOURCE}"),
+        vendor_id: 1,
+        product_id: PHYSICAL_SOURCE as u32,
+        is_touchpad: false,
+        config: crate::core_loop::message::LibinputConfigSnapshot::default(),
+    };
+    let ids = f.state.xi_register_source(&info);
+    assert_eq!(ids.first(), Some(&PHYSICAL_DEVICE), "physical pointer id");
+}
+
+fn xi2_passive_button_grab(f: &mut NotifyFixture, device: u16) {
+    const XI_PASSIVE_GRAB_DEVICE: u8 = 54;
+    let mut body = Vec::with_capacity(36);
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&ROOT.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // no cursor
+    body.extend_from_slice(&1_u32.to_le_bytes()); // button 1
+    body.extend_from_slice(&device.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one modifier
+    body.extend_from_slice(&1_u16.to_le_bytes()); // one mask word
+    body.extend_from_slice(&[0, 0, 1, 1]); // Button, sync device, async paired, owner_events
+    body.extend_from_slice(&0_u16.to_le_bytes()); // pad
+    body.extend_from_slice(&XI_BUTTON_PRESS.to_le_bytes());
+    body.extend_from_slice(&0x8000_0000_u32.to_le_bytes()); // XIAnyModifier
+    let _ = send_with_reply(f, A, XI_MAJOR, XI_PASSIVE_GRAB_DEVICE, &body);
 }
 
 fn setup_r4_replay_pointer(f: &mut NotifyFixture) {
@@ -87,6 +134,30 @@ fn setup_r5_replay_keyboard(f: &mut NotifyFixture) {
     tree(f);
     select_core(f, B, FOCUS, KEY_PRESS);
     grab_key(f, A, ROOT, false, true);
+}
+
+fn setup_r5_replay_keyboard_continuation(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, FOCUS, KEY_PRESS);
+    select_core(f, B, FOCUS, KEY_PRESS);
+    grab_key(f, A, ROOT, false, true);
+}
+
+fn setup_r1_equal_key_xi1_queue(f: &mut NotifyFixture) {
+    tree(f);
+    register_physical_pointer(f);
+    select_xi1(
+        f,
+        A,
+        CHILD,
+        &[
+            xi1_pointer_class_for(DEVICEID_XTEST_POINTER, XI_DEVICE_BUTTON_PRESS_OFFSET),
+            xi1_pointer_class_for(PHYSICAL_DEVICE, XI_DEVICE_BUTTON_PRESS_OFFSET),
+        ],
+    );
+    grab_keyboard_modes(f, A, ROOT, false, 1, 0); // async pointer, sync keyboard
+    xi2_passive_button_grab(f, DEVICEID_XTEST_POINTER);
+    xi2_passive_button_grab(f, PHYSICAL_DEVICE);
 }
 
 fn setup_r6_queued_motion(f: &mut NotifyFixture) {
@@ -165,6 +236,76 @@ const XI1_POINTER_PRESS_STORED: Grab = Grab::Freeze {
     }),
 };
 
+const MASTER_KEY_PRESS_FROZEN: Grab = Grab::Freeze {
+    device: DEVICEID_MASTER_KEYBOARD,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostKeyTransition {
+        pressed: true,
+        keycode: KEYCODE,
+        master: true,
+        synthetic: false,
+    }),
+};
+
+const PHYSICAL_POINTER_PRESS_STORED: Grab = Grab::Freeze {
+    device: PHYSICAL_DEVICE,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostPointer {
+        kind: PointerEventKind::ButtonPress,
+        detail: 1,
+    }),
+};
+
+const R1_XTEST_PRESS_STORED: Grab = Grab::Freeze {
+    device: DEVICEID_XTEST_POINTER,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostPointer {
+        kind: PointerEventKind::ButtonPress,
+        detail: 1,
+    }),
+};
+
+const R1_XTEST_PASSIVE_GRAB: Grab = Grab::SlavePointer {
+    device: DEVICEID_XTEST_POINTER,
+    grab: PointerGrab {
+        owner: A,
+        window: ROOT,
+        implicit: false,
+        passive: true,
+        via_xi2: true,
+    },
+};
+
+const R1_PHYSICAL_PASSIVE_GRAB: Grab = Grab::SlavePointer {
+    device: PHYSICAL_DEVICE,
+    grab: PointerGrab {
+        owner: A,
+        window: ROOT,
+        implicit: false,
+        passive: true,
+        via_xi2: true,
+    },
+};
+
+const R1_XTEST_XI1_QUEUED: Grab = Grab::Queued {
+    device: DEVICEID_XTEST_POINTER,
+    held: Held::Xi1Routed {
+        evcode: crate::server::XI_FIRST_EVENT + XI_DEVICE_BUTTON_PRESS_OFFSET,
+        detail: 1,
+    },
+};
+
+const R1_PHYSICAL_XI1_QUEUED: Grab = Grab::Queued {
+    device: PHYSICAL_DEVICE,
+    held: Held::Xi1Routed {
+        evcode: crate::server::XI_FIRST_EVENT + XI_DEVICE_BUTTON_PRESS_OFFSET,
+        detail: 1,
+    },
+};
+
 const XI1_KEYBOARD_QUEUE: Grab = Grab::Freeze {
     device: DEVICEID_MASTER_KEYBOARD,
     state: Xi1SyncState::FrozenNoEvent,
@@ -224,6 +365,131 @@ const R5_REPLAY: Scenario = Scenario {
             (B, CORE_KEY_PRESS_CALL, FOCUS),
         ],
         grab: Some(&[]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const R5_PRESS: Scenario = Scenario {
+    setup: setup_r5_replay_keyboard,
+    steps: &[key_press(XTEST_MASTER_KEYBOARD)],
+    allow: Outcome {
+        frames: &[(A, Kind::Core, ROOT)],
+        calls: &[(A, CORE_KEY_PRESS_CALL, ROOT)],
+        grab: Some(&[
+            Grab::Keyboard {
+                owner: A,
+                window: ROOT,
+            },
+            MASTER_KEY_PRESS_FROZEN,
+        ]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const R5_CONTINUATION: Scenario = Scenario {
+    setup: setup_r5_replay_keyboard_continuation,
+    steps: &[
+        key_press(XTEST_MASTER_KEYBOARD),
+        Step::Request(allow_core_events::<5>, &[key_press(XTEST_MASTER_KEYBOARD)]),
+    ],
+    allow: Outcome {
+        frames: &[
+            (A, Kind::Core, ROOT),
+            (A, Kind::Core, FOCUS),
+            (B, Kind::Core, FOCUS),
+        ],
+        calls: &[
+            (A, CORE_KEY_PRESS_CALL, ROOT),
+            (A, CORE_KEY_PRESS_CALL, FOCUS),
+            (B, CORE_KEY_PRESS_CALL, FOCUS),
+        ],
+        grab: Some(&[]),
+        ..NOTHING
+    },
+    order: CallOrder::PerClient,
+};
+
+const R1_XI1_QUEUE: Scenario = Scenario {
+    setup: setup_r1_equal_key_xi1_queue,
+    steps: &[
+        button_press(XTEST_SLAVE_POINTER),
+        button_press(PHYSICAL_POINTER),
+    ],
+    allow: Outcome {
+        frames: &[
+            (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+            (A, Kind::Xi2(PHYSICAL_DEVICE), ROOT),
+        ],
+        calls: &[(A, CallKind::Xi2, ROOT), (A, CallKind::Xi2, ROOT)],
+        grab: Some(&[
+            Grab::Keyboard {
+                owner: A,
+                window: ROOT,
+            },
+            Grab::Detached {
+                device: DEVICEID_XTEST_POINTER,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            Grab::Detached {
+                device: PHYSICAL_DEVICE,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            R1_XTEST_PASSIVE_GRAB,
+            R1_PHYSICAL_PASSIVE_GRAB,
+            Grab::Freeze {
+                device: DEVICEID_MASTER_KEYBOARD,
+                state: Xi1SyncState::FrozenNoEvent,
+                other: None,
+                stored: None,
+            },
+            R1_XTEST_PRESS_STORED,
+            PHYSICAL_POINTER_PRESS_STORED,
+            R1_XTEST_XI1_QUEUED,
+            R1_PHYSICAL_XI1_QUEUED,
+        ]),
+        ..NOTHING
+    },
+    order: CallOrder::Total,
+};
+
+const R1_XI1_THAW: Scenario = Scenario {
+    setup: setup_r1_equal_key_xi1_queue,
+    steps: &[
+        button_press(XTEST_SLAVE_POINTER),
+        button_press(PHYSICAL_POINTER),
+        Step::Request(allow_core_events::<6>, &[]),
+    ],
+    allow: Outcome {
+        frames: &[
+            (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+            (A, Kind::Xi2(PHYSICAL_DEVICE), ROOT),
+            (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+            (A, Kind::Xi1(PHYSICAL_DEVICE), CHILD),
+        ],
+        calls: &[
+            (A, CallKind::Xi2, ROOT),
+            (A, CallKind::Xi2, ROOT),
+            (A, XI1_BUTTON_PRESS_CALL, CHILD),
+            (A, XI1_BUTTON_PRESS_CALL, CHILD),
+        ],
+        grab: Some(&[
+            Grab::Keyboard {
+                owner: A,
+                window: ROOT,
+            },
+            Grab::Detached {
+                device: DEVICEID_XTEST_POINTER,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            Grab::Detached {
+                device: PHYSICAL_DEVICE,
+                master: DEVICEID_MASTER_POINTER,
+            },
+            R1_XTEST_PASSIVE_GRAB,
+            R1_PHYSICAL_PASSIVE_GRAB,
+        ]),
         ..NOTHING
     },
     order: CallOrder::Total,
@@ -381,9 +647,88 @@ const R9_XI1_FREEZE: Scenario = Scenario {
 };
 
 const ROWS: &[InputRow] = &[
-    // Mutation: gate passive storage on a successful activating owner copy.
-    // Denying A@ROOT must still leave ReplayPointer able to deliver the press;
-    // Xorg 21.1.24 `dix/events.c:3833-3919` stores the activating event.
+    // Mutation: hoist ReceiveMemo out of `xi1_compute_freezes`' per-entry
+    // router call. The different devices have the same client/window/batch
+    // key, so thaw must still ask Receive once for each queued write.
+    InputRow {
+        name: "r1_equal_key_xi1_routed_entries_share_freeze_pass@queue",
+        scenario: &R1_XI1_QUEUE,
+        deny: &[],
+        denied: Outcome {
+            frames: &[
+                (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+                (A, Kind::Xi2(PHYSICAL_DEVICE), ROOT),
+            ],
+            calls: &[(A, CallKind::Xi2, ROOT), (A, CallKind::Xi2, ROOT)],
+            grab: Some(&[
+                Grab::Keyboard {
+                    owner: A,
+                    window: ROOT,
+                },
+                Grab::Detached {
+                    device: DEVICEID_XTEST_POINTER,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                Grab::Detached {
+                    device: PHYSICAL_DEVICE,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                R1_XTEST_PASSIVE_GRAB,
+                R1_PHYSICAL_PASSIVE_GRAB,
+                Grab::Freeze {
+                    device: DEVICEID_MASTER_KEYBOARD,
+                    state: Xi1SyncState::FrozenNoEvent,
+                    other: None,
+                    stored: None,
+                },
+                R1_XTEST_PRESS_STORED,
+                PHYSICAL_POINTER_PRESS_STORED,
+                R1_XTEST_XI1_QUEUED,
+                R1_PHYSICAL_XI1_QUEUED,
+            ]),
+            ..NOTHING
+        },
+    },
+    InputRow {
+        name: "r1_equal_key_xi1_routed_entries_share_freeze_pass",
+        scenario: &R1_XI1_THAW,
+        deny: &[],
+        denied: Outcome {
+            frames: &[
+                (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+                (A, Kind::Xi2(PHYSICAL_DEVICE), ROOT),
+                (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+                (A, Kind::Xi1(PHYSICAL_DEVICE), CHILD),
+            ],
+            calls: &[
+                (A, CallKind::Xi2, ROOT),
+                (A, CallKind::Xi2, ROOT),
+                (A, XI1_BUTTON_PRESS_CALL, CHILD),
+                (A, XI1_BUTTON_PRESS_CALL, CHILD),
+            ],
+            grab: Some(&[
+                Grab::Keyboard {
+                    owner: A,
+                    window: ROOT,
+                },
+                Grab::Detached {
+                    device: DEVICEID_XTEST_POINTER,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                Grab::Detached {
+                    device: PHYSICAL_DEVICE,
+                    master: DEVICEID_MASTER_POINTER,
+                },
+                R1_XTEST_PASSIVE_GRAB,
+                R1_PHYSICAL_PASSIVE_GRAB,
+            ]),
+            ..NOTHING
+        },
+    },
+    // Mutation: gate passive storage on the original activating write's
+    // Receive result. Denying A@ROOT must still leave ReplayPointer able to
+    // deliver the press; Xorg 21.1.24 `dix/events.c:3833-3919` stores it.
+    // Kill probe: `t3r1-r4-passive-store-gated-on-original-write-check`.
     InputRow {
         name: "r4_replay_pointer_rechecks_the_natural_target@press",
         scenario: &R4_PRESS,
@@ -442,8 +787,64 @@ const ROWS: &[InputRow] = &[
             ..NOTHING
         },
     },
-    // Mutation: skip Receive when replaying the held key. A denied focus copy
-    // must be dropped; Xorg 21.1.24 replays to focus at `dix/events.c:1360`.
+    // Mutation: gate activation storage on the original denied write. The
+    // checkpoint still requires A's active grab and stored transition, with
+    // no B call. Kill probe: `t3r1-r5-key-store-gated-on-activation-check`.
+    InputRow {
+        name: "r5_replay_keyboard_rechecks_the_focus@press",
+        scenario: &R5_PRESS,
+        deny: &[(A, CORE_KEY_PRESS_CALL, ROOT)],
+        denied: Outcome {
+            calls: &[(A, CORE_KEY_PRESS_CALL, ROOT)],
+            grab: Some(&[
+                Grab::Keyboard {
+                    owner: A,
+                    window: ROOT,
+                },
+                MASTER_KEY_PRESS_FROZEN,
+            ]),
+            ..NOTHING
+        },
+    },
+    // Mutation: gate the stored activating transition on its original
+    // Receive result. ReplayKeyboard must still hand a denied A copy to B.
+    // Kill probe: `t3r1-r5-key-store-gated-on-activation-check`.
+    InputRow {
+        name: "r5_replay_keyboard_rechecks_the_focus_denied_activation",
+        scenario: &R5_REPLAY,
+        deny: &[(A, CORE_KEY_PRESS_CALL, ROOT)],
+        denied: Outcome {
+            frames: &[(B, Kind::Core, FOCUS)],
+            calls: &[
+                (A, CORE_KEY_PRESS_CALL, ROOT),
+                (B, CORE_KEY_PRESS_CALL, FOCUS),
+            ],
+            grab: Some(&[]),
+            ..NOTHING
+        },
+    },
+    // Mutation: a denied selector at the focused window vetoes another
+    // client's allowed copy. Kill probe: `t3r1-r5-key-denial-does-not-veto`.
+    InputRow {
+        name: "r5_replay_keyboard_rechecks_the_focus_denied_selector_continues",
+        scenario: &R5_CONTINUATION,
+        deny: &[
+            (A, CORE_KEY_PRESS_CALL, ROOT),
+            (B, CORE_KEY_PRESS_CALL, FOCUS),
+        ],
+        denied: Outcome {
+            frames: &[(A, Kind::Core, FOCUS)],
+            calls: &[
+                (A, CORE_KEY_PRESS_CALL, ROOT),
+                (A, CORE_KEY_PRESS_CALL, FOCUS),
+                (B, CORE_KEY_PRESS_CALL, FOCUS),
+            ],
+            grab: Some(&[]),
+            ..NOTHING
+        },
+    },
+    // Mutation: skip Receive for the replayed key's focus write. A denied
+    // focus copy must be dropped; Xorg 21.1.24 replays to focus at `dix/events.c:1360`.
     InputRow {
         name: "r5_replay_keyboard_rechecks_the_focus",
         scenario: &R5_REPLAY,
@@ -477,9 +878,10 @@ const ROWS: &[InputRow] = &[
             ..NOTHING
         },
     },
-    // Mutation: omit Receive while `state.playing_sync_events` in the thawed
-    // pointer write. The denied natural owner copy must fall back to a fresh
-    // grab-window check, per Xorg 21.1.24 `dix/events.c:4388-4398`.
+    // Mutation: bypass `fanout::receive_allows` while
+    // `state.playing_sync_events` in the thawed pointer write. The denied
+    // natural owner copy must fall back to a fresh grab-window check, per
+    // Xorg 21.1.24 `dix/events.c:4388-4398`.
     InputRow {
         name: "r6_thawed_queued_motion_is_checked_at_its_write",
         scenario: &R6_THAW,
@@ -572,9 +974,10 @@ const ROWS: &[InputRow] = &[
             ..NOTHING
         },
     },
-    // Mutation: make XI1 activation store the event only when the owner copy
-    // is allowed. A denied activation still stores it for ReplayThisDevice;
+    // Mutation: gate XI1 activation storage on the original write's Receive
+    // result. A denied activation still stores it for ReplayThisDevice;
     // Xorg 21.1.24 `dix/events.c:3833-3919` keeps activation independent.
+    // Kill probe: `t3r1-r8-xi1-store-gated-on-original-write-check`.
     InputRow {
         name: "r8_denied_xi1_activating_write_still_replays",
         scenario: &R8_REPLAY,
