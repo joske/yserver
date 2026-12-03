@@ -1074,8 +1074,17 @@ impl RenderEngine {
         //      paths see the union eagerly; close-on-failure rolls
         //      damage back via the layout-overlay-rollback that
         //      `close_open_frame` performs on the touched set.
+        //      The damage is what the draw can touch: each rect within the
+        //      same bounds-clamped scissors the emit uses (`None` = no
+        //      picture clip, `Some([])` = paints nothing), as Xorg trims
+        //      Composite damage to the destination's composite clip
+        //      (miext/damage `damageComposite`). A root-sized Composite
+        //      under a small clip, as xrender compositors paint each frame,
+        //      must not damage the whole screen.
         let mut stats = stats;
         stats.recorded_draws = u32::try_from(rects.len()).unwrap_or(u32::MAX);
+        let scissors =
+            super::emit::build_render_clip_scissors_to(clip_rects, dst.bounds_in(dst_extent));
         for cr in rects {
             #[allow(clippy::cast_possible_wrap)]
             let rect = vk::Rect2D {
@@ -1088,7 +1097,12 @@ impl RenderEngine {
                     height: cr.height,
                 },
             };
-            store.damage(dst_id, clamp_rect_to(rect, dst.bounds_in(dst_extent)));
+            for scissor in &scissors {
+                let piece = clamp_rect_to(rect, *scissor);
+                if piece.extent.width > 0 && piece.extent.height > 0 {
+                    store.damage(dst_id, piece);
+                }
+            }
         }
 
         Ok(stats)

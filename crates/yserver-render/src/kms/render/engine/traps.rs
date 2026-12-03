@@ -492,7 +492,9 @@ impl RenderEngine {
             store.touch_render_fence(src_id, frame_ticket.clone());
         }
 
-        // Damage bookkeeping (coarse, matches legacy shape).
+        // Damage bookkeeping: the render rect (the primitives' bbox, or the
+        // whole destination for an unbounded operator) within the clip
+        // scissors the draw uses, as for Composite.
         let dmg = vk::Rect2D {
             offset: vk::Offset2D {
                 x: render_dst_x,
@@ -503,7 +505,13 @@ impl RenderEngine {
                 height: render_h,
             },
         };
-        store.damage(dst_id, clamp_rect_to(dmg, dst_bounds));
+        let dmg = clamp_rect_to(dmg, dst_bounds);
+        for scissor in &clip_scissors {
+            let piece = clamp_rect_to(dmg, *scissor);
+            if piece.extent.width > 0 && piece.extent.height > 0 {
+                store.damage(dst_id, piece);
+            }
+        }
         stats.recorded_draws = u32::try_from(clip_scissors.len()).unwrap_or(u32::MAX);
         stats.used_dst_readback = needs_dst_readback;
 

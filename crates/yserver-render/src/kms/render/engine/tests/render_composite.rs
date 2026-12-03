@@ -1922,3 +1922,96 @@ fn trap_composite_src_origin_honours_xsrc_ysrc() {
     // hardcoded 0 was wrong for every nonzero xSrc/ySrc.
     assert_ne!(trap_composite_src_origin_axis(25, 18, true), 0);
 }
+
+/// A Composite's scene damage is what the draw can touch: the request rects
+/// within the destination's picture clip, as Xorg trims Composite damage to
+/// the composite clip. xrender compositors issue a root-sized Composite under
+/// a small clip every frame; damaging the request rect repainted every output
+/// in full (#388). An empty clip paints nothing and damages nothing.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn render_composite_damage_is_clipped_to_the_picture_clip() {
+    let Some(mut gpu) = live_gpu() else {
+        eprintln!("no Vk — skipping");
+        return;
+    };
+    let mut store = DrawableStore::new();
+    let mut engine = RenderEngine::new(&gpu).expect("engine");
+    let dst = alloc_filled_pixmap(
+        &mut gpu,
+        &mut store,
+        &mut engine,
+        0x1,
+        64,
+        16,
+        [0.0, 0.0, 1.0, 1.0],
+    );
+    // Participating only from here, so the pre-fill left no damage.
+    store.set_scene_participating(dst, true);
+    let damage = |store: &DrawableStore| {
+        let d = store.get(dst).expect("dst");
+        (
+            d.presentation_damage.rects().to_vec(),
+            d.presentation_damage_epoch,
+        )
+    };
+    assert!(damage(&store).0.is_empty(), "no damage before the paint");
+
+    let composite = |engine: &mut RenderEngine,
+                     store: &mut DrawableStore,
+                     gpu: &mut GpuCore,
+                     clip: Option<&[Rectangle16]>| {
+        engine
+            .render_composite(
+                store,
+                gpu,
+                1, // Src
+                ResolvedSource::Solid([1.0, 0.0, 0.0, 1.0]),
+                ResolvedSource::None,
+                Dst::server_internal(dst),
+                &[full_rect(64, 16)],
+                clip,
+                Repeat::None,
+                Repeat::None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                0,
+            )
+            .expect("render_composite");
+    };
+
+    let rect = |x: i32, y: i32, width: u32, height: u32| vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D { width, height },
+    };
+    let clip = [
+        Rectangle16 {
+            x: 2,
+            y: 3,
+            width: 5,
+            height: 4,
+        },
+        Rectangle16 {
+            x: 40,
+            y: 8,
+            width: 6,
+            height: 2,
+        },
+    ];
+    composite(&mut engine, &mut store, &mut gpu, Some(&clip));
+    let (mut rects, epoch) = damage(&store);
+    rects.sort_by_key(|r| (r.offset.x, r.offset.y));
+    assert_eq!(
+        rects,
+        vec![rect(2, 3, 5, 4), rect(40, 8, 6, 2)],
+        "damage is the picture clip, not the request rect"
+    );
+
+    composite(&mut engine, &mut store, &mut gpu, Some(&[]));
+    assert_eq!(damage(&store).1, epoch, "an empty clip damages nothing");
+
+    engine.drain_all(&mut gpu);
+}
