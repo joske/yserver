@@ -262,8 +262,10 @@ pub(super) fn structure_wake_for(dirty: bool, outputs: &[OutputSceneState], idx:
 }
 
 /// Hand the content damage output `from` just composed to every other output
-/// that has not composed it, as structure damage. Returns whether any output
-/// took some.
+/// that has not composed it, as structure damage. `tick` calls it after every
+/// output had its turn, so it does not raise the structure wake: the damage
+/// itself schedules the outputs that took some (`walk_needed`'s
+/// `pending_structure`, `owes_repaint`).
 ///
 /// `from`'s retire acks the drawable's damage in the store, which is global:
 /// an output that was flip-pending when the paint landed, and walks only after
@@ -275,11 +277,10 @@ pub(super) fn fan_out_carried_damage(
     inner: &mut SceneCompositorInner,
     from: usize,
     carried: &[CarriedDamage],
-) -> bool {
-    let mut took = false;
+) {
     for (idx, o) in inner.outputs.iter_mut().enumerate() {
         if idx != from {
-            took |= fan_out_to_output(
+            fan_out_to_output(
                 o.output_origin,
                 o.output_extent,
                 &o.last_pieces,
@@ -289,7 +290,6 @@ pub(super) fn fan_out_carried_damage(
             );
         }
     }
-    took
 }
 
 /// One output's share of [`fan_out_carried_damage`].

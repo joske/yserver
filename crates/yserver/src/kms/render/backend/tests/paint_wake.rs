@@ -339,37 +339,48 @@ fn retire_pending_flips(
 ) -> bool {
     let mut any = false;
     for idx in 0..f.events.backend.platform.outputs.len() {
-        let device_fd = f.kms_fd(idx);
-        let crtc = f.events.backend.platform.outputs[idx].output.crtc;
-        loop {
-            let next = f.events.recorders[&device_fd]
-                .records()
-                .into_iter()
-                .filter_map(|record| {
-                    let id = super::commit_identity::support::accepted_event_id(&record)?;
-                    (record.device_fd == device_fd
-                        && record.events.iter().any(|event| event.crtc == crtc)
-                        && !delivered.contains(&id))
-                    .then_some(id)
-                })
-                .next();
-            let Some(id) = next else {
-                break;
-            };
-            *frame += 1;
-            f.events.queue_commit_completion(
-                device_fd,
-                crtc,
-                id,
-                *frame,
-                std::time::Duration::from_micros(u64::from(*frame)),
-            );
-            Backend::on_page_flip_ready(&mut f.events.backend, &mut f.events.state, device_fd);
-            delivered.insert(id);
-            any = true;
-        }
+        any |= retire_output_flips(f, idx, delivered, frame);
     }
     any
+}
+
+/// `retire_pending_flips` for output `idx` only.
+fn retire_output_flips(
+    f: &mut RecordingSceneFixture,
+    idx: usize,
+    delivered: &mut std::collections::HashSet<u64>,
+    frame: &mut u32,
+) -> bool {
+    let device_fd = f.kms_fd(idx);
+    let crtc = f.events.backend.platform.outputs[idx].output.crtc;
+    let mut any = false;
+    loop {
+        let next = f.events.recorders[&device_fd]
+            .records()
+            .into_iter()
+            .filter_map(|record| {
+                let id = super::commit_identity::support::accepted_event_id(&record)?;
+                (record.device_fd == device_fd
+                    && record.events.iter().any(|event| event.crtc == crtc)
+                    && !delivered.contains(&id))
+                .then_some(id)
+            })
+            .next();
+        let Some(id) = next else {
+            return any;
+        };
+        *frame += 1;
+        f.events.queue_commit_completion(
+            device_fd,
+            crtc,
+            id,
+            *frame,
+            std::time::Duration::from_micros(u64::from(*frame)),
+        );
+        Backend::on_page_flip_ready(&mut f.events.backend, &mut f.events.state, device_fd);
+        delivered.insert(id);
+        any = true;
+    }
 }
 
 /// Tick and retire flips until a tick builds nothing, no flip is pending and no
@@ -890,5 +901,83 @@ fn structure_wake_is_consumed_per_output() {
         [0, 1],
         "a new change wakes output 1 again"
     );
+    settle_clean(&mut f);
+}
+
+/// A paint into S that lands on both outputs, as a desktop-wide compositor
+/// overlay or wallpaper does. Both outputs compose it in one tick, so neither
+/// owes the other anything: no structure wake survives the tick and nothing
+/// builds after the flips retire (#388: every presentation tick used to wake
+/// every output for a second, empty build).
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn carried_damage_composed_everywhere_leaves_no_wake() {
+    let Some(mut f) = two_output_paint_fixture() else {
+        return;
+    };
+    assert_no_flip_pending(&f);
+    // S is at x=700..900; 70..134 in S is 770..834 on root, across x=800.
+    copy_area_at(&mut f, PIXMAP, S, GC_S, 70, 0, 64, 64);
+    assert_eq!(builds_per_output(&mut f, tick), [1, 1]);
+    assert_eq!(
+        [0, 1].map(|i| f.events.backend.scene.has_pending_page_flip(i)),
+        [true, true],
+        "both outputs composed the paint"
+    );
+    assert!(
+        !f.events.backend.scene.scene_structure_dirty,
+        "no output owes the other a structure build"
+    );
+    let mut delivered = std::collections::HashSet::new();
+    assert!(retire_pending_flips(&mut f, &mut delivered, &mut 1_000));
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 0],
+        "nothing builds after the flips retire"
+    );
+    settle_clean(&mut f);
+}
+
+/// The case the fan-out exists for: output 1 is waiting for its flip while
+/// output 0 composes a paint that also lands on output 1, and output 0's
+/// retire acks that paint in the store. Output 1 still composes it once its
+/// own flip retires.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn carried_damage_reaches_an_output_that_was_flip_pending() {
+    let Some(mut f) = two_output_paint_fixture() else {
+        return;
+    };
+    let flips =
+        |f: &RecordingSceneFixture| [0, 1].map(|i| f.events.backend.scene.has_pending_page_flip(i));
+    let mut delivered = std::collections::HashSet::new();
+    let mut frame = 1_000;
+    copy_area_at(&mut f, PIXMAP, R, GC_R, 0, 0, 50, 50);
+    assert_eq!(builds_per_output(&mut f, tick), [0, 1]);
+    assert_eq!(flips(&f), [false, true], "output 1 waits for its flip");
+
+    copy_area_at(&mut f, PIXMAP, S, GC_S, 70, 0, 64, 64);
+    assert_eq!(builds_per_output(&mut f, tick), [1, 0]);
+    assert_eq!(flips(&f), [true, true]);
+    assert!(retire_output_flips(&mut f, 0, &mut delivered, &mut frame));
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 0],
+        "output 0 has nothing left; output 1 still waits"
+    );
+
+    assert!(retire_output_flips(&mut f, 1, &mut delivered, &mut frame));
+    let pending_structure = build_cause(&f, 1, WalkCause::PendingStructure);
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 1],
+        "output 1 builds for the damage it missed"
+    );
+    assert_eq!(
+        build_cause(&f, 1, WalkCause::PendingStructure),
+        pending_structure + 1,
+        "the store no longer holds the paint; only the fanned-out damage brings it"
+    );
+    assert_eq!(flips(&f), [false, true], "and composes it");
     settle_clean(&mut f);
 }

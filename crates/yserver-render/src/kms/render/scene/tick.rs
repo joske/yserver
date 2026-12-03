@@ -249,7 +249,6 @@ impl SceneCompositor {
             "scene output skip mask must stay in lockstep with outputs",
         );
         let mut composed = Vec::new();
-        let mut carried_out = false;
         // Idle free-run fix (cut 2b): union of sampled sources drawn
         // across all outputs, and whether every output actually walked
         // `build_scene`. Only reconcile `offscreen_no_draw` when all
@@ -268,14 +267,15 @@ impl SceneCompositor {
         // re-classified Hidden ~1000×/s (silence/MATE, 2026-09-04).
         let mut walked_outputs: Vec<bool> = vec![false; inner.outputs.len()];
         let mut carried = Vec::new();
+        // Each composed output's carried damage, fanned out after the loop.
+        let mut carried_by_output: Vec<(usize, Vec<CarriedDamage>)> = Vec::new();
         if let Err(e) = ensure_intermediates(inner, input.outputs) {
             log::warn!("render scene tick: transform intermediate allocation failed: {e}");
         }
         if damage_audit_enabled() {
             emit_damage_audit_heartbeat(inner);
         }
-        // Each output's structure wake, read once: a wake raised by this
-        // tick's fan-out below is for the next one.
+        // Each output's structure wake, read once per tick.
         let structure_wakes: Vec<bool> = (0..inner.outputs.len())
             .map(|i| structure_wake_for(*scene_structure_dirty, &inner.outputs, i))
             .collect();
@@ -341,9 +341,7 @@ impl SceneCompositor {
                     }
                     if outcome == TickOutcome::Composed {
                         composed.push(output_idx);
-                        // The other outputs' damage is handed over as
-                        // structure damage; keep the scheduler awake for it.
-                        carried_out |= fan_out_carried_damage(inner, output_idx, &carried);
+                        carried_by_output.push((output_idx, std::mem::take(&mut carried)));
                     }
                     walked_outputs[output_idx] = outcome.walked();
                 }
@@ -386,13 +384,13 @@ impl SceneCompositor {
                 }
             }
         }
-        if carried_out {
-            // Raise, not just keep: this tick may have run on presentation
-            // damage alone, which the composing output's retire acks.
-            for o in &mut inner.outputs {
-                o.structure_wake = true;
-            }
-            *cursor_only_wake = false;
+        // Fan out after every output had its turn, so an output that composed
+        // the same epoch this tick takes nothing. One that did not (flip or
+        // cursor commit pending) keeps the damage as its own structure damage,
+        // which schedules it through `owes_repaint` and `pending_structure`
+        // without waking the other outputs.
+        for (from, carried) in &carried_by_output {
+            fan_out_carried_damage(inner, *from, carried);
         }
         // Outputs that skipped before building (flip or cursor commit pending,
         // retry deadline, direct scanout) or failed keep their wake.
@@ -547,9 +545,9 @@ pub(super) fn skip_for_empty_damage(damage_empty: bool, first_frame: bool, owed:
 /// - `owed` — the per-BO damage model still owes a repaint (`invalidate`,
 ///   a frame that never reached the screen).
 /// - `pending_structure` — this output already holds rect-precise structure
-///   damage or a failed-submit repaint. Both setters also raise
-///   `structure_dirty`; listed separately so the predicate does not depend on
-///   that coupling.
+///   damage or a failed-submit repaint. The carried-damage fan-out
+///   (`fan_out_carried_damage`) raises nothing else, so for an output that
+///   missed another output's compose this input alone schedules the walk.
 /// - `audit_armed` — the damage audit uses the empty-damage path for its idle
 ///   re-compare and must keep walking.
 ///
