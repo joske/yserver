@@ -299,47 +299,35 @@ const A_GRABS_SLAVE: &[Grab] = &[
 ];
 
 /// The grab facts of an active core keyboard grab by A on the root.
-const A_GRABS_ROOT: &[Grab] = &[Grab::Keyboard {
-    owner: A,
-    window: ROOT,
-}];
-
-/// A press delivered by an allow-all policy to A at CHILD by a core selection.
-const A_AT_CHILD: Outcome = Outcome {
-    frames: &[(A, Kind::Core, CHILD)],
-    calls: &[(A, CallKind::Core, CHILD)],
-    ..NOTHING
-};
+const A_GRABS_ROOT: &[Grab] = &[A_ROOT_KEYBOARD_GRAB];
 
 const K1_SCENARIO: Scenario = Scenario {
     setup: setup_k1,
     steps: &[PRESS],
-    allow: A_AT_CHILD,
+    allow: A_CORE_CHILD,
     order: CallOrder::Total,
 };
 
 const K3_SCENARIO: Scenario = Scenario {
     setup: setup_k3,
     steps: &[PRESS],
-    allow: Outcome {
-        frames: &[(A, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), CHILD)],
-        calls: &[(A, CallKind::Xi2, CHILD)],
-        ..NOTHING
-    },
+    allow: frames_and_calls(
+        &[(A, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), CHILD)],
+        &[(A, CallKind::Xi2, CHILD)],
+    ),
     order: CallOrder::Total,
 };
 
 const K4_SCENARIO: Scenario = Scenario {
     setup: setup_k4,
     steps: &[XTEST_PRESS],
-    allow: Outcome {
-        frames: &[
+    allow: frames_and_calls(
+        &[
             (A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD),
             (A, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), CHILD),
         ],
-        calls: &[(A, CallKind::Xi2, CHILD)],
-        ..NOTHING
-    },
+        &[(A, CallKind::Xi2, CHILD)],
+    ),
     order: CallOrder::Total,
 };
 
@@ -362,11 +350,10 @@ const K5_DETECTABLE_SCENARIO: Scenario = Scenario {
 const K5B_SCENARIO: Scenario = Scenario {
     setup: setup_k5b,
     steps: &[SLAVE_PRESS],
-    allow: Outcome {
-        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD)],
-        calls: &[(A, CallKind::Xi2, CHILD)],
-        ..NOTHING
-    },
+    allow: frames_and_calls(
+        &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD)],
+        &[(A, CallKind::Xi2, CHILD)],
+    ),
     order: CallOrder::Total,
 };
 
@@ -380,23 +367,23 @@ const K5B_MASTER_SCENARIO: Scenario = Scenario {
 const K5C_GRAB_SCENARIO: Scenario = Scenario {
     setup: setup_k5c_grab,
     steps: &[SLAVE_PRESS],
-    allow: Outcome {
-        grab: Some(A_GRABS_SLAVE),
-        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
-        calls: &[(A, CallKind::Xi2, FOCUS)],
-        ..NOTHING
-    },
+    allow: with_grab(
+        frames_and_calls(
+            &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+            &[(A, CallKind::Xi2, FOCUS)],
+        ),
+        A_GRABS_SLAVE,
+    ),
     order: CallOrder::Total,
 };
 
 const K5C_FOCUS_SCENARIO: Scenario = Scenario {
     setup: setup_k5c_focus,
     steps: &[SLAVE_PRESS],
-    allow: Outcome {
-        frames: &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD)],
-        calls: &[(A, CallKind::Xi2, CHILD)],
-        ..NOTHING
-    },
+    allow: frames_and_calls(
+        &[(A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD)],
+        &[(A, CallKind::Xi2, CHILD)],
+    ),
     order: CallOrder::Total,
 };
 
@@ -405,7 +392,7 @@ const K7_SCENARIO: Scenario = Scenario {
     steps: &[PRESS],
     allow: Outcome {
         grab: Some(A_GRABS_ROOT),
-        ..A_AT_CHILD
+        ..A_CORE_CHILD
     },
     order: CallOrder::Total,
 };
@@ -415,7 +402,7 @@ const K8_SCENARIO: Scenario = Scenario {
     steps: &[PRESS],
     allow: Outcome {
         grab: Some(A_GRABS_ROOT),
-        ..A_AT_CHILD
+        ..A_CORE_CHILD
     },
     order: CallOrder::PerClient,
 };
@@ -423,29 +410,22 @@ const K8_SCENARIO: Scenario = Scenario {
 const K10_SCENARIO: Scenario = Scenario {
     setup: setup_k10,
     steps: &[SYNTH_RELEASE],
-    allow: Outcome {
-        frames: &[(A, Kind::Core, ROOT)],
-        calls: &[(A, CallKind::Core, ROOT)],
-        grab: Some(A_GRABS_ROOT),
-        ..NOTHING
-    },
+    allow: with_grab(
+        frames_and_calls(&[(A, Kind::Core, ROOT)], &[(A, CallKind::Core, ROOT)]),
+        A_GRABS_ROOT,
+    ),
     order: CallOrder::Total,
 };
 
-const A_ROOT_COPY: Outcome = Outcome {
-    frames: &[(A, Kind::Core, ROOT)],
-    calls: &[(A, CallKind::Core, ROOT)],
-    grab: Some(A_GRABS_ROOT),
-    ..NOTHING
-};
+const A_ROOT_COPY: Outcome = with_grab(
+    frames_and_calls(&[(A, Kind::Core, ROOT)], &[(A, CallKind::Core, ROOT)]),
+    A_GRABS_ROOT,
+);
 
 /// A holds the activating sync grab: the press freezes the master keyboard
 /// with the press stored.
 const K12_GRABS: &[Grab] = &[
-    Grab::Keyboard {
-        owner: A,
-        window: ROOT,
-    },
+    A_ROOT_KEYBOARD_GRAB,
     Grab::Freeze {
         device: DEVICEID_MASTER_KEYBOARD,
         state: Xi1SyncState::FrozenWithEvent,
@@ -462,19 +442,18 @@ const K12_GRABS: &[Grab] = &[
 const K13_RAW_SCENARIO: Scenario = Scenario {
     setup: setup_k13_raw,
     steps: &[XTEST_RAW_PRESS],
-    allow: Outcome {
-        frames: &[
+    allow: frames_and_calls(
+        &[
             (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
             (B, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
             (SEND_CLIENT, Kind::Raw(DEVICEID_XTEST_KEYBOARD), ROOT),
         ],
-        calls: &[
+        &[
             (SEND_CLIENT, CallKind::Raw, ROOT),
             (A, CallKind::Raw, ROOT),
             (B, CallKind::Raw, ROOT),
         ],
-        ..NOTHING
-    },
+    ),
     order: CallOrder::PerClient,
 };
 
@@ -485,15 +464,16 @@ const K14_GRABS: &[Grab] = &[Grab::Keyboard {
     owner: A,
     window: CHILD,
 }];
-const K14_ALLOW: Outcome = Outcome {
-    frames: &[
-        (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
-        (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
-    ],
-    calls: &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
-    grab: Some(K14_GRABS),
-    ..NOTHING
-};
+const K14_ALLOW: Outcome = with_grab(
+    frames_and_calls(
+        &[
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+            (A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT),
+        ],
+        &[(A, CallKind::Raw, ROOT), (A, CallKind::Raw, ROOT)],
+    ),
+    K14_GRABS,
+);
 
 // ---- rows ----------------------------------------------------------------
 
@@ -502,57 +482,58 @@ const ROWS: &[InputRow] = &[
         name: "k1_denied_pointer_window_selector_advances_the_focus_walk",
         scenario: &K1_SCENARIO,
         deny: &[(A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(B, Kind::Core, FOCUS)],
-            moved: &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
-            calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Core, FOCUS)],
+                &[(A, CallKind::Core, CHILD), (B, CallKind::Core, FOCUS)],
+            ),
+            &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     InputRow {
         name: "k2_one_allowed_selector_stops_the_walk",
         scenario: &Scenario {
             setup: setup_k2,
             steps: &[PRESS],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, CHILD), (B, Kind::Core, CHILD)],
-                calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
-                ..NOTHING
-            },
+            allow: frames_and_calls(
+                &[(A, Kind::Core, CHILD), (B, Kind::Core, CHILD)],
+                &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
+            ),
             order: CallOrder::PerClient,
         },
         deny: &[(A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(B, Kind::Core, CHILD)],
-            calls: &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
-            ..NOTHING
-        },
+        denied: frames_and_calls(
+            &[(B, Kind::Core, CHILD)],
+            &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
+        ),
     },
     InputRow {
         name: "k3_denied_xi2_copy_reopens_core_for_that_client",
         scenario: &K3_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, CHILD)],
-            moved: &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
-            calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, CHILD)],
+                &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+            ),
+            &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
+        ),
     },
     InputRow {
         name: "k3_both_denied_walks_on_to_the_focus",
         scenario: &K3_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(B, Kind::Core, FOCUS)],
-            moved: &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
-            calls: &[
-                (A, CallKind::Xi2, CHILD),
-                (A, CallKind::Core, CHILD),
-                (B, CallKind::Core, FOCUS),
-            ],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Core, FOCUS)],
+                &[
+                    (A, CallKind::Xi2, CHILD),
+                    (A, CallKind::Core, CHILD),
+                    (B, CallKind::Core, FOCUS),
+                ],
+            ),
+            &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     // The XI2 forms of one key share one check. With that check allowed the
     // denial list is empty, so the allowed row is this scenario's allow run.
@@ -560,12 +541,13 @@ const ROWS: &[InputRow] = &[
         name: "k4_xi2_forms_share_one_check_denied_reopens_core",
         scenario: &K4_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, CHILD)],
-            moved: &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
-            calls: &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, CHILD)],
+                &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+            ),
+            &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
+        ),
     },
     InputRow {
         name: "k5_suppressed_xi2_release_stops_without_a_check",
@@ -583,10 +565,7 @@ const ROWS: &[InputRow] = &[
         name: "k5b_form_excluded_by_the_include_flags_still_stops",
         scenario: &K5B_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, CHILD)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Xi2, CHILD)]),
     },
     InputRow {
         name: "k5b_excluded_master_form_still_stops",
@@ -598,100 +577,96 @@ const ROWS: &[InputRow] = &[
         name: "k5c_slave_grab_write_is_checked",
         scenario: &K5C_GRAB_SCENARIO,
         deny: &[(A, CallKind::Xi2, FOCUS)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, FOCUS)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Xi2, FOCUS)]),
     },
     InputRow {
         name: "k5c_slave_focus_path_is_checked",
         scenario: &K5C_FOCUS_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Xi2, CHILD)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Xi2, CHILD)]),
     },
     InputRow {
         name: "k6_all_denied_lands_on_focus_with_a_stopping_focus_selector",
         scenario: &Scenario {
             setup: setup_k6a,
             steps: &[PRESS],
-            allow: A_AT_CHILD,
+            allow: A_CORE_CHILD,
             order: CallOrder::PerClient,
         },
         deny: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
-        denied: Outcome {
-            frames: &[(B, Kind::Core, FOCUS)],
-            moved: &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
-            calls: &[
-                (A, CallKind::Core, CHILD),
-                (A, CallKind::Core, FOCUS),
-                (B, CallKind::Core, FOCUS),
-            ],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Core, FOCUS)],
+                &[
+                    (A, CallKind::Core, CHILD),
+                    (A, CallKind::Core, FOCUS),
+                    (B, CallKind::Core, FOCUS),
+                ],
+            ),
+            &[moved(B, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     InputRow {
         name: "k6_only_selector_denied_lands_on_focus_and_writes_nothing",
         scenario: &Scenario {
             setup: setup_k6b,
             steps: &[PRESS],
-            allow: A_AT_CHILD,
+            allow: A_CORE_CHILD,
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)]),
     },
     InputRow {
         name: "k7_denied_owner_copy_continues_the_natural_walk",
         scenario: &K7_SCENARIO,
         deny: &[(A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, FOCUS)],
-            moved: &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
-            calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, FOCUS)],
+                &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            ),
+            &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     InputRow {
         name: "k8_denied_owner_with_allowed_foreign_falls_back",
         scenario: &K8_SCENARIO,
         deny: &[(A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, ROOT)],
-            moved: &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
-            calls: &[
-                (A, CallKind::Core, CHILD),
-                (B, CallKind::Core, CHILD),
-                (A, CallKind::Core, ROOT),
-            ],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, ROOT)],
+                &[
+                    (A, CallKind::Core, CHILD),
+                    (B, CallKind::Core, CHILD),
+                    (A, CallKind::Core, ROOT),
+                ],
+            ),
+            &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
+        ),
     },
     InputRow {
         name: "k9_denied_foreign_selector_does_not_reject",
         scenario: &Scenario {
             setup: setup_k9,
             steps: &[PRESS],
-            allow: Outcome {
-                frames: &[(A, Kind::Core, ROOT)],
-                calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
-                grab: Some(A_GRABS_ROOT),
-                ..NOTHING
-            },
+            allow: with_grab(
+                frames_and_calls(
+                    &[(A, Kind::Core, ROOT)],
+                    &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
+                ),
+                A_GRABS_ROOT,
+            ),
             order: CallOrder::Total,
         },
         deny: &[(B, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, FOCUS)],
-            moved: &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
-            calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, FOCUS)],
+                &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            ),
+            &[moved(A, Kind::Core, FOCUS, CHILD, (20, 20))],
+        ),
     },
     // A and B both select on CHILD and B is denied. A qualifies first, so the
     // walk stops at CHILD and no check is made for B.
@@ -708,22 +683,23 @@ const ROWS: &[InputRow] = &[
             steps: &[PRESS],
             allow: Outcome {
                 grab: Some(A_GRABS_ROOT),
-                ..A_AT_CHILD
+                ..A_CORE_CHILD
             },
             order: CallOrder::PerClient,
         },
         deny: &[(A, CallKind::Core, CHILD)],
-        denied: Outcome {
-            frames: &[(A, Kind::Core, ROOT)],
-            moved: &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
-            calls: &[
-                (A, CallKind::Core, CHILD),
-                (B, CallKind::Core, CHILD),
-                (SEND_CLIENT, CallKind::Core, CHILD),
-                (A, CallKind::Core, ROOT),
-            ],
-            ..NOTHING
-        },
+        denied: with_moved(
+            frames_and_calls(
+                &[(A, Kind::Core, ROOT)],
+                &[
+                    (A, CallKind::Core, CHILD),
+                    (B, CallKind::Core, CHILD),
+                    (SEND_CLIENT, CallKind::Core, CHILD),
+                    (A, CallKind::Core, ROOT),
+                ],
+            ),
+            &[moved(A, Kind::Core, ROOT, FOCUS, (120, 120))],
+        ),
     },
     InputRow {
         name: "k10_suppressed_foreign_selector_still_rejects",
@@ -742,10 +718,7 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Core, ROOT)]),
     },
     // The activating press is denied to A: the grab still activates and
     // freezes with the press stored.
@@ -761,10 +734,7 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Core, ROOT)],
-        denied: Outcome {
-            calls: &[(A, CallKind::Core, ROOT)],
-            ..NOTHING
-        },
+        denied: calls_only(&[(A, CallKind::Core, ROOT)]),
     },
     // A holds the slave keyboard's exact XI2 grab on FOCUS (owner_events
     // false): the synthetic XI2 release is suppressed in the grab's protocol.
@@ -846,15 +816,14 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Raw, ROOT)],
-        denied: Outcome {
-            frames: &[(A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT)],
-            calls: &[
+        denied: frames_and_calls(
+            &[(A, Kind::Raw(DEVICEID_MASTER_KEYBOARD), ROOT)],
+            &[
                 (A, CallKind::Raw, ROOT),
                 (A, CallKind::Raw, CHILD),
                 (A, CallKind::Raw, ROOT),
             ],
-            ..NOTHING
-        },
+        ),
     },
     // Without RawKeyPress in the grab mask nothing falls back, so the owner
     // gets no copy when its root copy is denied.
@@ -867,10 +836,7 @@ const ROWS: &[InputRow] = &[
             order: CallOrder::Total,
         },
         deny: &[(A, CallKind::Raw, ROOT)],
-        denied: Outcome {
-            calls: K14_ALLOW.calls,
-            ..NOTHING
-        },
+        denied: calls_only(K14_ALLOW.calls),
     },
     // X selects the XI1 `DeviceKeyPress` on C (the pointer window, under focus
     // F), Y on F. X's copy is denied: the focus walk goes on and Y gets it at F.
@@ -880,29 +846,29 @@ const ROWS: &[InputRow] = &[
         scenario: &Scenario {
             setup: setup_k16,
             steps: &[XTEST_PRESS],
-            allow: Outcome {
-                frames: &[(A, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), CHILD)],
-                calls: &[(A, XI1_KEY_PRESS_CALL, CHILD)],
-                ..NOTHING
-            },
+            allow: frames_and_calls(
+                &[(A, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), CHILD)],
+                &[(A, XI1_KEY_PRESS_CALL, CHILD)],
+            ),
             order: CallOrder::Total,
         },
         deny: &[(A, XI1_KEY_PRESS_CALL, CHILD)],
-        denied: Outcome {
-            frames: &[(B, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), FOCUS)],
-            moved: &[moved(
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+                &[
+                    (A, XI1_KEY_PRESS_CALL, CHILD),
+                    (B, XI1_KEY_PRESS_CALL, FOCUS),
+                ],
+            ),
+            &[moved(
                 B,
                 Kind::Xi1Key(DEVICEID_XTEST_KEYBOARD),
                 FOCUS,
                 CHILD,
                 (20, 20),
             )],
-            calls: &[
-                (A, XI1_KEY_PRESS_CALL, CHILD),
-                (B, XI1_KEY_PRESS_CALL, FOCUS),
-            ],
-            ..NOTHING
-        },
+        ),
     },
     // A synthetic repeat release to a detectable-repeat client gets no copy but
     // stops the walk: nothing is written, X is not asked, Y is not reached.
