@@ -230,7 +230,7 @@ pub(crate) fn pointer_propagation_target_by_id(
                 return None;
             }
         }
-        let subs = subscribers_by_id(state, current, mask_bits);
+        let mut subs = subscribers_by_id(state, current, mask_bits);
         if !subs.is_empty() {
             let Some(walk) = walk.as_mut() else {
                 return Some((current, x, y, subs, child.unwrap_or(ResourceId(0))));
@@ -241,20 +241,20 @@ pub(crate) fn pointer_propagation_target_by_id(
             let description = EventDescription::core(walk.event_type);
             let batch = EventBatch::new(std::slice::from_ref(&description));
             let mut stops = false;
-            let mut recipients = Vec::with_capacity(subs.len());
-            for sub in subs {
-                if walk.shadowed.contains(&sub) {
+            subs.retain(|sub| {
+                if walk.shadowed.contains(sub) {
                     stops = true;
-                } else if walk
-                    .memo
-                    .allows(state, sub, EventSubject::Window(current), &batch)
-                {
-                    stops = true;
-                    recipients.push(sub);
+                    false
+                } else {
+                    let allowed =
+                        walk.memo
+                            .allows(state, *sub, EventSubject::Window(current), &batch);
+                    stops |= allowed;
+                    allowed
                 }
-            }
+            });
             if stops {
-                return Some((current, x, y, recipients, child.unwrap_or(ResourceId(0))));
+                return Some((current, x, y, subs, child.unwrap_or(ResourceId(0))));
             }
         }
         let window = state.resources.window(current)?;

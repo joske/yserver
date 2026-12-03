@@ -306,29 +306,44 @@ pub(crate) fn xi1_route_device_event(
 
 /// The windows the XI1 selection walk visits, in order: unbounded walk,
 /// walk bounded at the focus window, focus-window-only, or none.
-pub(super) fn xi1_route_windows(
-    state: &ServerState,
-    q: &crate::server::Xi1QueuedEvent,
-) -> Vec<ResourceId> {
-    let stop_at = match q.focus_route {
-        crate::server::Xi1FocusRoute::Walk => None,
-        crate::server::Xi1FocusRoute::WalkUpTo(stop) => Some(stop),
-        crate::server::Xi1FocusRoute::WindowOnly(w) => return vec![w],
-        crate::server::Xi1FocusRoute::Drop => return Vec::new(),
-    };
-    let mut windows = Vec::new();
-    let mut window = q.natural_target;
-    loop {
-        windows.push(window);
-        if window == ROOT_WINDOW || stop_at == Some(window) {
-            break;
+pub(super) struct Xi1RouteWindows<'a> {
+    state: &'a ServerState,
+    next: Option<ResourceId>,
+    stop_at: Option<ResourceId>,
+}
+
+impl Iterator for Xi1RouteWindows<'_> {
+    type Item = ResourceId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let window = self.next?;
+        if window == ROOT_WINDOW || self.stop_at == Some(window) {
+            self.next = None;
+        } else {
+            self.next = match self.state.resources.window(window).map(|w| w.parent) {
+                Some(parent) if parent != window => Some(parent),
+                _ => None,
+            };
         }
-        match state.resources.window(window).map(|w| w.parent) {
-            Some(parent) if parent != window => window = parent,
-            _ => break,
-        }
+        Some(window)
     }
-    windows
+}
+
+pub(super) fn xi1_route_windows<'a>(
+    state: &'a ServerState,
+    q: &crate::server::Xi1QueuedEvent,
+) -> Xi1RouteWindows<'a> {
+    let (next, stop_at) = match q.focus_route {
+        crate::server::Xi1FocusRoute::Walk => (Some(q.natural_target), None),
+        crate::server::Xi1FocusRoute::WalkUpTo(stop) => (Some(q.natural_target), Some(stop)),
+        crate::server::Xi1FocusRoute::WindowOnly(window) => (Some(window), Some(window)),
+        crate::server::Xi1FocusRoute::Drop => (None, None),
+    };
+    Xi1RouteWindows {
+        state,
+        next,
+        stop_at,
+    }
 }
 
 /// True when `client` selected this event but gets no copy of it: a synthetic
@@ -358,7 +373,7 @@ pub(super) fn xi1_allowed_selectors(
     let mut selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
     if let Some(memo) = receive {
         let batch = xi1_batch(q.evcode);
-        let events = EventBatch::new(&batch);
+        let events = EventBatch::new(batch.as_slice());
         selectors.retain(|client| {
             xi1_gets_no_copy(state, q, *client)
                 || memo.allows(state, *client, EventSubject::Window(window), &events)
@@ -393,7 +408,7 @@ pub(super) fn xi1_owner_events_window(
     receive: &mut ReceiveMemo,
 ) -> Option<ResourceId> {
     let batch = xi1_batch(q.evcode);
-    let events = EventBatch::new(&batch);
+    let events = EventBatch::new(batch.as_slice());
     for window in xi1_route_windows(state, q) {
         let selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
         if selectors.is_empty() {
@@ -425,8 +440,9 @@ pub(super) fn xi1_grab_window_copy_allowed(
     owner: ClientId,
     grab_window: ResourceId,
 ) -> bool {
+    let batch = xi1_batch(q.evcode);
     !xi1_gets_no_copy(state, q, owner)
-        && grab_window_allows_batch(state, owner, grab_window, &xi1_batch(q.evcode))
+        && grab_window_allows_batch(state, owner, grab_window, batch.as_slice())
 }
 
 /// The XI1 passive grab an XI1 press activates, if any (the replay floor
@@ -474,8 +490,6 @@ pub(super) fn resolve_slave_press_delivery(
     xi2_checked: bool,
     xi1_checked: bool,
 ) -> SlavePressDelivery {
-    let xi1_description = xi1_batch(xi1_evcode);
-    let xi1_events = EventBatch::new(&xi1_description);
     let mut window = target;
     for _ in 0..256 {
         let xi2_recipients = xi2_form_targets_for_source(
@@ -494,7 +508,9 @@ pub(super) fn resolve_slave_press_delivery(
         }
 
         let mut xi1_recipients = xi1_window_selectors(state, window, xi1_evcode, deviceid);
-        if xi1_checked {
+        if xi1_checked && !xi1_recipients.is_empty() {
+            let xi1_description = xi1_batch(xi1_evcode);
+            let xi1_events = EventBatch::new(xi1_description.as_slice());
             xi1_recipients.retain(|client| {
                 receive.allows(state, *client, EventSubject::Window(window), &xi1_events)
             });

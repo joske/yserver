@@ -3,8 +3,36 @@
 use super::{
     ClientId, PointerReplay, PointerXiSource, ReceiveMemo, ResourceId, ServerState,
     XI2_MASTER_POINTER_DEVICE_ID, Xi2PointerForm, clamp_grab_coord, xi2_child_toward,
-    xi2_form_targets_for_source, xi2_route_window_for_source,
+    xi2_form_selected_on_for_source, xi2_form_targets_for_source, xi2_route_window_for_source,
 };
+
+/// Up to two event descriptions stored inline for one input copy.
+#[derive(Clone, Copy)]
+pub(super) struct EventDescriptions {
+    entries: [crate::access::EventDescription; 2],
+    len: usize,
+}
+
+impl EventDescriptions {
+    fn empty() -> Self {
+        let empty = crate::access::EventDescription::core(0);
+        Self {
+            entries: [empty; 2],
+            len: 0,
+        }
+    }
+
+    fn one(description: crate::access::EventDescription) -> Self {
+        Self {
+            entries: [description; 2],
+            len: 1,
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[crate::access::EventDescription] {
+        &self.entries[..self.len]
+    }
+}
 
 /// Resolves XI1 event selectors in the shared per-window extension-entry
 /// order so routing and implicit-grab owner selection follow Xorg.
@@ -47,6 +75,109 @@ pub(super) fn xi1_window_selectors_with_grab_class(
                 .then_some((entry.client, selects_grab_class))
         })
         .collect()
+}
+
+fn xi1_client_selects_on(
+    state: &ServerState,
+    window: ResourceId,
+    evcode: u8,
+    deviceid: u16,
+    client: ClientId,
+) -> bool {
+    let class = (u32::from(deviceid) << 8) | u32::from(evcode);
+    state
+        .xi_input_clients
+        .get(&window)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.client == client
+                && !entry.server_owned_placeholder
+                && state.clients.contains_key(&entry.client.0)
+                && entry
+                    .xi1_masks
+                    .get(&deviceid)
+                    .is_some_and(|classes| classes.contains(&class))
+        })
+}
+
+fn xi1_has_foreign_selector(
+    state: &ServerState,
+    window: ResourceId,
+    evcode: u8,
+    deviceid: u16,
+    owner: ClientId,
+) -> bool {
+    let class = (u32::from(deviceid) << 8) | u32::from(evcode);
+    state
+        .xi_input_clients
+        .get(&window)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.client != owner
+                && !entry.server_owned_placeholder
+                && state.clients.contains_key(&entry.client.0)
+                && entry
+                    .xi1_masks
+                    .get(&deviceid)
+                    .is_some_and(|classes| classes.contains(&class))
+        })
+}
+
+fn xi2_client_selects_on(
+    state: &ServerState,
+    window: ResourceId,
+    form: Xi2PointerForm,
+    evtype: u16,
+    slave_deviceid: Option<u16>,
+    client: ClientId,
+) -> bool {
+    state.clients.get(&client.0).is_some_and(|client| {
+        xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+    })
+}
+
+fn xi2_has_foreign_selector(
+    state: &ServerState,
+    window: ResourceId,
+    form: Xi2PointerForm,
+    evtype: u16,
+    slave_deviceid: Option<u16>,
+    owner: ClientId,
+) -> bool {
+    state.clients.iter().any(|(id, client)| {
+        *id != owner.0
+            && xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+    })
+}
+
+fn core_client_selects_on(
+    state: &ServerState,
+    window: ResourceId,
+    mask: u32,
+    client: ClientId,
+) -> bool {
+    state
+        .clients
+        .get(&client.0)
+        .and_then(|client| client.event_masks.get(&window))
+        .is_some_and(|selected| selected & mask != 0)
+}
+
+fn core_has_foreign_selector(
+    state: &ServerState,
+    window: ResourceId,
+    mask: u32,
+    owner: ClientId,
+) -> bool {
+    state.clients.iter().any(|(id, client)| {
+        *id != owner.0
+            && client
+                .event_masks
+                .get(&window)
+                .is_some_and(|selected| selected & mask != 0)
+    })
 }
 
 /// Converts an XI1 event type into the bit used by an implicit-grab mask.
@@ -412,22 +543,26 @@ pub(super) enum OwnerEventsRoute {
 /// The XI1 copy of one device event as Receive sees it: its description, and
 /// for `DeviceMotionNotify` the `DeviceValuator` continuation, one batch
 /// (`dix/eventconvert.c:369`). `evcode` is the absolute XI1 event code.
-pub(super) fn xi1_batch(evcode: u8) -> Vec<crate::access::EventDescription> {
+pub(super) fn xi1_batch(evcode: u8) -> EventDescriptions {
     let offset = evcode.saturating_sub(crate::server::XI_FIRST_EVENT);
-    let mut batch = vec![crate::xinput::xi1_event_description(offset)];
     if offset == crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET {
-        batch.push(crate::xinput::xi1_event_description(
-            crate::xinput::XI_DEVICE_VALUATOR_OFFSET,
-        ));
+        EventDescriptions {
+            entries: [
+                crate::xinput::xi1_event_description(offset),
+                crate::xinput::xi1_event_description(crate::xinput::XI_DEVICE_VALUATOR_OFFSET),
+            ],
+            len: 2,
+        }
+    } else {
+        EventDescriptions::one(crate::xinput::xi1_event_description(offset))
     }
-    batch
 }
 
 /// One protocol's selectors at a window, with the batch their copy is checked as.
 struct RouteLeg {
     protocol: OwnerProtocol,
     selectors: Vec<ClientId>,
-    batch: Vec<crate::access::EventDescription>,
+    batch: EventDescriptions,
 }
 
 /// Resolve one owner-events attempt at each window in Xorg's protocol
@@ -465,87 +600,149 @@ pub(super) fn owner_events_route(
     let mut y = start_y;
     let mut child: Option<ResourceId> = None;
     for _ in 0..256 {
-        let mut legs: Vec<RouteLeg> = Vec::with_capacity(3);
-        if let Some(evtype) = xi2_evtype {
-            legs.push(RouteLeg {
-                protocol: OwnerProtocol::Xi2,
-                selectors: xi2_form_targets_for_source(
-                    state,
-                    current,
-                    form,
-                    evtype,
-                    slave_deviceid,
-                    None,
-                ),
-                batch: vec![crate::xinput::xi2_event_description(evtype)],
-            });
-        }
-        if form == Xi2PointerForm::Slave
-            && let (Some(device_id), Some(class)) = (slave_deviceid, xi1_mask)
-            && (class >> 8) as u16 == device_id
-        {
-            let evcode = (class & 0xff) as u8;
-            legs.push(RouteLeg {
-                protocol: OwnerProtocol::Xi1,
-                selectors: xi1_window_selectors(state, current, evcode, device_id),
-                batch: xi1_batch(evcode),
-            });
-        }
-        if form == Xi2PointerForm::Master && core_mask != 0 {
-            legs.push(RouteLeg {
-                protocol: OwnerProtocol::Core,
-                selectors: crate::core_loop::fanout::subscribers_by_id(state, current, core_mask),
-                // A dispatch whose core copy was not routed by the core grab
-                // block (an activation) leaves the core leg selection-only.
-                batch: xi2_evtype
-                    .filter(|_| core_checked)
-                    .and_then(|evtype| u8::try_from(evtype).ok())
-                    .map(crate::access::EventDescription::core)
-                    .into_iter()
-                    .collect(),
-            });
-        }
-        let mut allowed = |client: ClientId,
-                           batch: &[crate::access::EventDescription],
-                           known_only: bool| match receive.as_deref_mut()
-        {
-            Some(memo) if !batch.is_empty() && known_only => memo
-                .known(
-                    client,
-                    crate::access::EventSubject::Window(current),
-                    &crate::access::EventBatch::new(batch),
-                )
-                .unwrap_or(true),
-            Some(memo) if !batch.is_empty() => memo.allows(
-                state,
-                client,
-                crate::access::EventSubject::Window(current),
-                &crate::access::EventBatch::new(batch),
-            ),
-            _ => true,
-        };
-        for leg in &legs {
-            let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
-            if leg.selectors.contains(&grab_client) && allowed(grab_client, &leg.batch, known_only)
+        if !state.policies_installed() {
+            let xi1_event = if form == Xi2PointerForm::Slave
+                && let (Some(device_id), Some(class)) = (slave_deviceid, xi1_mask)
+                && (class >> 8) as u16 == device_id
+            {
+                Some((device_id, (class & 0xff) as u8))
+            } else {
+                None
+            };
+
+            if let Some(evtype) = xi2_evtype
+                && xi2_client_selects_on(state, current, form, evtype, slave_deviceid, grab_client)
             {
                 return OwnerEventsRoute::Natural {
                     window: current,
                     x,
                     y,
                     child: child.unwrap_or(ResourceId(0)),
-                    protocol: leg.protocol,
+                    protocol: OwnerProtocol::Xi2,
                 };
             }
-        }
-        let mut rejected = false;
-        for leg in &legs {
-            let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
-            for client in leg.selectors.iter().filter(|c| **c != grab_client) {
-                rejected |= allowed(*client, &leg.batch, known_only);
+            if let Some((device_id, evcode)) = xi1_event
+                && xi1_client_selects_on(state, current, evcode, device_id, grab_client)
+            {
+                return OwnerEventsRoute::Natural {
+                    window: current,
+                    x,
+                    y,
+                    child: child.unwrap_or(ResourceId(0)),
+                    protocol: OwnerProtocol::Xi1,
+                };
             }
-        }
-        if rejected {
-            return OwnerEventsRoute::Fallback;
+            if form == Xi2PointerForm::Master
+                && core_mask != 0
+                && core_client_selects_on(state, current, core_mask, grab_client)
+            {
+                return OwnerEventsRoute::Natural {
+                    window: current,
+                    x,
+                    y,
+                    child: child.unwrap_or(ResourceId(0)),
+                    protocol: OwnerProtocol::Core,
+                };
+            }
+
+            let foreign_xi2 = xi2_evtype.is_some_and(|evtype| {
+                xi2_has_foreign_selector(state, current, form, evtype, slave_deviceid, grab_client)
+            });
+            let foreign_xi1 = xi1_event.is_some_and(|(device_id, evcode)| {
+                xi1_has_foreign_selector(state, current, evcode, device_id, grab_client)
+            });
+            let foreign_core = form == Xi2PointerForm::Master
+                && core_mask != 0
+                && core_has_foreign_selector(state, current, core_mask, grab_client);
+            if foreign_xi2 || foreign_xi1 || foreign_core {
+                return OwnerEventsRoute::Fallback;
+            }
+        } else {
+            let mut legs: Vec<RouteLeg> = Vec::with_capacity(3);
+            if let Some(evtype) = xi2_evtype {
+                legs.push(RouteLeg {
+                    protocol: OwnerProtocol::Xi2,
+                    selectors: xi2_form_targets_for_source(
+                        state,
+                        current,
+                        form,
+                        evtype,
+                        slave_deviceid,
+                        None,
+                    ),
+                    batch: EventDescriptions::one(crate::xinput::xi2_event_description(evtype)),
+                });
+            }
+            if form == Xi2PointerForm::Slave
+                && let (Some(device_id), Some(class)) = (slave_deviceid, xi1_mask)
+                && (class >> 8) as u16 == device_id
+            {
+                let evcode = (class & 0xff) as u8;
+                legs.push(RouteLeg {
+                    protocol: OwnerProtocol::Xi1,
+                    selectors: xi1_window_selectors(state, current, evcode, device_id),
+                    batch: xi1_batch(evcode),
+                });
+            }
+            if form == Xi2PointerForm::Master && core_mask != 0 {
+                legs.push(RouteLeg {
+                    protocol: OwnerProtocol::Core,
+                    selectors: crate::core_loop::fanout::subscribers_by_id(
+                        state, current, core_mask,
+                    ),
+                    // A dispatch whose core copy was not routed by the core grab
+                    // block (an activation) leaves the core leg selection-only.
+                    batch: xi2_evtype
+                        .filter(|_| core_checked)
+                        .and_then(|evtype| u8::try_from(evtype).ok())
+                        .map(crate::access::EventDescription::core)
+                        .map(EventDescriptions::one)
+                        .unwrap_or_else(EventDescriptions::empty),
+                });
+            }
+            let mut allowed =
+                |client: ClientId, batch: &EventDescriptions, known_only: bool| match receive
+                    .as_deref_mut()
+                {
+                    Some(memo) if !batch.as_slice().is_empty() && known_only => memo
+                        .known(
+                            client,
+                            crate::access::EventSubject::Window(current),
+                            &crate::access::EventBatch::new(batch.as_slice()),
+                        )
+                        .unwrap_or(true),
+                    Some(memo) if !batch.as_slice().is_empty() => memo.allows(
+                        state,
+                        client,
+                        crate::access::EventSubject::Window(current),
+                        &crate::access::EventBatch::new(batch.as_slice()),
+                    ),
+                    _ => true,
+                };
+            for leg in &legs {
+                let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
+                if leg.selectors.contains(&grab_client)
+                    && allowed(grab_client, &leg.batch, known_only)
+                {
+                    return OwnerEventsRoute::Natural {
+                        window: current,
+                        x,
+                        y,
+                        child: child.unwrap_or(ResourceId(0)),
+                        protocol: leg.protocol,
+                    };
+                }
+            }
+            let mut rejected = false;
+            for leg in &legs {
+                let known_only = xi2_known_only && matches!(leg.protocol, OwnerProtocol::Xi2);
+                for client in leg.selectors.iter().filter(|c| **c != grab_client) {
+                    rejected |= allowed(*client, &leg.batch, known_only);
+                }
+            }
+            if rejected {
+                return OwnerEventsRoute::Fallback;
+            }
         }
         let Some(window) = state.resources.window(current) else {
             return OwnerEventsRoute::Fallback;

@@ -3992,7 +3992,7 @@ fn xi2_route_window_for_source(
     let mut window = target;
     for _ in 0..256 {
         let selected = match receive.as_deref_mut() {
-            Some(memo) => !xi2_form_targets_for_source(
+            Some(memo) if state.policies_installed() => !xi2_form_targets_for_source(
                 state,
                 window,
                 form,
@@ -4002,6 +4002,9 @@ fn xi2_route_window_for_source(
             )
             .is_empty(),
             None => state.clients.values().any(|client| {
+                xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+            }),
+            Some(_) => state.clients.values().any(|client| {
                 xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
             }),
         };
