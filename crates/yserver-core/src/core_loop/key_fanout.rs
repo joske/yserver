@@ -557,12 +557,20 @@ fn deliver_routed_key_with_master_status(
             );
             return dropped;
         }
+        let xi2_forms = key_xi2_forms(state, event.origin);
         let focus = current_focus(state);
         let mut dropped = if focus == ResourceId(0) {
             Vec::new()
         } else {
-            let (target, copies) =
-                focused_walk_target(state, focus, &event, false, false, synthetic_repeat);
+            let (target, copies) = focused_walk_target(
+                state,
+                focus,
+                &event,
+                &xi2_forms,
+                false,
+                false,
+                synthetic_repeat,
+            );
             write_key_copies(state, &event, target, &copies, synthetic_repeat)
         };
         merge_dropped(
@@ -571,7 +579,11 @@ fn deliver_routed_key_with_master_status(
         );
         return dropped;
     }
-    match key_route(state, &event) {
+    let route = key_route(state, &event);
+    // A matching passive-key release may reattach its slave in key_route, so
+    // resolve the event forms only after routing has updated device state.
+    let xi2_forms = key_xi2_forms(state, event.origin);
+    match route {
         // Core delivery has nowhere to go (focus on root, no grab) —
         // but the XI1 fanout routes by the extension keyboard's own
         // device focus (default PointerRoot → window under pointer),
@@ -611,7 +623,14 @@ fn deliver_routed_key_with_master_status(
             // The activating press skips the walk: ActivatePassiveGrab
             // sends it to the grab window (GH #277).
             let natural = if owner_events && !activating {
-                key_grabbed_natural_target(state, &event, owner, via_xi2, synthetic_repeat)
+                key_grabbed_natural_target(
+                    state,
+                    &event,
+                    &xi2_forms,
+                    owner,
+                    via_xi2,
+                    synthetic_repeat,
+                )
             } else {
                 None
             };
@@ -659,6 +678,7 @@ fn deliver_routed_key_with_master_status(
                 state,
                 window,
                 &event,
+                &xi2_forms,
                 master_transition_accepted,
                 master_transition_accepted,
                 synthetic_repeat,
@@ -691,6 +711,7 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
     if !keyboard_origin_is_live(state, event.origin) {
         return Vec::new();
     }
+    let xi2_forms = key_xi2_forms(state, event.origin);
     let focus = current_focus(state);
     if focus == ResourceId(0) {
         return Vec::new();
@@ -698,6 +719,7 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
     let copies = key_copies_at(
         state,
         &event,
+        &xi2_forms,
         focus,
         master_transition_accepted,
         master_transition_accepted,
@@ -716,9 +738,15 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
 /// `stops` says whether the focus walk stops at this window.
 struct KeyCopies {
     core: Vec<ClientId>,
-    /// (device, source, recipients) per XI2 form, slave form before master.
-    xi2: Vec<(u16, u16, Vec<ClientId>)>,
+    /// Per-form recipient slots, slave form before master.
+    xi2: [Option<KeyXi2Copies>; 2],
     stops: bool,
+}
+
+struct KeyXi2Copies {
+    device_id: u16,
+    source_id: u16,
+    targets: Vec<ClientId>,
 }
 
 /// One client's decision for one key event at one window.
@@ -730,6 +758,19 @@ struct ClientKeyPlan {
     core_copy: bool,
     /// One of the client's selections here stops the focus walk.
     stops: bool,
+}
+
+/// The slave-first XI2 forms one key event can carry. Their two fixed slots
+/// are shared by every window and client plan for the event.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyXi2Forms {
+    forms: [Option<(u16, u16)>; 2],
+}
+
+impl KeyXi2Forms {
+    fn iter(&self) -> impl Iterator<Item = &(u16, u16)> {
+        self.forms.iter().flatten()
+    }
 }
 
 /// The per-selection predicate of the input routing (spec l.353–420), for one
@@ -744,6 +785,7 @@ struct ClientKeyPlan {
 fn client_key_plan(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     window: ResourceId,
     client: ClientId,
     include_master_form: bool,
@@ -766,7 +808,6 @@ fn client_key_plan(
     };
     let evtype = xi2_evtype_for(event);
     let xi2_suppressed = synthetic_repeat && !event.pressed;
-    let forms = key_xi2_forms(state, event.origin);
     let included =
         |device_id: u16| include_master_form || device_id != XI2_MASTER_KEYBOARD_DEVICE_ID;
     let selected = |device_id: u16| key_xi2_form_selected(record, window, device_id, evtype);
@@ -829,6 +870,7 @@ fn client_key_plan(
 fn key_copies_at(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     window: ResourceId,
     include_master_form: bool,
     include_core_form: bool,
@@ -837,12 +879,23 @@ fn key_copies_at(
     let subject = EventSubject::Window(window);
     let mut stops = false;
     let mut core = Vec::new();
-    let mut xi2_recipients = Vec::new();
+    let mut xi2 = [None, None];
+    for (slot, &(device_id, source_id)) in xi2.iter_mut().zip(forms.iter()) {
+        if !include_master_form && device_id == XI2_MASTER_KEYBOARD_DEVICE_ID {
+            continue;
+        }
+        *slot = Some(KeyXi2Copies {
+            device_id,
+            source_id,
+            targets: Vec::new(),
+        });
+    }
     for id in state.clients.keys() {
         let client = ClientId(*id);
         let plan = client_key_plan(
             state,
             event,
+            forms,
             window,
             client,
             include_master_form,
@@ -854,27 +907,16 @@ fn key_copies_at(
         if plan.core_copy {
             core.push(client);
         }
-        if plan.xi2_copy {
-            xi2_recipients.push(client);
+        if plan.xi2_copy
+            && let Some(record) = state.clients.get(id)
+        {
+            for copies in xi2.iter_mut().flatten() {
+                if key_xi2_form_selected(record, window, copies.device_id, xi2_evtype_for(event)) {
+                    copies.targets.push(client);
+                }
+            }
         }
     }
-    let xi2 = key_xi2_forms(state, event.origin)
-        .into_iter()
-        .filter(|(device_id, _)| include_master_form || *device_id != XI2_MASTER_KEYBOARD_DEVICE_ID)
-        .map(|(device_id, source_id)| {
-            let targets = state
-                .clients
-                .iter()
-                .filter_map(|(id, record)| {
-                    let client = ClientId(*id);
-                    (xi2_recipients.contains(&client)
-                        && key_xi2_form_selected(record, window, device_id, xi2_evtype_for(event)))
-                    .then_some(client)
-                })
-                .collect();
-            (device_id, source_id, targets)
-        })
-        .collect();
     KeyCopies { core, xi2, stops }
 }
 
@@ -895,19 +937,19 @@ fn write_key_copies(
             x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
         })
     };
-    for (device_id, source_id, targets) in &copies.xi2 {
-        if targets.is_empty() {
+    for xi2 in copies.xi2.iter().flatten() {
+        if xi2.targets.is_empty() {
             continue;
         }
-        let xi2_dropped = fanout_event_to_clients(state, targets, |buf, seq, order| {
+        let xi2_dropped = fanout_event_to_clients(state, &xi2.targets, |buf, seq, order| {
             encode_key_xi2_for_device(
                 buf,
                 order,
                 seq,
                 event,
                 fields,
-                *device_id,
-                *source_id,
+                xi2.device_id,
+                xi2.source_id,
                 synthetic_repeat,
             );
         });
@@ -1081,6 +1123,7 @@ fn grab_owner_qualifies(
 fn foreign_selection_rejects(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     owner: ClientId,
     window: ResourceId,
     synthetic_repeat: bool,
@@ -1097,6 +1140,7 @@ fn foreign_selection_rejects(
             client_key_plan(
                 state,
                 event,
+                forms,
                 window,
                 client,
                 true,
@@ -1121,16 +1165,18 @@ fn xi2_evtype_for(event: &HostKeyEvent) -> u16 {
 
 /// Device event copies follow Xorg's slave-first mieq pass. A detached
 /// keyboard has only its slave form; attached sources also get a master copy.
-fn key_xi2_forms(state: &ServerState, origin: crate::core_loop::InputOrigin) -> Vec<(u16, u16)> {
+fn key_xi2_forms(state: &ServerState, origin: crate::core_loop::InputOrigin) -> KeyXi2Forms {
     let Some(source) = resolve_key_xi_source(state, origin) else {
-        return Vec::new();
+        return KeyXi2Forms::default();
     };
-    let mut forms = Vec::with_capacity(2);
+    let mut forms = KeyXi2Forms::default();
+    let mut next = 0;
     if let Some(slave_id) = source.slave_deviceid {
-        forms.push((slave_id, slave_id));
+        forms.forms[next] = Some((slave_id, slave_id));
+        next += 1;
     }
     if let Some(master_id) = source.attached_master {
-        forms.push((master_id, source.sourceid));
+        forms.forms[next] = Some((master_id, source.sourceid));
     }
     forms
 }
@@ -1771,6 +1817,7 @@ fn focused_walk_target(
     state: &ServerState,
     focus: ResourceId,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     include_master_form: bool,
     include_core_form: bool,
     synthetic_repeat: bool,
@@ -1797,6 +1844,7 @@ fn focused_walk_target(
         key_copies_at(
             state,
             event,
+            forms,
             window,
             include_master_form,
             include_core_form,
@@ -1806,6 +1854,29 @@ fn focused_walk_target(
     let Some(depth) = chain.iter().position(|w| *w == focus) else {
         return (focus, copies_at(focus));
     };
+    if !state.policies_installed() {
+        let target = chain[..depth]
+            .iter()
+            .copied()
+            .find(|window| {
+                state.clients.keys().any(|id| {
+                    client_key_plan(
+                        state,
+                        event,
+                        forms,
+                        *window,
+                        ClientId(*id),
+                        include_master_form,
+                        include_core_form,
+                        synthetic_repeat,
+                        &|_| true,
+                    )
+                    .stops
+                })
+            })
+            .unwrap_or(focus);
+        return (target, copies_at(target));
+    }
     for window in &chain[..depth] {
         let copies = copies_at(*window);
         if copies.stops {
@@ -1823,12 +1894,12 @@ fn focused_walk_target(
 fn key_selectors(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     window: ResourceId,
     mask_bit: u32,
 ) -> Vec<ClientId> {
     let mut clients = crate::core_loop::fanout::subscribers_by_id(state, window, mask_bit);
     let evtype = xi2_evtype_for(event);
-    let forms = key_xi2_forms(state, event.origin);
     for (id, client) in &state.clients {
         if !clients.contains(&ClientId(*id))
             && forms
@@ -1852,6 +1923,7 @@ fn key_selectors(
 fn key_grabbed_natural_target(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     owner: ClientId,
     via_xi2: bool,
     synthetic_repeat: bool,
@@ -1888,14 +1960,24 @@ fn key_grabbed_natural_target(
     };
     let mut cur = start;
     for _ in 0..256 {
-        let owner_selects = key_selectors(state, event, cur, mask_bit).contains(&owner);
-        if owner_selects
-            && grab_owner_qualifies(state, event, owner, cur, via_xi2, synthetic_repeat)
-        {
-            return Some(cur);
-        }
-        if foreign_selection_rejects(state, event, owner, cur, synthetic_repeat) {
-            return None;
+        let selectors = key_selectors(state, event, forms, cur, mask_bit);
+        if !state.policies_installed() {
+            if selectors.contains(&owner) {
+                return Some(cur);
+            }
+            if !selectors.is_empty() {
+                return None;
+            }
+        } else {
+            let owner_selects = selectors.contains(&owner);
+            if owner_selects
+                && grab_owner_qualifies(state, event, owner, cur, via_xi2, synthetic_repeat)
+            {
+                return Some(cur);
+            }
+            if foreign_selection_rejects(state, event, forms, owner, cur, synthetic_repeat) {
+                return None;
+            }
         }
         if cur == stop {
             return None;

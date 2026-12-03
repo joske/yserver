@@ -371,14 +371,18 @@ pub(super) fn xi1_allowed_selectors(
     receive: Option<&mut ReceiveMemo>,
 ) -> Vec<ClientId> {
     let mut selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
-    if let Some(memo) = receive {
-        let batch = xi1_batch(q.evcode);
-        let events = EventBatch::new(batch.as_slice());
-        selectors.retain(|client| {
-            xi1_gets_no_copy(state, q, *client)
-                || memo.allows(state, *client, EventSubject::Window(window), &events)
-        });
+    if !state.policies_installed() || selectors.is_empty() {
+        return selectors;
     }
+    let Some(memo) = receive else {
+        return selectors;
+    };
+    let batch = xi1_batch(q.evcode);
+    let events = EventBatch::new(batch.as_slice());
+    selectors.retain(|client| {
+        xi1_gets_no_copy(state, q, *client)
+            || memo.allows(state, *client, EventSubject::Window(window), &events)
+    });
     selectors
 }
 
@@ -407,13 +411,17 @@ pub(super) fn xi1_owner_events_window(
     owner: ClientId,
     receive: &mut ReceiveMemo,
 ) -> Option<ResourceId> {
-    let batch = xi1_batch(q.evcode);
-    let events = EventBatch::new(batch.as_slice());
+    let policies_installed = state.policies_installed();
     for window in xi1_route_windows(state, q) {
         let selectors = xi1_window_selectors(state, window, q.evcode, q.deviceid);
         if selectors.is_empty() {
             continue;
         }
+        if !policies_installed {
+            return selectors.contains(&owner).then_some(window);
+        }
+        let batch = xi1_batch(q.evcode);
+        let events = EventBatch::new(batch.as_slice());
         let mut copy_allowed = |client: ClientId| {
             xi1_gets_no_copy(state, q, client)
                 || receive.allows(state, client, EventSubject::Window(window), &events)
@@ -440,9 +448,14 @@ pub(super) fn xi1_grab_window_copy_allowed(
     owner: ClientId,
     grab_window: ResourceId,
 ) -> bool {
+    if xi1_gets_no_copy(state, q, owner) {
+        return false;
+    }
+    if !state.policies_installed() {
+        return true;
+    }
     let batch = xi1_batch(q.evcode);
-    !xi1_gets_no_copy(state, q, owner)
-        && grab_window_allows_batch(state, owner, grab_window, batch.as_slice())
+    grab_window_allows_batch(state, owner, grab_window, batch.as_slice())
 }
 
 /// The XI1 passive grab an XI1 press activates, if any (the replay floor
@@ -508,7 +521,7 @@ pub(super) fn resolve_slave_press_delivery(
         }
 
         let mut xi1_recipients = xi1_window_selectors(state, window, xi1_evcode, deviceid);
-        if xi1_checked && !xi1_recipients.is_empty() {
+        if xi1_checked && state.policies_installed() && !xi1_recipients.is_empty() {
             let xi1_description = xi1_batch(xi1_evcode);
             let xi1_events = EventBatch::new(xi1_description.as_slice());
             xi1_recipients.retain(|client| {
