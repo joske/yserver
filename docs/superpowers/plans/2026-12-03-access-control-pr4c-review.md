@@ -3,52 +3,74 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Answer the maintainer's review of #396.
-- With no policy installed, the input path allocates no more than it did at the base.
-- The four input test files shrink to about half, keeping every distinct case.
+- When no policy is installed, the input path allocates no more than it did at the base.
+- The four input test files shrink substantially, keeping every distinct case.
 
-**Architecture:** Two independent tasks.
-
-Task 1 changes production at three sites, without changing any decision:
-- the keyboard focus walk;
-- the XI1 selection walk;
-- the owner-events walk.
-
-At each site, the no-policy path does only the work the base did, and policy-only work (event batches, descriptions, per-window copies) happens only when a memo exists.
-
-Task 2 is test-only. It compacts `access_input_support.rs`, `access_key_input.rs`, `access_pointer_input.rs` and `access_replay_input.rs`.
+**Architecture:** Four tasks.
+- Task 0 builds the evidence tools. It produces no commit.
+- Tasks 1 and 2 change production without changing any decision:
+  - Task 1 covers the pointer walks.
+  - Task 2 covers the keyboard walk and the XI1 router.
+- Task 3 is test-only. It compacts `access_input_support.rs`, `access_key_input.rs`, `access_pointer_input.rs` and `access_replay_input.rs`.
 
 **Tech Stack:** Rust, yserver-core (`crates/yserver-core/src/core_loop/`).
 
 **Spec:** `docs/superpowers/specs/2026-10-30-access-control-layer-design.md` §"Input delivery under denial" (l.353–527). With no policy, bytes and state must equal today's (l.357–359).
 
-**Review being answered:** joske on #396, 2026-12-03, items 1 and 2. Items 3 (PR description) and 4 (spec l.481–483 already states the crossing shadow) need no code.
+**Review being answered:** joske on #396, 2026-12-03, items 1 and 2.
+- Item 3 (PR description) is already fixed.
+- Item 4 is answered by spec l.481–483.
+
+**Plan review r1** (sol, `sdd-p4/plan-review-r1.md`) found:
+- missing pointer sites;
+- allocations left in the three named sites;
+- a weak measurement;
+- stale probe anchors;
+- an imprecise derivation rule.
+
+This revision folds all of them in.
 
 ## Global Constraints
 
-**Behaviour must not change:**
-- With no policy, and with allow-all, every row's bytes, order, grab, freeze and queue state stay as they are.
-- The existing row tables are the oracle for Task 1. They must pass unchanged in Task 1, and Task 1 may not edit a test.
-- Receive is asked for the same copies, in the same order, with the same subject and batch as before. Task 1 changes when work happens, never what is decided.
+**"No policy"** means the installed policy list is empty, which is the predicate `ReceiveMemo::allows` already tests. A memo may exist in that mode. An absent memo with an installed policy is a deliberate "this form is not checked" and keeps today's meaning.
 
-**Allocations:**
-- "No policy" means `state` has no access policy installed: the memo is `None`, or the policy list is empty.
-- On that path, a site may not allocate per window or per client where the base did not.
-  - The base is `ef3bc7ac` (`git show ef3bc7ac:<path>`).
-  - Per-event work that the base also did may stay.
+**No-policy invariant.** On the no-policy path, no input-delivery site may allocate per window, per client or per form where the base `ef3bc7ac` did not. Per-event work the base also did may stay. The acceptance evidence is a per-site account (each site the series touched: base allocations, branch allocations, reason) plus Task 0's measured totals. A lower total does not excuse a new per-window allocation at another site.
+
+**With a policy installed, nothing changes:**
+- the same Receive calls, in the same order, with the same subject and batch;
+- the same recipients;
+- the same frames and order;
+- the same grab, freeze and queue state.
+
+The existing row tables are the oracle for Tasks 1–2. They pass unchanged, and Tasks 1–2 edit no test.
+
+**Decision rules that must survive:**
+- the shadowed core subscriber stops the walk with no frame and no check;
+- the no-copy XI1 selector stops the walk without a copy;
+- the owner is tried in XI2, XI1, core order before any foreign selector;
+- `known_only` looks up the memo and treats a missing entry as allowed;
+- an unchecked core leg still takes part in selection;
+- XI1 node order and multiplicity are kept;
+- the focus endpoint is inclusive;
+- the fresh grab-window check stays where it is, relative to the implicit device mask and the freeze transition;
+- keyboard check order is client-major (one XI2 check per client's forms, then any unshadowed core check), with the grab owner before foreign clients, and the write order is core, slave XI2, master XI2.
 
 **Reuse first:**
-- Use existing types and helpers. No new crate dependency (no `smallvec`/`arrayvec`); stack arrays or iterators are enough.
+- Use existing types and predicates: the base's selection-only `.any()` paths still exist.
+- No new crate dependency. Stack arrays, `Option` slots and iterators are enough.
 - No new `YSERVER_*` env vars.
 
-**Tests (Task 2):**
-- Every distinct routing, grab and replay case keeps a row or a checkpoint.
-- Every existing probe still compiles and is caught. Probes are in `/data/Projects/claude-scratch/access-control/pr4c-input/sdd-p3/probes.py`, replayed by `sdd-p3/replay.py`.
-  - A probe whose catcher row was merged is re-pointed to the surviving row.
-  - No probe is dropped.
-- Shared outcome fragments are allowed: named consts, or a helper that builds a denied outcome from an allowed one.
-  - Each row must still state, or visibly derive, its frames, calls and grab facts.
-  - A derived denied outcome must name which copy the denial drops.
+**Probes.** Source: `/data/Projects/claude-scratch/access-control/pr4c-input/sdd-p3/probes.py` (it imports the 2b list); runner: `sdd-p3/replay.py`.
+- Each task replays every probe with a fresh tag. A reused tag can load old results.
+- A probe counts as caught only if the row, checkpoint or runner self-test it names fails, at the assertion its comment describes.
+- A probe whose anchor moved is updated to the same mutation at its new place.
+- Task 3 may update anchors inside the runner the same way. No probe is dropped.
+
+**Tests (Task 3):**
 - No macro DSL, no `rustfmt::skip`, no literal frame encoders.
+- A denied outcome may be derived from the row's allowed outcome only by naming each dropped copy uniquely: client, protocol and device, window, and step or event occurrence wherever fewer fields would match more than one copy. The derivation must resolve to exactly the stated number of copies, the XI1 motion and valuator pair counting as one. Every other delta must be stated explicitly: new deliveries, a new Receive call, a different grab or freeze owner.
+- Rows whose denial changes protocol, recipient, trace and grab together keep a full outcome. Examples: p14's replay, with two equal tuples, and p18's fallback.
+- The runner keeps every comparison it makes today: per-client bytes and order, moved-frame placement, call order, per-step replies and errors, hooks, and grab, freeze and queue facts.
 
 **Commits:**
 - signed (`-S`), with a blank line before the trailers;
@@ -66,76 +88,121 @@ Task 2 is test-only. It compacts `access_input_support.rs`, `access_key_input.rs
 
 ## Review Focus
 
-1. A lazy path that changes Receive order: for example, the keyboard forms computed once but read in a different order, or XI1 selectors filtered before the no-copy rule.
-2. An early return in the XI1 walk that skips a window whose selectors stop the walk without a copy (`xi1_gets_no_copy`).
-3. The owner-events walk's known-only XI2 leg (`xi2_known_only`), and the core leg's `core_checked` rule, still behaving the same when descriptions are built lazily.
-4. A compacted row that lost the frame or grab fact its mutation changes. The probe replay must still show every probe caught by a named row.
-5. A runner shortcut that compares less than before: bytes per client, per-step replies, hooks, grab, freeze and queue facts.
+1. A lazy path that changes Receive order or recipients. Examples: a lower leg's selectors skipped when an owner later fails; a no-copy XI1 selector filtered before it stops the walk; the keyboard forms read in another order.
+2. A no-policy shortcut taken while a policy is installed. The shortcut must test the policy list, not the memo's presence.
+3. The shadowed-subscriber rule in the core walk, once the second vector is removed.
+4. A compacted row that lost the frame, call or grab fact its mutation changes.
+5. A measurement that counts setup or draining, or that measures a path other than the intended one.
 
 ---
 
-### Task 1: no-policy input path does the base's work only
+### Task 0: evidence tools (no commit)
+
+**Files:** scratch only, under `/data/Projects/claude-scratch/access-control/pr4c-input/sdd-p4/`. `sdd-p3/probes.py` is edited in place.
+
+- [ ] **Step 1: Probe anchors.**
+  - Relocate the probe anchors that still name `pointer_fanout.rs` but now match in `pointer_fanout/xi1.rs`. The plan review counted 19 probes and 21 anchors.
+  - Check that every anchor matches exactly once at HEAD.
+  - Replay every probe with a fresh tag (`t0`). Each must be caught by the row its comment names. A probe caught by some other row is a finding to report, not a pass.
+- [ ] **Step 2: Allocation harness.** One scratch test module, added to both a base tree (`ef3bc7ac`) and a HEAD tree in throwaway worktrees, using only entry points that exist in both.
+  - **Allocator:** a counting `#[global_allocator]` with thread-local counters. It counts allocations, zeroed allocations and reallocations, and the bytes of each; the counter and its guard allocate nothing.
+  - **What is counted:** only the dispatch of one event, with an empty policy list. Setup, draining and assertions stay outside the count. State is reset between samples. Outside the count, assert that the intended path ran (the frame was delivered, or the grab exists).
+  - **Fixture:** identical on both revisions. A 5-deep window chain under root, and 3 clients, built through requests.
+  - **Scenarios:**
+    - an ungrabbed press with two XI2 master selectors and one core subscriber at different depths;
+    - a press reaching a core subscriber only;
+    - a focused key press with an empty-selection walk;
+    - a focused key press with XI2 and core selectors;
+    - an XI1 device press with selectors only at the root;
+    - an XI1 press under an XI1 device grab with owner-events;
+    - a grabbed owner-events motion where the owner hits in XI2 at the first window while XI1 and core selectors sit lower;
+    - a smooth-scroll event.
+  - **Output:** a per-scenario table of calls and bytes for base and HEAD, in `sdd-p4/alloc-baseline.md`.
+
+### Task 1: pointer walks allocate as the base does with no policy
 
 **Files:**
-- `crates/yserver-core/src/core_loop/key_fanout.rs`: `client_key_plan` (~744), `key_xi2_forms` (~1124), and its callers (~769, ~861, ~1831).
-- `crates/yserver-core/src/core_loop/pointer_fanout/xi1.rs`:
-  - `xi1_route_windows` (~309);
-  - `xi1_allowed_selectors` (~352);
-  - their callers in the XI1 route and the bounded fan.
-- `crates/yserver-core/src/core_loop/pointer_fanout/owner_events.rs`: `owner_events_route` (~448–540).
+- `crates/yserver-core/src/core_loop/pointer_fanout.rs`:
+  - `xi2_route_window_for_source` (~3984) and its callers, including the per-recipient re-resolution (~2629);
+  - the core-walk caller (~1904);
+  - `xi2_form_targets_for_source`.
+- `crates/yserver-core/src/core_loop/fanout.rs`: the `CoreWalk` branch of the propagation walk (~225–260).
+- `crates/yserver-core/src/core_loop/pointer_fanout/owner_events.rs`: `owner_events_route` (~448–560), and its scroll caller (~202).
 
-**Interfaces:** none change outside these modules. Signatures of private helpers may change. For example, `client_key_plan` takes the forms as `&[(u16, u16)]`, and `xi1_route_windows` may become an iterator or a walk with a visitor.
+Sites known so far: the plan review names these. The implementer also compares every pointer-path function the series changed against `ef3bc7ac` and lists any other per-window, per-client or per-form allocation in the report.
 
-- [ ] **Step 1: Measure the base.** The controller measures this before dispatch, in a scratch copy that is never committed.
-  - Use a counting `#[global_allocator]`, thread-local counters, and a single test thread.
-  - Count allocations per event, with no policy, for three scenarios run through the row fixtures, at the base and at the branch head:
-    - a focused key press over a 5-deep window chain with 3 connected clients;
-    - an XI1 device press over the same chain with selectors only at the root;
-    - a grabbed owner-events motion over the chain.
-  - Record the numbers in the brief.
-  - Step 4's pass criterion: branch ≤ base, for each scenario.
-- [ ] **Step 2: Keyboard.**
-  - Compute `key_xi2_forms` once per event, in the function that runs the focus walk.
-  - Pass the slice to `client_key_plan` and to the grabbed-walk call that uses it.
-  - The forms' order and content must be unchanged.
-- [ ] **Step 3: XI1.**
-  - `xi1_route_windows` no longer builds a `Vec` for the walk. The walk visits windows in the same order with the same stop rules (`Walk`, `WalkUpTo`, `WindowOnly`, `Drop`).
-  - `xi1_allowed_selectors`:
-    - with no memo, returns before building the batch;
-    - at a window with no selectors, returns before building anything;
-    - otherwise keeps the no-copy rule ahead of the Receive call.
+- [ ] **Step 1:** Run Task 0's harness at HEAD on the pointer scenarios and record the per-site account (base, HEAD, reason) in the report.
+- [ ] **Step 2: Route window.** With an empty policy list, the route-window lookup uses the selection-only predicate. With a policy, the all-selectors scan stays.
+- [ ] **Step 3: Core walk.** The core walk no longer builds a second subscriber vector; the subscribers are filtered in place. The shadowed-subscriber rule and the order of the remaining checks are kept.
 - [ ] **Step 4: Owner-events.**
-  - The per-ancestor legs live on the stack.
-  - A leg's description batch is built only when `receive` is `Some`.
-  - The order (XI2, XI1, core), `known_only` and `core_checked` stay as they are.
+  - Owner-events no longer collects a leg's selectors, or builds its descriptions, before they are needed.
+  - With no policy, an owner hit in a higher leg returns before lower legs are built, as at the base.
+  - With a policy, the two phases (owner in XI2, XI1, core order; then every foreign selector in protocol order) are kept.
 - [ ] **Step 5: Verify.**
-  - The row tables pass unchanged: `cargo test -p yserver-core --lib -- access_key_input access_pointer_input access_replay_input`.
-  - Every probe is replayed. A probe whose anchor text moved is updated to the same mutation at its new place, and stays caught.
-  - The controller reruns Step 1's measurement, and the numbers go in the commit body.
-  - Commit `perf(access): no-policy input walks allocate as before`.
+  - Run the harness: branch ≤ base for each pointer scenario, and the per-site account shows no new per-window, per-client or per-form allocation.
+  - The row tables pass unchanged. Replay every probe (`t1`); add one probe per changed site (for example, the shortcut taken while a policy is installed), each caught.
+  - Run the gate.
+  - Commit `perf(access): no-policy pointer walks allocate as before`, with the harness table in the body.
 
-### Task 2: compact the input tests
+### Task 2: keyboard walk and XI1 router allocate as the base does with no policy
+
+**Files:**
+- `crates/yserver-core/src/core_loop/key_fanout.rs`:
+  - `client_key_plan` (~744);
+  - `key_xi2_forms` (~1124);
+  - the per-window `KeyCopies` collection (~829);
+  - the grabbed foreign-client checks (~1081);
+  - the focus-replay call (~698).
+- `crates/yserver-core/src/core_loop/pointer_fanout/xi1.rs`:
+  - `xi1_route_windows` (~309) and `xi1_allowed_selectors` (~352);
+  - the selection caller (~239), including the unrestricted router that always passes a memo;
+  - the XI1 owner-events walk (~389);
+  - the fresh grab-window check (~422);
+  - the slave-press prepass (~468).
+- `owner_events.rs`: `xi1_batch` (~415), which all of the XI1 callers above use.
+
+- [ ] **Step 1:** Run the harness at HEAD on the keyboard and XI1 scenarios, and record the per-site account in the report.
+- [ ] **Step 2: Keyboard.**
+  - The keyboard forms (at most two) and their plan slots live on the stack. They are computed once per event and threaded through both walks and the focus-replay call.
+  - Intermediate ancestors use selection-only lookups; per-form recipients are materialized only at delivery, as at the base.
+- [ ] **Step 3: XI1.**
+  - `xi1_batch` returns stack storage: one description, or the ordered motion-and-valuator pair.
+  - The XI1 window walk is lazy, with the same stop rules (`Walk`, `WalkUpTo` inclusive, `WindowOnly`, `Drop`).
+  - With an empty policy list, or at a window with no selectors, no batch or selector copy is built.
+  - The no-copy and owner-first rules are kept.
+- [ ] **Step 4: Verify.**
+  - Run the harness, as in Task 1.
+  - The row tables pass unchanged. Replay every probe (`t2`), and add one probe per changed site, each caught.
+  - Run the gate.
+  - Commit `perf(access): no-policy keyboard and XI1 walks allocate as before`.
+
+### Task 3: compact the input tests
 
 **Files:**
 - `crates/yserver-core/src/core_loop/process_request/tests/access_input_support.rs` (1871 lines);
 - `access_key_input.rs` (931);
 - `access_pointer_input.rs` (2569);
 - `access_replay_input.rs` (1079);
-- `sdd-p3/probes.py`, only to re-point catchers.
+- `sdd-p3/probes.py`, for catchers and anchors only.
 
-Target: at most ~3200 lines in total across the four files, down from 6450. Aim for the runner well under 1000.
+Target: a stretch goal of about half (~3200 lines across the four files, down from 6450). The mapped cases and the probe gate decide what is safe; the target does not. The report states the final counts and what blocked further cuts.
 
-- [ ] **Step 1: Inventory.** In the report, list every row and checkpoint with its case (what routing, grab or replay decision it pins) and its probes. Rows that pin the same decision with different setups are merge candidates.
-- [ ] **Step 2: Runner.**
-  - Remove machinery no row needs.
-  - Fold duplicate comparison paths into one.
-  - Keep every check named in the Global Constraints.
+- [ ] **Step 1: Inventory.**
+  - In the report, list every row and checkpoint (113 named entries, 14 of them checkpoints) with the decision it pins and its probes.
+  - Merge candidates: rows pinning the same decision with different setups.
+  - Checkpoints merge only where the fixture and event prefix match and the same facts are asserted at the same boundary. For example, p14's press checkpoint stays separate from its replay row, which also drives the runner's swapped-call self-test.
+- [ ] **Step 2: Runner.** Reuse the runner's existing records:
+  - one per-step byte capture feeds the frame splitter, byte parity and step-aware checks, instead of concatenated plus per-step copies;
+  - one hook representation, instead of two.
+
+  Keep every comparison listed in the Global Constraints.
 - [ ] **Step 3: Tables.**
-  - Share repeated setups and outcome fragments.
-  - Merge duplicate cases, keeping each case's strongest row.
-  - Denied outcomes may be derived from the allowed one by naming the dropped copies.
+  - Share repeated setups. For example, the pointer and replay files share the physical-pointer fixture, keeping the replay fixture's device-ID assertion.
+  - Share repeated outcome fragments.
+  - Derive denied outcomes only under the Global Constraints' derivation rule.
+  - Merge duplicate cases.
 - [ ] **Step 4: Verify.**
-  - Every probe is replayed; all compile, all are caught, and catchers are re-pointed where rows merged.
-  - Then run the gate.
+  - Replay every probe (`t3`): all compile, and each is caught by its named catcher; catchers are re-pointed where rows merged.
+  - Run the gate.
   - Report the line counts per file.
   - Commit `test(access): compact the input row tables`.
