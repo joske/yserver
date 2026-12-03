@@ -386,6 +386,12 @@ struct OutputSceneState {
     /// before the build (flip pending, retry deadline, direct scanout) keeps
     /// it, so the other outputs do not rebuild while this one waits.
     structure_wake: bool,
+    /// The store's scene damage generation at this output's last completed
+    /// build that found nothing to compose (`EmptyDamage`). While it is
+    /// unchanged, pending presentation damage does not admit another build
+    /// here: that damage lands on another output, which acks it when its
+    /// own flip retires (#388). Any new scene paint bumps the generation.
+    empty_damage_generation: Option<u64>,
     /// Repaint pending from prior failed submit/flip. Folded
     /// into the next tick's output damage.
     pending_repaint_after_failed_submit: RegionSet,

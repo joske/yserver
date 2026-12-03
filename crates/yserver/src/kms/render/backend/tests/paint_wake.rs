@@ -892,3 +892,43 @@ fn structure_wake_is_consumed_per_output() {
     );
     settle_clean(&mut f);
 }
+
+/// S spans both outputs; a paint on its output-0 half while output 0 waits for
+/// its flip. Output 1 checks the paint once, finds nothing of it there, and
+/// stays quiet until the scene is painted again, instead of re-walking on
+/// every tick until output 0's flip retires (#388). A paint that does land on
+/// output 1 builds and composes it at once.
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn an_output_checks_a_paint_elsewhere_once() {
+    let Some(mut f) = two_output_paint_fixture() else {
+        return;
+    };
+    let flips =
+        |f: &RecordingSceneFixture| [0, 1].map(|i| f.events.backend.scene.has_pending_page_flip(i));
+    assert_no_flip_pending(&f);
+    // S is at x=700..900: 0..50 in S is on output 0 only.
+    copy_area_at(&mut f, PIXMAP, S, GC_S, 0, 0, 50, 50);
+    assert_eq!(builds_per_output(&mut f, tick), [1, 1]);
+    assert_eq!(
+        flips(&f),
+        [true, false],
+        "output 0 composed the paint; output 1 found nothing of it"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            builds_per_output(&mut f, tick),
+            [0, 0],
+            "output 1 does not re-walk the same paint"
+        );
+    }
+    // 120..170 in S is x=820..870, on output 1 only.
+    copy_area_at(&mut f, PIXMAP, S, GC_S, 120, 0, 50, 50);
+    assert_eq!(
+        builds_per_output(&mut f, tick),
+        [0, 1],
+        "a paint on output 1 builds there at once"
+    );
+    assert_eq!(flips(&f), [true, true], "and output 1 composes it");
+    settle_clean(&mut f);
+}

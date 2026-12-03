@@ -138,7 +138,8 @@ impl SceneCompositor {
         output.damage.owes_repaint()
             || !output.scene_structure_damage.is_empty()
             || !output.pending_repaint_after_failed_submit.is_empty()
-            || pending_presentation_for_output(&armed, &output.last_pieces, &all)
+            || (presentation_unchecked(output, store)
+                && pending_presentation_for_output(&armed, &output.last_pieces, &all))
     }
 
     /// Earliest retry among outputs that a caller can currently compose.
@@ -293,7 +294,10 @@ impl SceneCompositor {
             inner
                 .outputs
                 .iter()
-                .map(|o| pending_presentation_for_output(&armed, &o.last_pieces, &all))
+                .map(|o| {
+                    presentation_unchecked(o, store)
+                        && pending_presentation_for_output(&armed, &o.last_pieces, &all)
+                })
                 .collect()
         };
         for (output_idx, &pending_presentation) in
@@ -338,6 +342,11 @@ impl SceneCompositor {
                 Ok(outcome) => {
                     if outcome.clears_scene_structure_dirty() {
                         inner.outputs[output_idx].structure_wake = false;
+                    }
+                    if outcome.walked() {
+                        inner.outputs[output_idx].empty_damage_generation = (outcome
+                            == TickOutcome::Skipped(TickSkipReason::EmptyDamage))
+                        .then(|| store.scene_damage_generation());
                     }
                     if outcome == TickOutcome::Composed {
                         composed.push(output_idx);
@@ -614,6 +623,12 @@ pub(super) fn dormancy_inputs(
         pieces_anywhere.extend(r.last_pieces.iter().copied());
     }
     (keep_armed, pieces_anywhere)
+}
+
+/// False while the scene damage this output last built and found empty is
+/// still the newest: see `OutputSceneState::empty_damage_generation`.
+fn presentation_unchecked(output: &OutputSceneState, store: &DrawableStore) -> bool {
+    output.empty_damage_generation != Some(store.scene_damage_generation())
 }
 
 /// Whether any armed, damaged drawable can land on one output — the per-output
