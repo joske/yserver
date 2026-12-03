@@ -103,20 +103,24 @@ The existing row tables are the oracle for Tasks 1–2. They pass unchanged, and
 - [ ] **Step 1: Probe anchors.**
   - Relocate the probe anchors that still name `pointer_fanout.rs` but now match in `pointer_fanout/xi1.rs`. The plan review counted 19 probes and 21 anchors.
   - Check that every anchor matches exactly once at HEAD.
-  - Replay every probe with a fresh tag (`t0`). Each must be caught by the row its comment names. A probe caught by some other row is a finding to report, not a pass.
+  - Build a catcher map in `sdd-p4/catchers.md`: for each probe, the row, checkpoint or runner self-test that must fail, and the assertion (frames, trace, reply or grab fact). Take it from the probe comments and the plan 2b/3 reports and logs. A probe with two catchers (for example R2-I1: the p14 replay trace check and the repeated-press shorthand self-test) lists both, and both must stay.
+  - Replay every probe with a fresh tag (`t0`). Each must fail at its mapped catcher and assertion. A probe caught only elsewhere is a finding to report, not a pass. Every later replay (`t1`–`t3`) is checked against the same map.
 - [ ] **Step 2: Allocation harness.** One scratch test module, added to both a base tree (`ef3bc7ac`) and a HEAD tree in throwaway worktrees, using only entry points that exist in both.
   - **Allocator:** a counting `#[global_allocator]` with thread-local counters. It counts allocations, zeroed allocations and reallocations, and the bytes of each; the counter and its guard allocate nothing.
   - **What is counted:** only the dispatch of one event, with an empty policy list. Setup, draining and assertions stay outside the count. State is reset between samples. Outside the count, assert that the intended path ran (the frame was delivered, or the grab exists).
   - **Fixture:** identical on both revisions. A 5-deep window chain under root, and 3 clients, built through requests.
   - **Scenarios:**
-    - an ungrabbed press with two XI2 master selectors and one core subscriber at different depths;
+    - an ungrabbed press with two XI2 master selectors on the same window (both receive it, so each recipient's re-resolution runs) and one core subscriber on an ancestor;
     - a press reaching a core subscriber only;
     - a focused key press with an empty-selection walk;
     - a focused key press with XI2 and core selectors;
-    - an XI1 device press with selectors only at the root;
+    - an ungrabbed slave button press with an XI1 selection only at the root (the slave-press prepass);
+    - slave motion with an XI1 selection only at the root (the unrestricted XI1 walk);
     - an XI1 press under an XI1 device grab with owner-events;
-    - a grabbed owner-events motion where the owner hits in XI2 at the first window while XI1 and core selectors sit lower;
-    - a smooth-scroll event.
+    - a grabbed master owner-events motion where the owner hits in XI2 at the first window and a core selector sits on that same window;
+    - the same as a slave grab, with an XI1 selector on that same window;
+    - a smooth-scroll update from a physical slave with no grab (the p22 shape).
+  - Each scenario asserts, outside the count, the recipient, protocol and device, and window that show the intended route ran.
   - **Output:** a per-scenario table of calls and bytes for base and HEAD, in `sdd-p4/alloc-baseline.md`.
 
 ### Task 1: pointer walks allocate as the base does with no policy
@@ -132,6 +136,7 @@ The existing row tables are the oracle for Tasks 1–2. They pass unchanged, and
 Sites known so far: the plan review names these. The implementer also compares every pointer-path function the series changed against `ef3bc7ac` and lists any other per-window, per-client or per-form allocation in the report.
 
 - [ ] **Step 1:** Run Task 0's harness at HEAD on the pointer scenarios and record the per-site account (base, HEAD, reason) in the report.
+- [ ] **Step 1b: XI1 batch.** `xi1_batch` returns stack storage: one description, or the ordered motion-and-valuator pair. The slave-press prepass builds no batch before it knows a selector exists. This is in Task 1 because the pointer scenarios (wheel, press) run the prepass; Task 2 only uses it.
 - [ ] **Step 2: Route window.** With an empty policy list, the route-window lookup uses the selection-only predicate. With a policy, the all-selectors scan stays.
 - [ ] **Step 3: Core walk.** The core walk no longer builds a second subscriber vector; the subscribers are filtered in place. The shadowed-subscriber rule and the order of the remaining checks are kept.
 - [ ] **Step 4: Owner-events.**
@@ -159,14 +164,14 @@ Sites known so far: the plan review names these. The implementer also compares e
   - the XI1 owner-events walk (~389);
   - the fresh grab-window check (~422);
   - the slave-press prepass (~468).
-- `owner_events.rs`: `xi1_batch` (~415), which all of the XI1 callers above use.
+- `xi1_batch` (`owner_events.rs` ~415) is already stack-backed by Task 1; Task 2 uses it.
 
 - [ ] **Step 1:** Run the harness at HEAD on the keyboard and XI1 scenarios, and record the per-site account in the report.
 - [ ] **Step 2: Keyboard.**
   - The keyboard forms (at most two) and their plan slots live on the stack. They are computed once per event and threaded through both walks and the focus-replay call.
-  - Intermediate ancestors use selection-only lookups; per-form recipients are materialized only at delivery, as at the base.
+  - With an empty policy list, the walk's stop test at each window uses the existing per-client selection predicate, with no per-window collection; per-form recipients are materialized only at delivery, as at the base.
+  - With a policy installed, the walk keeps its single client-major pass at every visited window, including a window passed over after a denial (k1: A denied on CHILD, B delivered on FOCUS).
 - [ ] **Step 3: XI1.**
-  - `xi1_batch` returns stack storage: one description, or the ordered motion-and-valuator pair.
   - The XI1 window walk is lazy, with the same stop rules (`Walk`, `WalkUpTo` inclusive, `WindowOnly`, `Drop`).
   - With an empty policy list, or at a window with no selectors, no batch or selector copy is built.
   - The no-copy and owner-first rules are kept.
