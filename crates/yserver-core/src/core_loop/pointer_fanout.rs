@@ -4033,17 +4033,28 @@ fn xi2_form_targets_for_source(
 ) -> Vec<ClientId> {
     let description = crate::xinput::xi2_event_description(evtype);
     let batch = EventBatch::new(std::slice::from_ref(&description));
-    let mut targets = Vec::new();
-    for (id, client) in &state.clients {
-        if xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
-            && receive.as_deref_mut().is_none_or(|memo| {
-                memo.allows(state, ClientId(*id), EventSubject::Window(window), &batch)
+    xi2_form_target_iter_for_source(state, window, form, evtype, slave_deviceid)
+        .filter(|client| {
+            receive.as_deref_mut().is_none_or(|memo| {
+                memo.allows(state, *client, EventSubject::Window(window), &batch)
             })
-        {
-            targets.push(ClientId(*id));
-        }
-    }
-    targets
+        })
+        .collect()
+}
+
+/// Iterate, in client-map order, over clients whose XI2 masks select this form
+/// and event type on `window`.
+fn xi2_form_target_iter_for_source(
+    state: &ServerState,
+    window: ResourceId,
+    form: Xi2PointerForm,
+    evtype: u16,
+    slave_deviceid: Option<u16>,
+) -> impl Iterator<Item = ClientId> + '_ {
+    state.clients.iter().filter_map(move |(id, client)| {
+        xi2_form_selected_on_for_source(client, window, form, evtype, slave_deviceid)
+            .then_some(ClientId(*id))
+    })
 }
 
 /// A memo and which XI2 forms of one call are checked through it. An unchecked

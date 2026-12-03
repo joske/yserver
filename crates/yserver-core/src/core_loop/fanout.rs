@@ -129,18 +129,20 @@ pub(crate) fn record_outbound_telemetry(client: ClientId, order: ClientByteOrder
 /// follows `HashMap` iteration — already non-deterministic in the old
 /// path, so wire ordering is unchanged.
 pub fn subscribers_by_id(state: &ServerState, window: ResourceId, mask_bits: u32) -> Vec<ClientId> {
-    state
-        .clients
-        .iter()
-        .filter_map(|(id, c)| {
-            let mask = c.event_masks.get(&window).copied().unwrap_or(0);
-            if mask & mask_bits != 0 {
-                Some(ClientId(*id))
-            } else {
-                None
-            }
-        })
-        .collect()
+    subscribers_by_id_iter(state, window, mask_bits).collect()
+}
+
+/// Iterate, in client-map order, over clients that selected one of the bits
+/// in `mask_bits` on `window`.
+pub(crate) fn subscribers_by_id_iter(
+    state: &ServerState,
+    window: ResourceId,
+    mask_bits: u32,
+) -> impl Iterator<Item = ClientId> + '_ {
+    state.clients.iter().filter_map(move |(id, client)| {
+        let mask = client.event_masks.get(&window).copied().unwrap_or(0);
+        (mask & mask_bits != 0).then_some(ClientId(*id))
+    })
 }
 
 /// XI2 device ids whose selection ABSORBS a core pointer event: the
