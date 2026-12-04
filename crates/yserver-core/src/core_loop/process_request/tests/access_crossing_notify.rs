@@ -1,5 +1,5 @@
 //! Receive checks on crossing, focus, barrier and ConfigureNotify sites (PR 4c
-//! plan 2: R1–R4, C1–C5, F1–F2, B1).
+//! pointer: R1–R4, C1–C5, F1–F2, B1).
 //!
 //! Each row drives one site through its production entry under the shared runner
 //! (`access_notify_support::check_row`): the Receive trace, the frames, the pinned
@@ -13,7 +13,8 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, FieldPins, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        by_client, check_row, enc16, enc32, receive_trace, request_opcodes, split_frames,
+        by_client, check_row, dec16, dec32, enc16, enc32, receive_trace, request_opcodes,
+        split_frames,
     },
     extensions::{ExtensionHook, RecordedExtensionCheck},
     *,
@@ -497,13 +498,7 @@ fn xi2_describe(
     order: ClientByteOrder,
     frame: &[u8],
 ) -> Option<EventDescription> {
-    (frame[0] == 35 && frame[1] == XI_MAJOR).then(|| {
-        let bytes: [u8; 2] = frame[8..10].try_into().expect("evtype bytes");
-        xi2_event(match order {
-            ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
-            ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
-        })
-    })
+    (frame[0] == 35 && frame[1] == XI_MAJOR).then(|| xi2_event(dec16(&frame[8..10], order)))
 }
 
 /// XI1 events (the XI1 event range); the focus rows select no DeviceStateNotify.
@@ -713,8 +708,8 @@ const R1_MONITOR_ROOT: Row = row!(
 
 /// RRSetScreenSize. The root gets the StructureNotify copy (R2, to both root selectors
 /// because DENIED selects both root bits) and the parent SubstructureNotify copy (R4, for
-/// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED receives
-/// three copies, in that emitter order; ALLOWED receives R2.
+/// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED and ALLOWED
+/// each receive the three copies in that emitter order.
 fn resize_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     f.state
@@ -722,7 +717,10 @@ fn resize_setup(f: &mut NotifyFixture) {
         .materialize_cow_resource(WindowHandle::from_raw_for_test(COMPOSITE_OVERLAY_WINDOW.0));
     rx!(f, ALLOWED)
         .event_masks
-        .insert(ROOT_WINDOW, STRUCTURE_NOTIFY);
+        .insert(ROOT_WINDOW, STRUCTURE_NOTIFY | SUBSTRUCTURE_NOTIFY);
+    rx!(f, ALLOWED)
+        .event_masks
+        .insert(COMPOSITE_OVERLAY_WINDOW, STRUCTURE_NOTIFY);
     rx!(f, DENIED)
         .event_masks
         .insert(ROOT_WINDOW, STRUCTURE_NOTIFY | SUBSTRUCTURE_NOTIFY);
@@ -776,6 +774,8 @@ const R234_SCREEN_RESIZE: Row = row!(
             call(DENIED, request, ROOT_WINDOW, root),
             call(DENIED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(DENIED, request, ROOT_WINDOW, root),
+            call(ALLOWED, request, ROOT_WINDOW, root),
+            call(ALLOWED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(ALLOWED, request, ROOT_WINDOW, root),
         ]
     },
@@ -995,6 +995,13 @@ fn barrier_drive(f: &mut NotifyFixture) {
     assert!(!f.state.pointer_barriers[&BARRIER_XID].hit);
 }
 
+/// A barrier notification (XI2 BarrierHit 25 or BarrierLeave 26). The drive also moves the
+/// pointer, so the natural core motion copies are checked too; this row
+/// pins only the barrier calls.
+fn is_barrier_call(call: &ExpectedReceive) -> bool {
+    call.events == [xi2_event(25)] || call.events == [xi2_event(26)]
+}
+
 const B1_BARRIER_SELECTORS: Row = row!(
     "B1 BarrierHit and BarrierLeave to the barrier selectors",
     barrier_setup,
@@ -1021,7 +1028,8 @@ const B1_BARRIER_SELECTORS: Row = row!(
             .collect()
     },
     barrier_effects,
-);
+)
+.only_calls(is_barrier_call);
 
 const ROWS: &[Row] = &[
     R1_MONITOR_ROOT,
@@ -1052,23 +1060,25 @@ fn receive_crossing_sites() {
 /// event's (offset 24), in the receiver's byte order.
 fn frame_window(frame: &[u8], order: ClientByteOrder) -> u32 {
     let at = if frame[0] == 35 { 24 } else { 12 };
-    read_u32(&frame[at..at + 4], order)
+    dec32(&frame[at..at + 4], order)
 }
 
-fn read_u32(bytes: &[u8], order: ClientByteOrder) -> u32 {
-    let bytes: [u8; 4] = bytes.try_into().expect("u32 bytes");
-    match order {
-        ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
-        ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
-    }
-}
-
-/// (type, window, detail, mode) of every core crossing frame of `bytes`.
+/// (evtype, window, detail, mode) of every crossing frame of `bytes`: core Enter/Leave
+/// (7/8) and XI2 Enter/Leave (GenericEvent 35 with evtype 7/8).
 fn core_details(bytes: &[u8], order: ClientByteOrder) -> Vec<(u8, u32, u8, u8)> {
     split_frames(bytes, order)
         .into_iter()
-        .filter(|frame| matches!(frame[0], 7 | 8))
-        .map(|frame| (frame[0], frame_window(frame, order), frame[1], frame[30]))
+        .filter_map(|frame| match frame[0] {
+            7 | 8 => Some((frame[0], frame_window(frame, order), frame[1], frame[30])),
+            // XI2: evtype at 8, mode at 18, detail at 19.
+            35 if matches!(dec16(&frame[8..10], order), 7 | 8) => Some((
+                dec16(&frame[8..10], order) as u8,
+                frame_window(frame, order),
+                frame[19],
+                frame[18],
+            )),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1210,19 +1220,18 @@ fn receive_pointer_grab_chains_drop_only_the_denied_link() {
         );
         assert!(denied_f.state.active_pointer_grab.is_none());
 
-        if !xi2 {
-            // Core details: Leave of the child (detail 0), Enter of the parent (detail 2).
-            assert_eq!(
-                core_details(&allow_grab[0], order),
-                vec![(8, CROSS_CHILD.0, 0, 1), (7, CROSS_PARENT.0, 2, 1)],
-                "core grab frames: window, detail and mode"
-            );
-            assert_eq!(
-                core_details(&allow_ungrab[0], order),
-                vec![(8, CROSS_PARENT.0, 2, 2), (7, CROSS_CHILD.0, 0, 2)],
-                "core ungrab frames: window, detail and mode"
-            );
-        }
+        // Details: Leave of the child (detail 0), Enter of the parent (detail 2). XI2
+        // frames carry the same triple, so the XI2 run must yield its frames too.
+        assert_eq!(
+            core_details(&allow_grab[0], order),
+            vec![(8, CROSS_CHILD.0, 0, 1), (7, CROSS_PARENT.0, 2, 1)],
+            "xi2={xi2}: grab frames: window, detail and mode"
+        );
+        assert_eq!(
+            core_details(&allow_ungrab[0], order),
+            vec![(8, CROSS_PARENT.0, 2, 2), (7, CROSS_CHILD.0, 0, 2)],
+            "xi2={xi2}: ungrab frames: window, detail and mode"
+        );
     }
 }
 
@@ -1406,7 +1415,10 @@ fn receive_barrier_grab_owner_denial() {
         feed_barrier_motion(&mut f, 190, 95, 50);
         feed_barrier_motion(&mut f, 200, 110, 50);
         assert!(f.state.pointer_barriers[&BARRIER_XID].hit);
-        let seen = trace("barrier owner", &calls);
+        let seen: Vec<ExpectedReceive> = trace("barrier owner", &calls)
+            .into_iter()
+            .filter(is_barrier_call)
+            .collect();
         let streams = [SENDER, DENIED, ALLOWED].map(|client| f.drain(client));
         (f, seen, streams)
     };
@@ -1550,12 +1562,19 @@ fn receive_xi1_focus_and_state_batches_independent() {
 }
 
 /// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client. The
-/// old window's FocusOut precedes the new window's FocusIn. No selections: the synthetic
-/// notifications go to the grab owner only.
+/// old window's FocusOut precedes the new window's FocusIn. ALLOWED selects XI2 focus on both
+/// windows, yet the synthetic notifications go to the grab owner only and ALLOWED is never checked.
 #[test]
 fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     let mut f = new_fixture();
     grab_setup(&mut f);
+    // ALLOWED selects XI2 focus on both windows, so a Receive check for it would show here.
+    let keyboard_focus = (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT);
+    for window in [CROSS_CHILD, CROSS_PARENT] {
+        rx!(f, ALLOWED)
+            .xi2_masks
+            .insert((window, MASTER_KEYBOARD), keyboard_focus);
+    }
     drain_all(&mut f);
     let calls = allow_all(&mut f);
     let mask = xi_grab_event_mask(MASTER_KEYBOARD);
@@ -1586,6 +1605,10 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
         seen.iter().all(|c| c.client == DENIED),
         "the grab's notifications reach only the owner"
     );
+    assert!(
+        !seen.iter().any(|c| c.client == ALLOWED),
+        "no Receive call names ALLOWED, though it selects the focus"
+    );
     let denied: Vec<ExpectedReceive> = seen.into_iter().filter(|c| c.client == DENIED).collect();
     assert_eq!(
         denied,
@@ -1599,17 +1622,20 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     assert_no_writer_failures(&f);
 }
 
-/// A ButtonPress delivered through the XIGrabDevice mask (not XISelectEvents) arrives
-/// unchanged when the owner's synthetic activation is denied, and adds no Receive call.
+/// A ButtonPress delivered through the XIGrabDevice mask (not XISelectEvents) is the grab
+/// owner's copy on the grab window: a fixed recipient, checked once, fresh, with that window as
+/// subject. A denial counts as delivered (spec l.424-429): the owner gets no bytes and the grab
+/// stays active. With the check allowed the frame arrives unchanged (evtype 4).
 #[test]
-fn receive_xi_pointer_grab_event_is_unchecked() {
-    let run = |deny_activation: bool| {
+fn receive_xi_pointer_grab_window_copy_is_checked_fresh() {
+    let run = |deny_press: bool| {
         let mut f = new_fixture();
         grab_setup(&mut f);
         drain_all(&mut f);
-        let activation = request_opcodes(XI_MAJOR, 51);
-        let calls = if deny_activation {
-            deny_receive(&mut f, DENIED, move |c| c.request == activation)
+        let calls = if deny_press {
+            deny_receive(&mut f, DENIED, |c| {
+                c.events.as_deref() == Some(&[xi2_event(4)][..])
+            })
         } else {
             allow_all(&mut f)
         };
@@ -1632,22 +1658,27 @@ fn receive_xi_pointer_grab_event_is_unchecked() {
         let stream = f.drain(DENIED);
         (f, stream, trace("pointer grab mask", &calls))
     };
-    let (_, allow_stream, _) = run(false);
+    let (_, allow_stream, allow_seen) = run(false);
     let (denied_f, denied_stream, seen) = run(true);
-    assert_eq!(
-        denied_stream, allow_stream,
-        "the grab-mask ButtonPress arrives unchanged"
-    );
-    let frames = split_frames(&denied_stream, ClientByteOrder::BigEndian);
+    let frames = split_frames(&allow_stream, ClientByteOrder::BigEndian);
     assert_eq!(frames.len(), 1, "one XI2 ButtonPress");
     assert_eq!(frames[0][8..10], [0, 4], "evtype 4 (ButtonPress)");
     assert!(
-        seen.iter().all(|call| call.events != vec![xi2_event(4)]),
-        "no Receive call for the ButtonPress"
+        denied_stream.is_empty(),
+        "the denied grab-window ButtonPress is not written"
     );
+    let presses = |seen: &[ExpectedReceive]| -> Vec<ExpectedReceive> {
+        seen.iter()
+            .filter(|c| c.events == vec![xi2_event(4)])
+            .cloned()
+            .collect()
+    };
+    let press = call(DENIED, None, CROSS_CHILD, xi2_event(4));
+    assert_eq!(presses(&allow_seen), vec![press.clone()], "asked once");
+    assert_eq!(presses(&seen), vec![press], "asked once, denied");
     assert!(
         denied_f.state.active_pointer_grab.is_some(),
-        "the button does not end the grab"
+        "a denial counts as delivered: the grab stays active"
     );
 }
 
@@ -1679,7 +1710,7 @@ fn receive_xi_pointer_grab_chain_details() {
             .filter(|frame| frame[0] == 35)
             .map(|frame| {
                 (
-                    u16::from_be_bytes([frame[8], frame[9]]),
+                    dec16(&frame[8..10], ClientByteOrder::BigEndian),
                     frame_window(frame, order),
                     frame[19],
                     frame[18],
@@ -1708,12 +1739,15 @@ fn receive_xi_pointer_grab_chain_details() {
     assert!(f.state.active_pointer_grab.is_none());
 }
 
-/// Cooked pointer events are not checked: motion and ButtonPress, in core and XI2 form (the
-/// XI2 ButtonPress on the XTEST pointer, the XI2 motion on the master pointer), arrive
-/// unchanged under a deny-all policy, and no Receive call is recorded for them.
+/// Natural pointer copies are checked (spec l.381-385: one Receive result per recipient per
+/// attempt). DENIED selects core motion, the XTEST slave's XI2 ButtonPress and
+/// the master's XI2 motion on the child; ALLOWED selects core motion and ButtonPress there. With
+/// every Receive call to DENIED refused, DENIED receives none of its copies and each copy is asked
+/// once with the child as subject. ALLOWED's ButtonPress frame equals the no-policy run's;
+/// DENIED's denied master motion no longer absorbs ALLOWED's core motion, so ALLOWED gains it.
 #[test]
-fn receive_core_cooked_pointer_unchecked() {
-    let run = |deny_all: bool| {
+fn receive_cooked_pointer_copies_are_checked() {
+    let run = |policy: u8| {
         let mut f = new_fixture();
         crossing_windows(&mut f);
         rx!(f, ALLOWED)
@@ -1729,10 +1763,10 @@ fn receive_core_cooked_pointer_unchecked() {
             .xi2_masks
             .insert((CROSS_CHILD, MASTER_POINTER), 1 << 6);
         drain_all(&mut f);
-        let calls = if deny_all {
-            f.install_policy(|_, _| DENY)
-        } else {
-            allow_all(&mut f)
+        let calls = match policy {
+            0 => None,
+            1 => Some(allow_all(&mut f)),
+            _ => Some(deny_receive(&mut f, DENIED, |_| true)),
         };
         feed(
             &mut f,
@@ -1749,30 +1783,67 @@ fn receive_core_cooked_pointer_unchecked() {
             0x3579,
         );
         let streams = [DENIED, ALLOWED].map(|client| f.drain(client));
-        (streams, trace("cooked pointer", &calls))
+        (streams, calls.map(|calls| trace("cooked pointer", &calls)))
     };
-    let (plain, _) = run(false);
-    let (denied, seen) = run(true);
-    assert_eq!(
-        denied, plain,
-        "cooked motion and ButtonPress arrive unchanged"
-    );
+    let (plain, _) = run(0);
+    let (allowed, allow_seen) = run(1);
+    let (denied, seen) = run(2);
+    let (seen, allow_seen) = (seen.unwrap(), allow_seen.unwrap());
+    assert_eq!(allowed, plain, "allow-all changes no bytes");
     let xi2_types: Vec<u16> = split_frames(&plain[0], ClientByteOrder::BigEndian)
         .into_iter()
         .filter(|frame| frame[0] == 35)
-        .map(|frame| u16::from_be_bytes([frame[8], frame[9]]))
+        .map(|frame| dec16(&frame[8..10], ClientByteOrder::BigEndian))
         .collect();
     assert_eq!(
         xi2_types,
         vec![6, 4],
-        "DENIED gets the XI2 motion and ButtonPress"
+        "DENIED gets the XI2 motion and ButtonPress without a policy"
     );
     assert!(!plain[1].is_empty(), "ALLOWED got the core events");
-    assert!(seen.is_empty(), "no Receive call for cooked pointer events");
+    assert!(denied[0].is_empty(), "DENIED receives none of its copies");
+    let denied_frames = split_frames(&denied[1], ClientByteOrder::BigEndian);
+    assert_eq!(
+        denied_frames.iter().map(|f| f[0]).collect::<Vec<_>>(),
+        vec![6, 4],
+        "ALLOWED gains the reopened core motion before its ButtonPress"
+    );
+    assert_eq!(
+        denied_frames[1],
+        plain[1].as_slice(),
+        "ALLOWED's ButtonPress frame is unchanged"
+    );
+    let per_client = |calls: &[ExpectedReceive], client: ClientId| -> Vec<ExpectedReceive> {
+        calls
+            .iter()
+            .filter(|c| c.client == client)
+            .cloned()
+            .collect()
+    };
+    let motion_xi2 = call(DENIED, None, CROSS_CHILD, xi2_event(6));
+    let press_xi2 = call(DENIED, None, CROSS_CHILD, xi2_event(4));
+    let core = |client, n| call(client, None, CROSS_CHILD, EventDescription::core(n));
+    // Allow-all: DENIED's allowed master motion absorbs the core motion, so ALLOWED's motion
+    // is never asked; each copy that is written is asked once.
+    assert_eq!(
+        per_client(&allow_seen, DENIED),
+        vec![motion_xi2.clone(), press_xi2.clone()]
+    );
+    assert_eq!(per_client(&allow_seen, ALLOWED), vec![core(ALLOWED, 4)]);
+    // Denied: the refused master motion neither absorbs nor shadows, so DENIED's own core
+    // motion and ALLOWED's core motion are asked; the slave XI2 ButtonPress once, at the write.
+    assert_eq!(
+        per_client(&seen, DENIED),
+        vec![motion_xi2, core(DENIED, 6), press_xi2]
+    );
+    assert_eq!(
+        per_client(&seen, ALLOWED),
+        vec![core(ALLOWED, 6), core(ALLOWED, 4)]
+    );
 }
 
-/// A RRSetScreenSize copy carries its own window: DENIED's three copies name the root, the
-/// overlay and the root again, as event and window. A subject-only check cannot see a copy
+/// A RRSetScreenSize copy carries its own window: each receiver's three copies name the root,
+/// the overlay and the root again, as event and window. A subject-only check cannot see a copy
 /// whose window field is wrong.
 #[test]
 fn receive_resize_copies_carry_their_windows() {
@@ -1780,24 +1851,21 @@ fn receive_resize_copies_carry_their_windows() {
     resize_setup(&mut f);
     drain_all(&mut f);
     resize_drive(&mut f);
-    let order = f.state.clients[&DENIED.0].byte_order;
-    let copies: Vec<(u32, u32)> = split_frames(&f.drain(DENIED), order)
-        .into_iter()
-        .filter(|frame| frame[0] == 22)
-        .map(|frame| {
-            (
-                read_u32(&frame[4..8], order),
-                read_u32(&frame[8..12], order),
-            )
-        })
-        .collect();
-    assert_eq!(
-        copies,
-        vec![
-            (ROOT_WINDOW.0, ROOT_WINDOW.0),
-            (COMPOSITE_OVERLAY_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
-            (ROOT_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
-        ],
-        "R2 root, R3 overlay, R4 parent (the overlay as window)"
-    );
+    for client in [DENIED, ALLOWED] {
+        let order = f.state.clients[&client.0].byte_order;
+        let copies: Vec<(u32, u32)> = split_frames(&f.drain(client), order)
+            .into_iter()
+            .filter(|frame| frame[0] == 22)
+            .map(|frame| (dec32(&frame[4..8], order), dec32(&frame[8..12], order)))
+            .collect();
+        assert_eq!(
+            copies,
+            vec![
+                (ROOT_WINDOW.0, ROOT_WINDOW.0),
+                (COMPOSITE_OVERLAY_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+                (ROOT_WINDOW.0, COMPOSITE_OVERLAY_WINDOW.0),
+            ],
+            "{client:?}: R2 root, R3 overlay, R4 parent (the overlay as window)"
+        );
+    }
 }
