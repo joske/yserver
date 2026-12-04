@@ -40,6 +40,24 @@ fn setup_k4(f: &mut NotifyFixture) {
     }
 }
 
+/// Shared focused-release fixture: the legacy selector at FOCUS makes a
+/// suppressed selection at CHILD observable if it incorrectly continues.
+fn setup_k5_suppressed_base(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, B, FOCUS, KEY_RELEASE);
+}
+
+fn setup_k5_xi2_release(f: &mut NotifyFixture) {
+    setup_k5_suppressed_base(f);
+    select_xi2(f, A, CHILD, DEVICEID_MASTER_KEYBOARD, XI_KEY_RELEASE);
+}
+
+fn setup_k5_detectable(f: &mut NotifyFixture) {
+    setup_k5_suppressed_base(f);
+    select_core(f, A, CHILD, KEY_RELEASE);
+    set_detectable_repeat(f, A);
+}
+
 /// Slave origin with the master transition rejected: the core form is excluded
 /// on this path. A selects slave XI2 and core on CHILD; B slave XI2 on FOCUS.
 fn setup_k5b(f: &mut NotifyFixture) {
@@ -267,6 +285,20 @@ const K4_SCENARIO: Scenario = Scenario {
     order: CallOrder::Total,
 };
 
+const K5_XI2_SUPPRESSED_SCENARIO: Scenario = Scenario {
+    setup: setup_k5_xi2_release,
+    steps: &[SYNTH_RELEASE],
+    allow: NOTHING,
+    order: CallOrder::Total,
+};
+
+const K5_DETECTABLE_SCENARIO: Scenario = Scenario {
+    setup: setup_k5_detectable,
+    steps: &[SYNTH_RELEASE],
+    allow: NOTHING,
+    order: CallOrder::Total,
+};
+
 const K5B_SCENARIO: Scenario = Scenario {
     setup: setup_k5b,
     steps: &[SLAVE_PRESS],
@@ -417,6 +449,18 @@ const ROWS: &[InputRow] = &[
             ),
             &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
         ),
+    },
+    InputRow {
+        name: "k5_suppressed_xi2_release_stops_without_a_check",
+        scenario: &K5_XI2_SUPPRESSED_SCENARIO,
+        deny: &[(A, CallKind::Xi2, CHILD)],
+        denied: NOTHING,
+    },
+    InputRow {
+        name: "k5_suppressed_detectable_core_release_stops_without_a_check",
+        scenario: &K5_DETECTABLE_SCENARIO,
+        deny: &[(A, CallKind::Core, CHILD)],
+        denied: NOTHING,
     },
     InputRow {
         name: "k5b_form_excluded_by_the_include_flags_still_stops",

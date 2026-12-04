@@ -1046,6 +1046,7 @@ struct StepRun {
     request: Option<(u32, u8, u8)>,
     hooks: Vec<RecordedExtensionCheck>,
     replies: Vec<(u32, u8)>,
+    grab: Vec<Grab>,
 }
 
 struct Run {
@@ -1190,6 +1191,9 @@ pub(super) enum Step {
     /// writes the stored ones, not necessarily the previous step's); none means
     /// the previous step's event.
     Request(fn(&mut NotifyFixture), &'static [Step]),
+    /// Compare cumulative output, Receive calls and grab/freeze/queue facts at
+    /// this boundary in the scenario, before a later thaw or replay.
+    Checkpoint(Outcome),
 }
 
 /// How a scenario's Receive trace is compared: in total order, or in order per
@@ -1295,7 +1299,7 @@ pub(super) struct InputRow {
 fn step_events(scenario: &Scenario) -> Vec<Vec<Drive>> {
     let event = |step: &Step| match step {
         Step::Event(drive) => Some(*drive),
-        Step::Request(..) => None,
+        Step::Request(..) | Step::Checkpoint(..) => None,
     };
     let mut current = scenario.steps.iter().find_map(event);
     scenario
@@ -1306,6 +1310,7 @@ fn step_events(scenario: &Scenario) -> Vec<Vec<Drive>> {
                 current = Some(*drive);
                 vec![*drive]
             }
+            Step::Checkpoint(..) => Vec::new(),
             Step::Request(_, []) => {
                 vec![current.expect("a scenario drives at least one event")]
             }
@@ -1317,7 +1322,7 @@ fn step_events(scenario: &Scenario) -> Vec<Vec<Drive>> {
 /// Runs a scenario from a fresh fixture. `policy` is `None` for no policy, or
 /// the calls to deny under a recording policy. Frames and Receive calls are
 /// attributed to the step that made them.
-fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run {
+fn play(name: &str, mode: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run {
     let mut f = NotifyFixture::new();
     (scenario.setup)(&mut f);
     f.state.clients.get_mut(&A).expect("client A").byte_order = ClientByteOrder::BigEndian;
@@ -1351,6 +1356,7 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
         match step {
             Step::Event(event) => drive(&mut f, *event),
             Step::Request(request, _) => request(&mut f),
+            Step::Checkpoint(_) => {}
         }
         let sent = take_sent_requests();
         assert_eq!(
@@ -1379,7 +1385,20 @@ fn play(name: &str, scenario: &Scenario, policy: Option<&'static [Call]>) -> Run
             request,
             hooks,
             replies,
+            grab: grab_facts(&f.state),
         });
+        if let Step::Checkpoint(want) = step {
+            check_checkpoint(
+                name,
+                mode,
+                scenario,
+                &clients,
+                &step_runs,
+                index,
+                want,
+                mode != "no-policy",
+            );
+        }
     }
     assert!(
         client_io::failed_writers(&f.state.clients).is_empty(),
@@ -1514,8 +1533,8 @@ fn canonical_call(call: &Call) -> Seen {
     expected_call(call, 0)
 }
 
-fn receive_calls(name: &str, run: &Run) -> Vec<((usize, usize), Seen, Vec<u16>)> {
-    run.steps
+fn receive_calls(name: &str, steps: &[StepRun]) -> Vec<((usize, usize), Seen, Vec<u16>)> {
+    steps
         .iter()
         .enumerate()
         .flat_map(|(step, record)| {
@@ -1553,6 +1572,7 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
             .collect();
         let expected_dispatch = match step {
             Step::Event(_) => None,
+            Step::Checkpoint(..) => None,
             Step::Request(..) => {
                 let (client, major, data) = step_run.request.unwrap_or_else(|| {
                     panic!("{name} [{mode}]: request step {step_index} did not record its request")
@@ -1589,7 +1609,7 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
 /// call names the event of the step that made it (`Core(0)` below).
 fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &Outcome) {
     check_hooks(name, mode, scenario, run);
-    let got: Vec<Seen> = receive_calls(name, run)
+    let got: Vec<Seen> = receive_calls(name, &run.steps)
         .iter()
         .map(|(_, call, evs)| canonical_seen(call, evs))
         .collect();
@@ -1651,6 +1671,81 @@ fn check_outcome(name: &str, mode: &str, scenario: &Scenario, run: &Run, want: &
     );
 }
 
+fn check_checkpoint(
+    name: &str,
+    mode: &str,
+    scenario: &Scenario,
+    clients: &[ClientBytes],
+    steps: &[StepRun],
+    boundary: usize,
+    want: &Outcome,
+    check_calls: bool,
+) {
+    let mut got_frames = Vec::new();
+    for client in clients {
+        for (step, _, frame) in client_frames(client) {
+            if step <= boundary
+                && let Some(input) = &frame.input
+            {
+                got_frames.push((client.client, input.kind, input.window));
+            }
+        }
+    }
+    assert_eq!(
+        grouped(
+            got_frames
+                .into_iter()
+                .map(|(client, kind, window)| (client, (kind, window)))
+        ),
+        grouped(
+            want.frames
+                .iter()
+                .map(|&(client, kind, window)| (client, (kind, window)))
+        ),
+        "{name} [{mode}]: checkpoint after step {boundary} frames per client"
+    );
+
+    if check_calls {
+        let got_calls: Vec<Seen> = receive_calls(name, steps)
+            .into_iter()
+            .filter(|((step, _), _, _)| *step <= boundary)
+            .map(|(_, call, events)| canonical_seen(&call, &events))
+            .collect();
+        let expected_calls: Vec<Seen> = want.calls.iter().map(canonical_call).collect();
+        let calls_match = match scenario.order {
+            CallOrder::Total => got_calls == expected_calls,
+            CallOrder::PerClient => {
+                grouped(
+                    got_calls
+                        .iter()
+                        .map(|(client, names, window)| (*client, (names.clone(), *window))),
+                ) == grouped(
+                    expected_calls
+                        .iter()
+                        .map(|(client, names, window)| (*client, (names.clone(), *window))),
+                )
+            }
+        };
+        assert!(
+            calls_match,
+            "{name} [{mode}]: checkpoint after step {boundary} Receive calls ({:?}) differ\n  got:  {got_calls:?}\n  want: {expected_calls:?}",
+            scenario.order
+        );
+    }
+
+    let expected_grab = want.grab.unwrap_or_else(|| {
+        panic!("{name}: checkpoint after step {boundary} must state grab and queue facts")
+    });
+    assert_eq!(
+        steps[boundary].grab, expected_grab,
+        "{name} [{mode}]: checkpoint after step {boundary} grab, freeze and queue facts"
+    );
+    assert!(
+        want.moved.is_empty(),
+        "{name}: a checkpoint has no moved frames"
+    );
+}
+
 /// Exercises the real runner and verifies its stated outcome rejects a swap
 /// between two named events produced by one multi-event request step.
 pub(super) fn assert_swapped_request_calls_fail(
@@ -1662,9 +1757,9 @@ pub(super) fn assert_swapped_request_calls_fail(
     first_event: u16,
     second_event: u16,
 ) {
-    let run = play(name, scenario, Some(&[]));
+    let run = play(name, "allow-all", scenario, Some(&[]));
     check_outcome(name, "allow-all", scenario, &run, &scenario.allow);
-    let calls = receive_calls(name, &run);
+    let calls = receive_calls(name, &run.steps);
     let call_position = |event| {
         calls
             .iter()
@@ -1710,8 +1805,8 @@ pub(super) fn assert_swapped_request_calls_fail(
 /// freeze facts are compared exactly.
 fn check_input_row(row: &InputRow) {
     let (name, scenario) = (row.name, row.scenario);
-    let plain = play(name, scenario, None);
-    let allow = play(name, scenario, Some(&[]));
+    let plain = play(name, "no-policy", scenario, None);
+    let allow = play(name, "allow-all", scenario, Some(&[]));
     let bytes = |run: &Run| {
         run.clients
             .iter()
@@ -1746,7 +1841,7 @@ fn check_input_row(row: &InputRow) {
         assert_eq!(allow.grab, facts, "{name}: allow-all grab and freeze state");
     }
 
-    let denied = play(name, scenario, Some(row.deny));
+    let denied = play(name, "denial", scenario, Some(row.deny));
     check_outcome(name, "denial", scenario, &denied, &row.denied);
     assert_eq!(denied.state, allow.state, "{name}: denial changed state");
     let expected_grab = row
@@ -1854,6 +1949,7 @@ mod batch_naming {
                 request: None,
                 hooks: Vec::new(),
                 replies: Vec::new(),
+                grab: Vec::new(),
             }],
             state: String::new(),
             grab: Vec::new(),
@@ -1925,6 +2021,7 @@ mod batch_naming {
                 request: Some((A, 35, 0)),
                 hooks: vec![receive_check(4), receive_check(4)],
                 replies: Vec::new(),
+                grab: Vec::new(),
             }],
             state: String::new(),
             grab: Vec::new(),

@@ -200,6 +200,32 @@ fn allow_slave<const MODE: u8>(f: &mut NotifyFixture) {
     request(f, A, XI_MAJOR, XI_ALLOW_EVENTS, &body);
 }
 
+fn replay_slave(f: &mut NotifyFixture) {
+    const XI1_ALLOW_DEVICE_EVENTS: u8 = 19;
+    let mut body = Vec::new();
+    body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
+    body.extend_from_slice(&[XI_REPLAY_DEVICE, DEVICEID_XTEST_POINTER as u8, 0, 0]);
+    request(f, SEND_CLIENT, XI_MAJOR, XI1_ALLOW_DEVICE_EVENTS, &body);
+}
+
+/// A synchronous XI1 `GrabDeviceButton` by `owner` on `window`, any button
+/// and modifier, installed directly for the replay fixture.
+fn xi1_passive_grab(f: &mut NotifyFixture, owner: u32, window: u32, sync: bool) {
+    f.state
+        .xi1_passive_grabs
+        .push(crate::server::Xi1PassiveGrab {
+            owner: ClientId(owner),
+            deviceid: DEVICEID_XTEST_POINTER,
+            grab_window: ResourceId(window),
+            detail: 0,
+            modifiers: 0x8000,
+            owner_events: false,
+            this_mode: u8::from(!sync),
+            other_mode: 1,
+            is_key: false,
+        });
+}
+
 // ---- setups --------------------------------------------------------------
 //
 // A is the grab owner and B the foreign selector in the grab rows; the grab
@@ -273,6 +299,24 @@ fn setup_p7(f: &mut NotifyFixture) {
         },
     );
     select_xi2(f, B, CHILD, DEVICEID_MASTER_POINTER, XI_BUTTON_PRESS);
+}
+
+/// Shared owner-events fixture with A's eligible natural copy at the
+/// ancestor. The p8 and p10 variants differ only in who selects on CHILD.
+fn setup_p8_p10_ancestor(f: &mut NotifyFixture) {
+    tree(f);
+    select_core(f, A, FOCUS, CORE_BUTTON_PRESS);
+    grab_pointer(f, A, ROOT, true, CORE_BUTTON_PRESS);
+}
+
+fn setup_p8(f: &mut NotifyFixture) {
+    setup_p8_p10_ancestor(f);
+    select_core(f, A, CHILD, CORE_BUTTON_PRESS);
+}
+
+fn setup_p10(f: &mut NotifyFixture) {
+    setup_p8_p10_ancestor(f);
+    select_core(f, B, CHILD, CORE_BUTTON_PRESS);
 }
 
 /// The core grab window is C itself: A core on C (denied), B master XI2 on C
@@ -413,6 +457,13 @@ fn setup_p20(f: &mut NotifyFixture) {
     );
 }
 
+/// The replay competition shares p20's selectors; the requester owns a sync
+/// passive grab on FOCUS so ReplayThisDevice re-runs the CHILD selection walk.
+fn setup_p28(f: &mut NotifyFixture) {
+    setup_p20(f);
+    xi1_passive_grab(f, SEND_CLIENT, FOCUS, true);
+}
+
 fn setup_p21(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, ROOT, DEVICEID_MASTER_POINTER, XI_RAW_BUTTON_PRESS);
@@ -551,6 +602,52 @@ const fn xi1_implicit(owner: u32, window: u32) -> Grab {
         window,
     }
 }
+
+const P28_ACTIVATED: &[Grab] = &[
+    xi1_implicit(SEND_CLIENT, FOCUS),
+    Grab::Freeze {
+        device: DEVICEID_XTEST_POINTER,
+        state: Xi1SyncState::FrozenWithEvent,
+        other: None,
+        stored: Some(Held::Xi1Routed {
+            evcode: crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+            detail: 1,
+        }),
+    },
+];
+
+const P28_PRESS: Scenario = Scenario {
+    setup: setup_p28,
+    steps: &[press(XTEST_SLAVE)],
+    allow: with_grab(
+        frames_and_calls(
+            &[(SEND_CLIENT, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS)],
+            &[(SEND_CLIENT, XI1_PRESS_CALL, FOCUS)],
+        ),
+        P28_ACTIVATED,
+    ),
+    order: CallOrder::PerClient,
+};
+
+const P28_REPLAY: Scenario = Scenario {
+    steps: &[press(XTEST_SLAVE), Step::Request(replay_slave, &[])],
+    allow: with_grab(
+        frames_and_calls(
+            &[
+                (SEND_CLIENT, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS),
+                (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+                (B, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+            ],
+            &[
+                (SEND_CLIENT, XI1_PRESS_CALL, FOCUS),
+                (A, XI1_PRESS_CALL, CHILD),
+                (B, XI1_PRESS_CALL, CHILD),
+            ],
+        ),
+        &[xi1_implicit(B, CHILD)],
+    ),
+    ..P28_PRESS
+};
 
 /// The master pointer's freeze while a sync grab holds the activating press.
 const FROZEN_BY_PRESS: Grab = Grab::Freeze {
@@ -897,6 +994,41 @@ const ROWS: &[InputRow] = &[
             ..NOTHING
         },
     },
+    InputRow {
+        name: "p8_denied_owner_copy_continues_the_natural_walk",
+        scenario: &Scenario {
+            setup: setup_p8,
+            steps: &[press(XTEST_MASTER)],
+            allow: A_CORE_CHILD,
+            order: CallOrder::Total,
+        },
+        deny: &[(A, CallKind::Core, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Core, FOCUS)],
+            moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
+            calls: &[(A, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            grab: None,
+        },
+    },
+    InputRow {
+        name: "p10_denied_foreign_selector_does_not_reject",
+        scenario: &Scenario {
+            setup: setup_p10,
+            steps: &[press(XTEST_MASTER)],
+            allow: frames_and_calls(
+                &[(A, Kind::Core, ROOT)],
+                &[(B, CallKind::Core, CHILD), (A, CallKind::Core, ROOT)],
+            ),
+            order: CallOrder::Total,
+        },
+        deny: &[(B, CallKind::Core, CHILD)],
+        denied: Outcome {
+            frames: &[(A, Kind::Core, FOCUS)],
+            moved: &[moved(A, Kind::Core, FOCUS, CHILD, P_EVENT)],
+            calls: &[(B, CallKind::Core, CHILD), (A, CallKind::Core, FOCUS)],
+            grab: None,
+        },
+    },
     // Mutation: the core fallback takes the memo's result for (A, G, core)
     // instead of a fresh check (this row then has one call for A, not two).
     InputRow {
@@ -1236,6 +1368,27 @@ const ROWS: &[InputRow] = &[
             frames_and_calls(
                 &[(A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD)],
                 &[(A, XI1_PRESS_CALL, CHILD), (B, XI1_PRESS_CALL, CHILD)],
+            ),
+            &[xi1_implicit(A, CHILD)],
+        ),
+    },
+    // Replay re-runs the same-window competition: B has the grab class but its
+    // XI1 copy is denied, so A receives the press and owns the implicit grab.
+    InputRow {
+        name: "p28_thawed_xi1_press_picks_the_owner_from_allowed",
+        scenario: &P28_REPLAY,
+        deny: &[(B, XI1_PRESS_CALL, CHILD)],
+        denied: with_grab(
+            frames_and_calls(
+                &[
+                    (SEND_CLIENT, Kind::Xi1(DEVICEID_XTEST_POINTER), FOCUS),
+                    (A, Kind::Xi1(DEVICEID_XTEST_POINTER), CHILD),
+                ],
+                &[
+                    (SEND_CLIENT, XI1_PRESS_CALL, FOCUS),
+                    (A, XI1_PRESS_CALL, CHILD),
+                    (B, XI1_PRESS_CALL, CHILD),
+                ],
             ),
             &[xi1_implicit(A, CHILD)],
         ),

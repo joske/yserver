@@ -23,6 +23,7 @@ const XTEST_SLAVE_KEYBOARD: InputOrigin = InputOrigin::XTest(DEVICEID_XTEST_KEYB
 const CORE_BUTTON_PRESS: u32 = 1 << 2;
 const CORE_MOTION: u32 = 1 << 6;
 const XI_BUTTON_PRESS: u32 = 1 << 4;
+const XI_KEY_PRESS: u32 = 1 << 2;
 const XI_RAW_KEY_PRESS: u32 = 1 << 13;
 const MOTION_TO: (i16, i16) = (125, 125);
 const FOCUS_EVENT: (i16, i16) = (20, 20);
@@ -104,6 +105,7 @@ fn setup_r4_replay_pointer(f: &mut NotifyFixture) {
 fn setup_r5_replay_keyboard(f: &mut NotifyFixture) {
     tree(f);
     select_core(f, B, FOCUS, KEY_PRESS);
+    select_xi2(f, B, FOCUS, DEVICEID_MASTER_KEYBOARD, XI_KEY_PRESS);
     grab_key(f, A, ROOT, false, true);
 }
 
@@ -204,6 +206,128 @@ const R1_PHYSICAL_PASSIVE_GRAB: Grab = Grab::SlavePointer {
     },
 };
 
+const R1_XTEST_PRESS_STORED: Grab = Grab::Freeze {
+    device: DEVICEID_XTEST_POINTER,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostPointer {
+        kind: PointerEventKind::ButtonPress,
+        detail: 1,
+    }),
+};
+
+const PHYSICAL_POINTER_PRESS_STORED: Grab = Grab::Freeze {
+    device: PHYSICAL_DEVICE,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostPointer {
+        kind: PointerEventKind::ButtonPress,
+        detail: 1,
+    }),
+};
+
+const R1_XTEST_XI1_QUEUED: Grab = Grab::Queued {
+    device: DEVICEID_XTEST_POINTER,
+    held: Held::Xi1Routed {
+        evcode: crate::server::XI_FIRST_EVENT + XI_DEVICE_BUTTON_PRESS_OFFSET,
+        detail: 1,
+    },
+};
+
+const R1_PHYSICAL_XI1_QUEUED: Grab = Grab::Queued {
+    device: PHYSICAL_DEVICE,
+    held: Held::Xi1Routed {
+        evcode: crate::server::XI_FIRST_EVENT + XI_DEVICE_BUTTON_PRESS_OFFSET,
+        detail: 1,
+    },
+};
+
+const R1_QUEUE_CHECKPOINT: Outcome = with_grab(
+    frames_and_calls(
+        &[
+            (A, Kind::Xi2(DEVICEID_XTEST_POINTER), ROOT),
+            (A, Kind::Xi2(PHYSICAL_DEVICE), ROOT),
+        ],
+        &[(A, CallKind::Xi2, ROOT), (A, CallKind::Xi2, ROOT)],
+    ),
+    &[
+        A_ROOT_KEYBOARD_GRAB,
+        XTEST_POINTER_DETACHED,
+        PHYSICAL_POINTER_DETACHED,
+        R1_XTEST_PASSIVE_GRAB,
+        R1_PHYSICAL_PASSIVE_GRAB,
+        Grab::Freeze {
+            device: DEVICEID_MASTER_KEYBOARD,
+            state: Xi1SyncState::FrozenNoEvent,
+            other: None,
+            stored: None,
+        },
+        R1_XTEST_PRESS_STORED,
+        PHYSICAL_POINTER_PRESS_STORED,
+        R1_XTEST_XI1_QUEUED,
+        R1_PHYSICAL_XI1_QUEUED,
+    ],
+);
+
+const CORE_POINTER_PRESS_FROZEN: Grab = Grab::Freeze {
+    device: DEVICEID_MASTER_POINTER,
+    state: Xi1SyncState::FrozenWithEvent,
+    other: None,
+    stored: Some(Held::HostPointer {
+        kind: PointerEventKind::ButtonPress,
+        detail: 1,
+    }),
+};
+
+const MASTER_POINTER_MOTION_QUEUED: Grab = Grab::Queued {
+    device: DEVICEID_MASTER_POINTER,
+    held: Held::HostPointer {
+        kind: PointerEventKind::MotionNotify,
+        detail: 0,
+    },
+};
+
+const R6_QUEUE_CHECKPOINT: Outcome = with_grab(
+    frames_and_calls(
+        &[(A, Kind::Core, ROOT)],
+        &[(A, CORE_BUTTON_PRESS_CALL, ROOT)],
+    ),
+    &[
+        PASSIVE_CORE_POINTER,
+        CORE_POINTER_PRESS_FROZEN,
+        MASTER_POINTER_MOTION_QUEUED,
+    ],
+);
+
+const R7_QUEUE_CHECKPOINT: Outcome = with_grab(
+    NOTHING,
+    &[
+        A_ROOT_KEYBOARD_GRAB,
+        Grab::Freeze {
+            device: DEVICEID_MASTER_KEYBOARD,
+            state: Xi1SyncState::FrozenNoEvent,
+            other: None,
+            stored: None,
+        },
+        Grab::Queued {
+            device: DEVICEID_MASTER_KEYBOARD,
+            held: Held::RawKey {
+                pressed: true,
+                keycode: KEYCODE,
+            },
+        },
+        Grab::Queued {
+            device: DEVICEID_MASTER_KEYBOARD,
+            held: Held::HostKeyTransition {
+                pressed: true,
+                keycode: KEYCODE,
+                master: true,
+                synthetic: false,
+            },
+        },
+    ],
+);
+
 const R4_REPLAY: Scenario = Scenario {
     setup: setup_r4_replay_pointer,
     steps: &[
@@ -240,11 +364,11 @@ const R5_REPLAY: Scenario = Scenario {
     ],
     allow: with_grab(
         frames_and_calls(
-            &[(A, Kind::Core, ROOT), (B, Kind::Core, FOCUS)],
             &[
-                (A, CORE_KEY_PRESS_CALL, ROOT),
-                (B, CORE_KEY_PRESS_CALL, FOCUS),
+                (A, Kind::Core, ROOT),
+                (B, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), FOCUS),
             ],
+            &[(A, CORE_KEY_PRESS_CALL, ROOT), (B, CallKind::Xi2, FOCUS)],
         ),
         &[],
     ),
@@ -256,6 +380,7 @@ const R1_XI1_THAW: Scenario = Scenario {
     steps: &[
         button_press(XTEST_SLAVE_POINTER),
         button_press(PHYSICAL_POINTER),
+        Step::Checkpoint(R1_QUEUE_CHECKPOINT),
         Step::Request(allow_core_events::<6>, &[]),
     ],
     allow: with_grab(
@@ -289,6 +414,7 @@ const R7_THAW: Scenario = Scenario {
     steps: &[
         raw_key_press(XTEST_SLAVE_KEYBOARD),
         key_press(XTEST_SLAVE_KEYBOARD),
+        Step::Checkpoint(R7_QUEUE_CHECKPOINT),
         Step::Request(
             allow_core_events::<3>,
             &[
@@ -318,6 +444,7 @@ const R6_THAW: Scenario = Scenario {
     steps: &[
         button_press(XTEST_MASTER_POINTER),
         motion(XTEST_MASTER_POINTER),
+        Step::Checkpoint(R6_QUEUE_CHECKPOINT),
         Step::Request(allow_core_events::<0>, &[]),
     ],
     allow: with_grab(
@@ -437,11 +564,8 @@ const ROWS: &[InputRow] = &[
         deny: &[(A, CORE_KEY_PRESS_CALL, ROOT)],
         denied: with_grab(
             frames_and_calls(
-                &[(B, Kind::Core, FOCUS)],
-                &[
-                    (A, CORE_KEY_PRESS_CALL, ROOT),
-                    (B, CORE_KEY_PRESS_CALL, FOCUS),
-                ],
+                &[(B, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), FOCUS)],
+                &[(A, CORE_KEY_PRESS_CALL, ROOT), (B, CallKind::Xi2, FOCUS)],
             ),
             &[],
         ),
@@ -453,11 +577,13 @@ const ROWS: &[InputRow] = &[
         scenario: &R5_REPLAY,
         deny: &[
             (A, CORE_KEY_PRESS_CALL, ROOT),
+            (B, CallKind::Xi2, FOCUS),
             (B, CORE_KEY_PRESS_CALL, FOCUS),
         ],
         denied: with_grab(
             calls_only(&[
                 (A, CORE_KEY_PRESS_CALL, ROOT),
+                (B, CallKind::Xi2, FOCUS),
                 (B, CORE_KEY_PRESS_CALL, FOCUS),
             ]),
             &[],
