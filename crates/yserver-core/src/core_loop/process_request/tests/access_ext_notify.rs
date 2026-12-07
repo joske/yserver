@@ -256,6 +256,7 @@ fn setup_split_clip_damage(f: &mut NotifyFixture) {
 
 #[derive(Debug)]
 struct ClearDamageRun {
+    sender_bytes: Vec<u8>,
     denied_bytes: Vec<u8>,
     allowed_bytes: Vec<u8>,
     denied_frames: Vec<Vec<u8>>,
@@ -267,6 +268,7 @@ struct ClearDamageRun {
 
 fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
     let mut f = NotifyFixture::new();
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
     setup_split_clip_damage(&mut f);
     let calls = policy.map(|deny| {
         let deny = deny.to_vec();
@@ -284,6 +286,7 @@ fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
     body.extend_from_slice(&0_i16.to_le_bytes());
     body.extend_from_slice(&0_u16.to_le_bytes());
     body.extend_from_slice(&0_u16.to_le_bytes());
+    f.drain(SENDER);
     f.request(
         SENDER,
         SequenceNumber(61),
@@ -295,12 +298,14 @@ fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
         &body,
     )
     .expect("ClearArea through production dispatcher");
+    let sender_bytes = f.drain(SENDER);
     let denied_bytes = f.drain(DENIED);
     let allowed_bytes = f.drain(ALLOWED);
     let trace = calls.map_or_else(Vec::new, |calls| {
         receive_trace("DamageNotify ClearArea", "policy", &calls.lock().unwrap())
     });
     ClearDamageRun {
+        sender_bytes,
         denied_frames: damage_frames(&f, DENIED, &denied_bytes),
         allowed_frames: damage_frames(&f, ALLOWED, &allowed_bytes),
         denied_bytes,
@@ -349,7 +354,10 @@ fn assert_delta_reports(frames: &[Vec<u8>], report_count: usize, drawable: Resou
 // description each and this report-count assertion fails. Mutation: memoize
 // by (owner, drawable); ALLOWED then gets one call instead of two. Mutation:
 // set damage_notify_flush_pending only after an allowed report; all-denied
-// state differs from the no-policy snapshot.
+// state differs from the no-policy snapshot. Mutation: leave report state at
+// its reset values; the pinned post-ClearArea state fails. Mutation: encode a
+// different Damage ID; the pinned wire-order IDs fail. Mutation: emit an X
+// error to the ClearArea issuer; its drained stream is no longer empty.
 #[test]
 fn d1_delta_report_is_one_decision() {
     let plain = run_split_clip_clear(None);
@@ -358,12 +366,78 @@ fn d1_delta_report_is_one_decision() {
     assert_eq!(allow.allowed_bytes, plain.allowed_bytes);
     assert_delta_reports(&plain.denied_frames, 1, DAMAGE_WINDOW);
     assert_delta_reports(&plain.allowed_frames, 2, DAMAGE_WINDOW);
+    assert_eq!(
+        plain
+            .denied_frames
+            .iter()
+            .map(|frame| dec32(&frame[8..12], ClientByteOrder::LittleEndian))
+            .collect::<Vec<_>>(),
+        [DAMAGE_DENIED_FIRST, DAMAGE_DENIED_FIRST]
+    );
+    assert_eq!(
+        plain
+            .allowed_frames
+            .iter()
+            .map(|frame| dec32(&frame[8..12], ClientByteOrder::LittleEndian))
+            .collect::<Vec<_>>(),
+        [
+            DAMAGE_ALLOWED_FIRST,
+            DAMAGE_ALLOWED_FIRST,
+            DAMAGE_ALLOWED_SECOND,
+            DAMAGE_ALLOWED_SECOND
+        ]
+    );
     let clip_areas = [(0, 0, 200, 75), (0, 75, 100, 75)];
     assert_eq!(damage_areas(&plain.denied_frames), clip_areas);
     assert_eq!(
         damage_areas(&plain.allowed_frames),
         [clip_areas, clip_areas].concat()
     );
+    let expected_rects = vec![
+        RegionRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 75,
+        },
+        RegionRect {
+            x: 0,
+            y: 75,
+            width: 100,
+            height: 75,
+        },
+    ];
+    let expected_geometry = Some(x11damage::Rectangle {
+        x: 70,
+        y: 70,
+        width: 200,
+        height: 150,
+    });
+    assert_eq!(
+        plain.damage_state,
+        vec![
+            (
+                DAMAGE_DENIED_FIRST,
+                expected_rects.clone(),
+                true,
+                expected_geometry,
+            ),
+            (
+                DAMAGE_ALLOWED_FIRST,
+                expected_rects.clone(),
+                true,
+                expected_geometry,
+            ),
+            (
+                DAMAGE_ALLOWED_SECOND,
+                expected_rects,
+                true,
+                expected_geometry,
+            ),
+        ],
+        "ClearArea advances every Damage object's report state"
+    );
+    assert!(plain.flush_pending, "ClearArea sets the damage flush latch");
 
     let denied_one = run_split_clip_clear(Some(&[DENIED]));
     assert!(
@@ -386,6 +460,18 @@ fn d1_delta_report_is_one_decision() {
     assert!(denied_both.allowed_bytes.is_empty());
     assert_eq!(denied_both.damage_state, plain.damage_state);
     assert_eq!(denied_both.flush_pending, plain.flush_pending);
+
+    for (mode, run) in [
+        ("no policy", &plain),
+        ("allow-all", &allow),
+        ("one-owner denial", &denied_one),
+        ("all-denied", &denied_both),
+    ] {
+        assert!(
+            run.sender_bytes.is_empty(),
+            "{mode}: ClearArea issuer gets no error"
+        );
+    }
 
     for (mode, trace) in [
         ("allow-all", &allow.trace),
@@ -430,6 +516,7 @@ struct SubtractDamageRun {
 
 fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
     let mut f = NotifyFixture::new();
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
     create_notify_window(&mut f, DENIED, SUBTRACT_WINDOW);
     let _ = f.state.resources.map_window(SUBTRACT_WINDOW);
     let old_rects = vec![

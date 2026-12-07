@@ -630,26 +630,29 @@ fn write_pending_notify_reports(
 
         // A departing client can still be present while teardown repaints.
         // With policy enabled its transport would discard this copy, so do
-        // not ask Receive; without policy keep the historical write attempt.
-        if state.policies_installed()
-            && state.clients.get(&owner.0).is_none_or(|client| client.gone)
-        {
-            start = end;
-            continue;
-        }
-
-        let descriptions =
-            vec![
-                EventDescription::extension(DAMAGE_FIRST_EVENT, DAMAGE_MAJOR_OPCODE, 0);
-                report.len()
-            ];
-        let events = EventBatch::new(&descriptions);
-        if receive_allows(
-            state,
-            owner,
-            EventSubject::Drawable(ResourceId(first.drawable)),
-            &events,
-        ) {
+        // not ask Receive. Without policy preserve the historical write
+        // attempt and avoid building descriptors on this hot path.
+        let allowed = if state.policies_installed() {
+            if state.clients.get(&owner.0).is_none_or(|client| client.gone) {
+                false
+            } else {
+                let descriptions =
+                    vec![
+                        EventDescription::extension(DAMAGE_FIRST_EVENT, DAMAGE_MAJOR_OPCODE, 0);
+                        report.len()
+                    ];
+                let events = EventBatch::new(&descriptions);
+                receive_allows(
+                    state,
+                    owner,
+                    EventSubject::Drawable(ResourceId(first.drawable)),
+                    &events,
+                )
+            }
+        } else {
+            true
+        };
+        if allowed {
             for n in report {
                 let geometry = n.geometry;
                 let area = n.area;
