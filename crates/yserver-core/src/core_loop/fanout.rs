@@ -423,7 +423,7 @@ where
         if !seen.insert(cid.0) {
             continue;
         }
-        if receive.is_some() && !state.clients.contains_key(&cid.0) {
+        if receive.is_some() && state.clients.get(&cid.0).is_none_or(|client| client.gone) {
             continue;
         }
         if let Some((subject, events)) = receive

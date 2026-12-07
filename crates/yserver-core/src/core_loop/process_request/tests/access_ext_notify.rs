@@ -2,9 +2,10 @@
 
 use super::access_notify_support::{
     ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED, NOTIFY_RECEIVER_DENIED as DENIED,
-    NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row, check_row, enc32, request_opcodes,
+    NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row, check_row, enc32, receive_trace,
+    request_opcodes,
 };
-use crate::access::{EventDescription, EventSubject};
+use crate::access::{Decision, EventDescription, EventSubject};
 use yserver_protocol::x11::{
     ClientByteOrder, RequestHeader, ResourceId, SequenceNumber, shape as x11shape,
 };
@@ -126,7 +127,7 @@ fn effects(f: &NotifyFixture) -> String {
 }
 
 // Mutations: changing the checked subject to Global mismatches the Receive trace;
-// replacing checked fanout with unchecked fanout lets DENIED receive the frame.
+// ignoring Receive's decision while keeping the hook call lets DENIED receive the frame.
 const ROWS: &[Row] = &[Row {
     name: "S1 ShapeNotify from ShapeRectangles",
     setup,
@@ -143,4 +144,27 @@ fn selected_extension_notifications_match_receive_checks() {
     for row in ROWS {
         check_row(row);
     }
+}
+
+// Mutation: remove the `client.gone` policy-enabled precheck in shared fanout;
+// this records a Receive call for the gone DENIED selector.
+#[test]
+fn shape_notify_skips_gone_recipient_before_receive() {
+    let mut f = NotifyFixture::new();
+    setup(&mut f);
+    f.state.clients.get_mut(&DENIED.0).unwrap().gone = true;
+    let calls = f.install_policy(|_, _| Decision::Allow);
+
+    drive(&mut f);
+
+    let trace = receive_trace(
+        "gone ShapeNotify selector",
+        "policy",
+        &calls.lock().unwrap(),
+    );
+    assert_eq!(
+        trace.iter().map(|call| call.client).collect::<Vec<_>>(),
+        vec![ALLOWED],
+        "only the live ShapeNotify selector is asked to Receive"
+    );
 }
