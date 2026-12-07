@@ -588,6 +588,10 @@ fn x1_cursor_report_consumed_when_every_copy_is_denied() {
     );
 
     crate::core_loop::run::run_iteration_tail(&mut f.state, &mut f.backend);
+    assert!(
+        f.drain(DENIED).is_empty(),
+        "the consumed cursor report emits no copy on a second tail"
+    );
     assert_eq!(
         receive_trace("cursor report", "second tail", &calls.lock().unwrap()).len(),
         1,
@@ -728,9 +732,18 @@ fn run_rootless_owner_change(
 // the deny run below then finds an Owner event in the rootless queue.
 #[test]
 fn x2_bridge_owner_change_checked_before_queue() {
-    let (_baseline, selection, baseline_bytes, baseline_events, no_policy_calls) =
+    let (baseline, selection, baseline_bytes, baseline_events, no_policy_calls) =
         run_rootless_owner_change(None);
     assert!(no_policy_calls.is_empty());
+    super::access_notify_selection::assert_xfixes_event_matches_expected(
+        &baseline_bytes,
+        (0, 0),
+        1,
+        BRIDGE_SUBSCRIBER,
+        SELECTION_OWNER,
+        selection,
+        0,
+    );
     assert_eq!(
         baseline_events,
         [SelectionEvent::Owner {
@@ -738,6 +751,12 @@ fn x2_bridge_owner_change_checked_before_queue() {
             owner: Some(SELECTION_OWNER),
             time: 0,
         }]
+    );
+    let baseline_owner = baseline.state.selections.get(&selection).cloned();
+    assert!(
+        baseline_owner
+            .as_ref()
+            .is_some_and(|owner| owner.window == SELECTION_OWNER && owner.client == Some(SENDER))
     );
     let (allow, allow_selection, allow_bytes, allow_events, allow_calls) =
         run_rootless_owner_change(Some(false));
@@ -749,6 +768,11 @@ fn x2_bridge_owner_change_checked_before_queue() {
     assert_eq!(
         allow_events, baseline_events,
         "allow-all preserves queued owner change"
+    );
+    assert_eq!(
+        allow.state.selections.get(&selection),
+        baseline_owner.as_ref(),
+        "allow-all preserves the no-policy selection owner"
     );
     assert_eq!(
         allow_calls,
@@ -785,8 +809,8 @@ fn x2_bridge_owner_change_checked_before_queue() {
     );
     assert_eq!(
         denied.state.selections.get(&selection),
-        allow.state.selections.get(&selection),
-        "selection owner state advances despite the bridge denial"
+        baseline_owner.as_ref(),
+        "bridge denial preserves the no-policy selection owner"
     );
 }
 
@@ -852,11 +876,20 @@ fn run_client_close(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<u8>, Vec<Expec
 // a Receive call for the departing owner, which this assertion rejects.
 #[test]
 fn x4_client_close_skips_the_departing_client() {
-    let (_baseline, baseline_denied, baseline_allowed, no_policy_calls) = run_client_close(false);
+    let (baseline, baseline_denied, baseline_allowed, no_policy_calls) = run_client_close(false);
     assert!(no_policy_calls.is_empty());
     assert_eq!(
         split_frames(&baseline_denied, ClientByteOrder::LittleEndian).len(),
         1
+    );
+    assert_eq!(
+        baseline
+            .state
+            .selections
+            .get(&SELECTION)
+            .and_then(|owner| owner.client),
+        None,
+        "the selection is cleared without a policy"
     );
     let (denied, denied_bytes, allowed_bytes, calls) = run_client_close(true);
     assert!(
@@ -890,8 +923,19 @@ fn x4_client_close_skips_the_departing_client() {
         allowed_bytes, baseline_allowed,
         "allowed bytes match no-policy"
     );
+    let allowed_frames = split_frames(&allowed_bytes, ClientByteOrder::LittleEndian);
     assert_eq!(
-        split_frames(&allowed_bytes, ClientByteOrder::LittleEndian)[0][1],
+        allowed_frames.len(),
+        1,
+        "the allowed stream contains exactly one XFIXES notification"
+    );
+    assert_eq!(
+        allowed_frames[0][0],
+        crate::nested::XFIXES_FIRST_EVENT,
+        "the allowed frame is XFIXES SelectionNotify"
+    );
+    assert_eq!(
+        allowed_frames[0][1],
         x11xfixes::SELECTION_NOTIFY_CLIENT_CLOSE
     );
     assert_eq!(

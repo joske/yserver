@@ -202,13 +202,14 @@ pub(crate) fn note_owner(state: &mut ServerState, selection: AtomId, owner: u32,
     ) {
         return;
     }
-    if let Some(rootless) = state.rootless.as_mut() {
-        rootless.selection.events.push(SelectionEvent::Owner {
+    push(
+        state,
+        SelectionEvent::Owner {
             selection,
             owner: (owner != 0).then_some(ResourceId(owner)),
             time,
-        });
-    }
+        },
+    );
 }
 
 /// `window` was destroyed: its watch ends (`DeleteWindowFromAnyEvents`),

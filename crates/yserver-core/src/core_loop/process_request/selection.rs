@@ -315,8 +315,7 @@ fn fanout_xfixes_selection_notify(
 ) {
     use yserver_protocol::x11::xfixes as x11xfixes;
 
-    // Xorg's selection callbacks reach every listener of the change; the
-    // rootless host is one, for the selections it watches.
+    // The rootless bridge subscribes to every cause for selections it watches.
     crate::rootless::selection::note_owner(state, selection, owner_window, selection_timestamp);
     let description = EventDescription::extension(
         crate::nested::XFIXES_FIRST_EVENT,
