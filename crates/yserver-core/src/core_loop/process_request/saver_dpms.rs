@@ -92,8 +92,8 @@ pub(crate) fn apply_dpms_transition(
 
 /// Fan a `DPMSInfoNotify` GenericEvent out to every client
 /// currently subscribed via `DPMSSelectInput(DPMS_INFO_NOTIFY_MASK)`.
-/// Uses the existing `fanout_event_to_clients` helper for sequence
-/// + byte-order + per-client write_or_buffer handling.
+/// Each copy is checked with Receive (`Global` subject: a yserver event
+/// with no window) before the shared fanout writes it.
 fn emit_dpms_notify(state: &mut ServerState) {
     use crate::{
         access::{EventBatch, EventDescription, EventSubject},
