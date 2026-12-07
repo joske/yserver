@@ -69,7 +69,7 @@ pub(crate) const SHAPE_MAJOR_OPCODE: u8 = 141;
 pub(crate) const SHAPE_FIRST_EVENT: u8 = 64; // matches Xorg: ShapeNotify=64
 const SHAPE_FIRST_ERROR: u8 = 0; // SHAPE defines no errors (match Xorg: first_error=0)
 
-const SYNC_MAJOR_OPCODE: u8 = 142;
+pub(crate) const SYNC_MAJOR_OPCODE: u8 = 142;
 pub(crate) const SYNC_FIRST_EVENT: u8 = 83; // matches Xorg: Counter=83, Alarm=84
 pub(crate) const SYNC_FIRST_ERROR: u8 = 164;
 

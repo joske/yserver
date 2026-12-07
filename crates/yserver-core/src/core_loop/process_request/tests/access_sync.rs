@@ -258,6 +258,22 @@ fn sync_resource_calls(
         match call.hook {
             ExtensionHook::Resource => resources.push(call.clone()),
             ExtensionHook::Dispatch => dispatches.push(call),
+            ExtensionHook::Receive => {
+                assert_eq!(
+                    call.receive,
+                    Some(crate::access::EventSubject::Global),
+                    "only AlarmNotify Receive calls are expected in SYNC resource tests"
+                );
+                assert_eq!(
+                    call.events,
+                    Some(vec![crate::access::EventDescription::extension(
+                        crate::nested::SYNC_FIRST_EVENT + 1,
+                        crate::nested::SYNC_MAJOR_OPCODE,
+                        1,
+                    )]),
+                    "only the SYNC AlarmNotify descriptor is accepted"
+                );
+            }
             hook => panic!("unexpected {hook:?} for request {:?}", call.request),
         }
     }
@@ -1509,6 +1525,32 @@ fn sync_alarm_resource_requests_present_expected_checks() {
 
     let request = |minor| Some(RequestOpcodes { major: 142, minor });
     let recorded = calls.lock().unwrap();
+    let alarm_receives: Vec<_> = recorded
+        .iter()
+        .filter(|call| call.hook == ExtensionHook::Receive)
+        .collect();
+    assert_eq!(
+        alarm_receives.len(),
+        3,
+        "CreateAlarm, ChangeAlarm, and DestroyAlarm notify"
+    );
+    for (call, minor) in
+        alarm_receives
+            .iter()
+            .zip([sync::CREATE_ALARM, sync::CHANGE_ALARM, sync::DESTROY_ALARM])
+    {
+        assert_eq!(call.client, CLIENT);
+        assert_eq!(call.receive, Some(crate::access::EventSubject::Global));
+        assert_eq!(
+            call.events,
+            Some(vec![crate::access::EventDescription::extension(
+                crate::nested::SYNC_FIRST_EVENT + 1,
+                crate::nested::SYNC_MAJOR_OPCODE,
+                1,
+            )])
+        );
+        assert_eq!(call.request, Some(RequestOpcodes { major: 142, minor }));
+    }
     let resource_calls = sync_resource_calls(
         &recorded,
         &[

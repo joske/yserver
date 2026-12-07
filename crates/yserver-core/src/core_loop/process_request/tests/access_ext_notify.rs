@@ -14,7 +14,7 @@ use crate::{
 };
 use yserver_protocol::x11::{
     AtomId, ClientByteOrder, ClientId, CreateWindowRequest, RequestHeader, ResourceId,
-    SequenceNumber, damage as x11damage, shape as x11shape, xfixes as x11xfixes,
+    SequenceNumber, damage as x11damage, shape as x11shape, sync as x11sync, xfixes as x11xfixes,
     xfixes::RegionRect,
 };
 
@@ -48,6 +48,8 @@ const SUBTRACT_PARTS: u32 = 0x0051_0624;
 const ALIAS_WINDOW: ResourceId = ResourceId(0x0051_0631);
 const ALIAS_PIXMAP: ResourceId = ResourceId(0x0051_0632);
 const ALIAS_DAMAGE: u32 = 0x0051_0633;
+const ALARM_COUNTER: ResourceId = ResourceId(0x0051_0701);
+const ALARM_ID: ResourceId = ResourceId(0x0051_0702);
 
 fn damage_description() -> EventDescription {
     EventDescription::extension(
@@ -98,6 +100,53 @@ fn damage_areas(frames: &[Vec<u8>]) -> Vec<(i16, i16, u16, u16)> {
             )
         })
         .collect()
+}
+
+fn sync_i64_words(value: i64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let high = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let low = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+    [high.to_le_bytes(), low.to_le_bytes()].concat()
+}
+
+fn sync_counter_body(counter: ResourceId, value: i64) -> Vec<u8> {
+    [
+        counter.0.to_le_bytes().as_slice(),
+        sync_i64_words(value).as_slice(),
+    ]
+    .concat()
+}
+
+fn sync_alarm_body(alarm: ResourceId, mask: u32, values: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + values.len() * 4);
+    body.extend_from_slice(&alarm.0.to_le_bytes());
+    body.extend_from_slice(&mask.to_le_bytes());
+    for value in values {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    body
+}
+
+fn sync_request(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, body: &[u8]) {
+    f.request(
+        client,
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode: 142,
+            data: minor,
+            length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
+        },
+        body,
+    )
+    .expect("SYNC request through production dispatcher");
+}
+
+fn alarm_description() -> EventDescription {
+    EventDescription::extension(
+        crate::nested::SYNC_FIRST_EVENT + 1,
+        crate::nested::SYNC_MAJOR_OPCODE,
+        1,
+    )
 }
 
 fn damage_state(
@@ -1207,6 +1256,185 @@ fn effects_selection_destroy_row(f: &NotifyFixture) -> String {
     )
 }
 
+fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    sync_request(
+        f,
+        SENDER,
+        1,
+        x11sync::CREATE_COUNTER,
+        &sync_counter_body(ALARM_COUNTER, 0),
+    );
+    let mask = x11sync::CA_COUNTER
+        | x11sync::CA_VALUE_TYPE
+        | x11sync::CA_VALUE
+        | x11sync::CA_TEST_TYPE
+        | x11sync::CA_DELTA
+        | x11sync::CA_EVENTS;
+    sync_request(
+        f,
+        DENIED,
+        1,
+        x11sync::CREATE_ALARM,
+        &sync_alarm_body(
+            ALARM_ID,
+            mask,
+            &[
+                ALARM_COUNTER.0,
+                x11sync::VALUE_TYPE_ABSOLUTE,
+                0,
+                10,
+                x11sync::TEST_POSITIVE_COMPARISON,
+                0,
+                5,
+                1,
+            ],
+        ),
+    );
+    sync_request(
+        f,
+        ALLOWED,
+        1,
+        x11sync::CHANGE_ALARM,
+        &sync_alarm_body(ALARM_ID, x11sync::CA_EVENTS, &[1]),
+    );
+}
+
+fn drive_alarm_crossing_row(f: &mut NotifyFixture) {
+    sync_request(
+        f,
+        SENDER,
+        2,
+        x11sync::SET_COUNTER,
+        &sync_counter_body(ALARM_COUNTER, 10),
+    );
+}
+
+fn expect_alarm_crossing_row(_: &NotifyFixture) -> Vec<ExpectedReceive> {
+    [DENIED, ALLOWED]
+        .into_iter()
+        .map(|client| ExpectedReceive {
+            client,
+            request: request_opcodes(142, x11sync::SET_COUNTER),
+            subject: EventSubject::Global,
+            events: vec![alarm_description()],
+        })
+        .collect()
+}
+
+fn describe_alarm(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<EventDescription> {
+    (frame[0] == crate::nested::SYNC_FIRST_EVENT + 1).then(alarm_description)
+}
+
+fn enc_i64_words(order: ClientByteOrder, value: i64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let high = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let low = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+    [enc32(order, high), enc32(order, low)].concat()
+}
+
+fn fields_alarm_crossing_row(
+    _: &NotifyFixture,
+    order: ClientByteOrder,
+) -> Vec<(EventDescription, usize, Vec<u8>)> {
+    vec![
+        (alarm_description(), 4, enc32(order, ALARM_ID.0)),
+        (alarm_description(), 8, enc_i64_words(order, 10)),
+        (alarm_description(), 16, enc_i64_words(order, 10)),
+        (alarm_description(), 28, vec![x11sync::ALARM_STATE_ACTIVE]),
+    ]
+}
+
+fn effects_alarm_crossing_row(f: &NotifyFixture) -> String {
+    let counter = f
+        .state
+        .sync_counters
+        .get(&ALARM_COUNTER.0)
+        .expect("SYNC counter");
+    let alarm = f.state.sync_alarms.get(&ALARM_ID.0).expect("SYNC alarm");
+    format!(
+        "counter={};alarm-state={};wait={}",
+        counter.value, alarm.state, alarm.wait_value
+    )
+}
+
+fn immediate_alarm_setup(f: &mut NotifyFixture) {
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    sync_request(
+        f,
+        SENDER,
+        1,
+        x11sync::CREATE_COUNTER,
+        &sync_counter_body(ALARM_COUNTER, 10),
+    );
+    let mask = x11sync::CA_COUNTER
+        | x11sync::CA_VALUE_TYPE
+        | x11sync::CA_VALUE
+        | x11sync::CA_TEST_TYPE
+        | x11sync::CA_DELTA
+        | x11sync::CA_EVENTS;
+    sync_request(
+        f,
+        DENIED,
+        1,
+        x11sync::CREATE_ALARM,
+        &sync_alarm_body(
+            ALARM_ID,
+            mask,
+            &[
+                ALARM_COUNTER.0,
+                x11sync::VALUE_TYPE_ABSOLUTE,
+                0,
+                100,
+                x11sync::TEST_POSITIVE_COMPARISON,
+                0,
+                5,
+                0,
+            ],
+        ),
+    );
+}
+
+fn run_immediate_alarm(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<ExpectedReceive>) {
+    let mut f = NotifyFixture::new();
+    immediate_alarm_setup(&mut f);
+    let calls = policy.then(|| {
+        f.install_policy(|_, call| {
+            if call.hook == super::extensions::ExtensionHook::Receive && call.client == DENIED {
+                DENY
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    sync_request(
+        &mut f,
+        DENIED,
+        2,
+        x11sync::CHANGE_ALARM,
+        &sync_alarm_body(
+            ALARM_ID,
+            x11sync::CA_VALUE | x11sync::CA_EVENTS,
+            &[0, 10, 1],
+        ),
+    );
+    let bytes = f.drain(DENIED);
+    let trace = calls.map_or_else(Vec::new, |calls| {
+        receive_trace("A2 immediate AlarmNotify", "deny", &calls.lock().unwrap())
+    });
+    (f, bytes, trace)
+}
+
+fn alarm_state_and_wait(f: &NotifyFixture) -> (u8, i64, i64) {
+    let alarm = f.state.sync_alarms.get(&ALARM_ID.0).expect("SYNC alarm");
+    let counter = f
+        .state
+        .sync_counters
+        .get(&ALARM_COUNTER.0)
+        .expect("SYNC counter");
+    (alarm.state, alarm.wait_value, counter.value)
+}
+
 // Mutations: changing the checked subject to Global mismatches the Receive trace;
 // ignoring Receive's decision while keeping the hook call lets DENIED receive the frame.
 const ROWS: &[Row] = &[
@@ -1256,6 +1484,18 @@ const ROWS: &[Row] = &[
         fields: fields_selection_destroy_row,
         effects: effects_selection_destroy_row,
     },
+    // Mutation: use Window(ROOT_WINDOW) instead of Global; the AlarmNotify
+    // Receive trace must retain the SYNC alarm's Global subject.
+    Row {
+        name: "A1 AlarmNotify on counter crossing",
+        setup: setup_alarm_crossing_row,
+        drive: drive_alarm_crossing_row,
+        expect: expect_alarm_crossing_row,
+        order: Order::Total,
+        describe: describe_alarm,
+        fields: fields_alarm_crossing_row,
+        effects: effects_alarm_crossing_row,
+    },
 ];
 
 #[test]
@@ -1263,6 +1503,40 @@ fn selected_extension_notifications_match_receive_checks() {
     for row in ROWS {
         check_row(row);
     }
+}
+
+// Mutation: advance the wait value only when the Receive copy is allowed;
+// denying DENIED's copy must still leave the alarm re-armed to 15.
+#[test]
+fn alarm_notify_rearms_even_when_receive_is_denied() {
+    let (baseline, baseline_bytes, no_policy_calls) = run_immediate_alarm(false);
+    assert!(no_policy_calls.is_empty());
+    assert_eq!(baseline_bytes.len(), 32);
+    assert_eq!(baseline_bytes[0], crate::nested::SYNC_FIRST_EVENT + 1);
+
+    let (denied, denied_bytes, calls) = run_immediate_alarm(true);
+    assert_eq!(
+        alarm_state_and_wait(&denied),
+        alarm_state_and_wait(&baseline),
+        "Receive denial must not defer or suppress alarm re-arming"
+    );
+    assert_eq!(
+        alarm_state_and_wait(&denied),
+        (x11sync::ALARM_STATE_ACTIVE, 15, 10)
+    );
+    assert!(
+        denied_bytes.is_empty(),
+        "the denied ChangeAlarm gets neither an AlarmNotify nor an error"
+    );
+    assert_eq!(
+        calls,
+        [ExpectedReceive {
+            client: DENIED,
+            request: request_opcodes(142, x11sync::CHANGE_ALARM),
+            subject: EventSubject::Global,
+            events: vec![alarm_description()],
+        }]
+    );
 }
 
 // Mutation: remove the `client.gone` policy-enabled precheck in shared fanout;

@@ -426,6 +426,103 @@ fn receive_calls(calls: &[RecordedExtensionCheck]) -> Vec<&RecordedExtensionChec
         .collect()
 }
 
+fn run_await_counter_notify(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionCheck>) {
+    const COUNTER: ResourceId = ResourceId(0x0061_0080);
+    let mut fixture = NotifyFixture::new();
+    fixture.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    let mut counter_body = COUNTER.0.to_le_bytes().to_vec();
+    counter_body.extend_from_slice(&0_i32.to_le_bytes());
+    counter_body.extend_from_slice(&0_u32.to_le_bytes());
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(1),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::CREATE_COUNTER,
+                length_units: 4,
+            },
+            &counter_body,
+        )
+        .expect("CreateCounter through production dispatcher");
+
+    let calls = deny_receive.then(|| {
+        fixture.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(DENY)
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let mut await_body = COUNTER.0.to_le_bytes().to_vec();
+    await_body.extend_from_slice(&x11sync::VALUE_TYPE_ABSOLUTE.to_le_bytes());
+    await_body.extend_from_slice(&0_i32.to_le_bytes());
+    await_body.extend_from_slice(&5_u32.to_le_bytes());
+    await_body.extend_from_slice(&x11sync::TEST_POSITIVE_COMPARISON.to_le_bytes());
+    await_body.extend_from_slice(&0_i32.to_le_bytes());
+    await_body.extend_from_slice(&0_u32.to_le_bytes());
+    fixture
+        .request(
+            NOTIFY_RECEIVER_DENIED,
+            SequenceNumber(1),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::AWAIT,
+                length_units: 8,
+            },
+            &await_body,
+        )
+        .expect("Await through production dispatcher");
+    assert!(
+        fixture
+            .state
+            .sync_awaits
+            .contains_key(&NOTIFY_RECEIVER_DENIED.0)
+    );
+
+    let mut set_counter_body = COUNTER.0.to_le_bytes().to_vec();
+    set_counter_body.extend_from_slice(&0_i32.to_le_bytes());
+    set_counter_body.extend_from_slice(&10_u32.to_le_bytes());
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(2),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::SET_COUNTER,
+                length_units: 4,
+            },
+            &set_counter_body,
+        )
+        .expect("SetCounter through production dispatcher");
+
+    let bytes = fixture.drain(NOTIFY_RECEIVER_DENIED);
+    let calls = calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone());
+    (bytes, calls)
+}
+
+// Mutation: route fire_await's CounterNotify batch through checked fanout;
+// the deny-all run must still record zero Receive calls and preserve the bytes.
+#[test]
+fn receive_exempt_await_counter_notify() {
+    let (baseline, baseline_calls) = run_await_counter_notify(false);
+    assert!(receive_calls(&baseline_calls).is_empty());
+    assert_eq!(baseline.len(), 32);
+    assert_eq!(baseline[0], crate::nested::SYNC_FIRST_EVENT);
+
+    let (denied, denied_calls) = run_await_counter_notify(true);
+    assert!(
+        receive_calls(&denied_calls).is_empty(),
+        "Await CounterNotify is exempt from Receive"
+    );
+    assert_eq!(
+        denied, baseline,
+        "deny-all Receive preserves the exempt CounterNotify frame"
+    );
+}
+
 // Mutations: change a no-policy GraphicsExpose/NoExpose/MappingNotify field
 // or padding; add Receive before emit_copy_exposures' mutable client borrow;
 // check MappingNotify at its fanout caller; classify failure SelectionNotify as a notification.
