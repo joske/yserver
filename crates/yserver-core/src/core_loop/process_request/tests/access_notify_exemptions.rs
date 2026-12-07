@@ -6,16 +6,16 @@ use super::{
 };
 use crate::{
     access::{Decision, DenyError, EventDescription},
-    backend::recording::RecordedCall,
+    backend::{PixmapHandle, recording::RecordedCall},
     core_loop::client_io::{self, WriteOutcome},
     resources::ROOT_WINDOW,
-    server::PresentEventSelection,
+    server::{DamageObject, MitShmSegment, PresentEventSelection},
     transport::Transport,
 };
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use yserver_protocol::x11::{
     ClientByteOrder, CreateGcRequest, CreatePixmapRequest, CreateWindowRequest, RequestHeader,
-    ResourceId, SequenceNumber, present as x11present,
+    ResourceId, SequenceNumber, damage as x11damage, mit_shm as x11shm, present as x11present,
 };
 
 const DENY: DenyError = DenyError {
@@ -519,6 +519,183 @@ fn receive_exempt_await_counter_notify() {
     assert_eq!(
         denied, baseline,
         "deny-all Receive preserves the exempt CounterNotify frame"
+    );
+}
+
+const SHM_NOTIFY_DRAWABLE: ResourceId = ResourceId(0x0062_0001);
+const SHM_NOTIFY_GC: ResourceId = ResourceId(0x0062_0002);
+const SHM_NOTIFY_SEGMENT: ResourceId = ResourceId(0x0062_0003);
+const SHM_NOTIFY_DAMAGE: u32 = 0x0062_0004;
+
+fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionCheck>) {
+    let mut fixture = NotifyFixture::new();
+    fixture.state.resources.create_pixmap(
+        NOTIFY_SENDER,
+        CreatePixmapRequest {
+            depth: 24,
+            pixmap: SHM_NOTIFY_DRAWABLE,
+            drawable: ROOT_WINDOW,
+            width: 4,
+            height: 4,
+        },
+    );
+    assert!(
+        fixture
+            .state
+            .resources
+            .set_pixmap_host_xid(SHM_NOTIFY_DRAWABLE, PixmapHandle::from_raw_for_test(0x6201),)
+    );
+    fixture.state.resources.create_gc(
+        NOTIFY_SENDER,
+        CreateGcRequest {
+            gc: SHM_NOTIFY_GC,
+            drawable: SHM_NOTIFY_DRAWABLE,
+            function: None,
+            plane_mask: None,
+            foreground: None,
+            background: None,
+            line_width: None,
+            line_style: None,
+            cap_style: None,
+            join_style: None,
+            fill_style: None,
+            fill_rule: None,
+            tile: None,
+            stipple: None,
+            tile_x_origin: None,
+            tile_y_origin: None,
+            font: None,
+            subwindow_mode: None,
+            graphics_exposures: None,
+            clip_x_origin: None,
+            clip_y_origin: None,
+            clip_mask: None,
+            dash_offset: None,
+            dashes: None,
+            arc_mode: None,
+        },
+    );
+
+    let shm_fd =
+        crate::anon_shm::create_anon_shm(c"access-notify-exempt-test").expect("create test SHM fd");
+    assert_eq!(unsafe { libc::ftruncate(shm_fd.as_raw_fd(), 4096) }, 0);
+    let segment = MitShmSegment::from_fd(NOTIFY_SENDER, shm_fd.into_raw_fd(), false)
+        .expect("map test SHM segment");
+    fixture
+        .state
+        .mit_shm_segments
+        .insert(SHM_NOTIFY_SEGMENT.0, segment);
+    fixture.state.damage_objects.insert(
+        SHM_NOTIFY_DAMAGE,
+        DamageObject {
+            owner: NOTIFY_SENDER,
+            drawable: SHM_NOTIFY_DRAWABLE,
+            level: x11damage::report_level::RAW_RECTANGLES,
+            rects: Vec::new(),
+            pending_notify_fired: false,
+            last_reported_geometry: None,
+            list_pos: 1,
+            created: 1,
+        },
+    );
+
+    let calls = deny_receive.then(|| {
+        fixture.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(DENY)
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&SHM_NOTIFY_DRAWABLE.0.to_le_bytes());
+    body.extend_from_slice(&SHM_NOTIFY_GC.0.to_le_bytes());
+    body.extend_from_slice(&4_u16.to_le_bytes()); // total width
+    body.extend_from_slice(&4_u16.to_le_bytes()); // total height
+    body.extend_from_slice(&0_i16.to_le_bytes()); // source x
+    body.extend_from_slice(&0_i16.to_le_bytes()); // source y
+    body.extend_from_slice(&4_u16.to_le_bytes()); // source width
+    body.extend_from_slice(&4_u16.to_le_bytes()); // source height
+    body.extend_from_slice(&0_i16.to_le_bytes()); // destination x
+    body.extend_from_slice(&0_i16.to_le_bytes()); // destination y
+    body.extend_from_slice(&[24, x11shm::PIXMAP_FORMAT_Z_PIXMAP, 1, 0]);
+    body.extend_from_slice(&SHM_NOTIFY_SEGMENT.0.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes()); // segment offset
+    assert_eq!(body[26], 1, "ShmPutImage send_event byte");
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(0x34),
+            RequestHeader {
+                opcode: 130,
+                data: x11shm::PUT_IMAGE,
+                length_units: 11,
+            },
+            &body,
+        )
+        .expect("ShmPutImage through production dispatcher");
+    let bytes = fixture.drain(NOTIFY_SENDER);
+    let calls = calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone());
+    (bytes, calls)
+}
+
+// Mutation: route ShmCompletion through checked fanout; the deny-all run must
+// record a second Receive and suppress the Completion frame.
+#[test]
+fn receive_exempt_shm_completion() {
+    let (baseline, baseline_calls) = run_shm_completion(false);
+    assert!(receive_calls(&baseline_calls).is_empty());
+    assert_eq!(baseline.len() % 32, 0);
+    let baseline_frames: Vec<_> = baseline.chunks_exact(32).collect();
+    let baseline_damage: Vec<_> = baseline_frames
+        .iter()
+        .filter(|frame| frame[0] == crate::nested::DAMAGE_FIRST_EVENT)
+        .collect();
+    let baseline_completion: Vec<_> = baseline_frames
+        .iter()
+        .filter(|frame| frame[0] == 65) // MIT-SHM ShmCompletion
+        .collect();
+    assert_eq!(baseline_damage.len(), 1, "PutImage produced DamageNotify");
+    assert_eq!(baseline_completion.len(), 1, "PutImage produced Completion");
+
+    let (denied, denied_calls) = run_shm_completion(true);
+    assert_eq!(denied.len() % 32, 0);
+    let denied_frames: Vec<_> = denied.chunks_exact(32).collect();
+    assert!(
+        denied_frames
+            .iter()
+            .all(|frame| frame[0] != crate::nested::DAMAGE_FIRST_EVENT),
+        "deny-all Receive suppresses the DamageNotify report"
+    );
+    let denied_completion: Vec<_> = denied_frames
+        .iter()
+        .filter(|frame| frame[0] == 65)
+        .collect();
+    assert_eq!(denied_completion.len(), 1, "Completion remains exempt");
+    assert_eq!(denied_completion[0], baseline_completion[0]);
+
+    let receives = receive_calls(&denied_calls);
+    assert_eq!(receives.len(), 1, "only DamageNotify asks Receive");
+    assert_eq!(receives[0].client, NOTIFY_SENDER);
+    assert_eq!(
+        receives[0].receive,
+        Some(crate::access::EventSubject::Drawable(SHM_NOTIFY_DRAWABLE))
+    );
+    assert_eq!(
+        receives[0].events,
+        Some(vec![EventDescription::extension(
+            crate::nested::DAMAGE_FIRST_EVENT,
+            crate::nested::DAMAGE_MAJOR_OPCODE,
+            0,
+        )])
+    );
+    assert_eq!(
+        receives[0].request,
+        Some(crate::access::RequestOpcodes {
+            major: 130,
+            minor: x11shm::PUT_IMAGE,
+        })
     );
 }
 
