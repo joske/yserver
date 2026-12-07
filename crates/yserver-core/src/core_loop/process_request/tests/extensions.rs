@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ExtensionHook {
+    Server,
     Access,
     Dispatch,
     Resource,
@@ -234,6 +235,21 @@ impl RecordingExtensionPolicy {
 }
 
 impl AccessPolicy for RecordingExtensionPolicy {
+    fn server(&self, ctx: &AccessContext<'_>, client: ClientId, mode: AccessMode) -> Decision {
+        self.check(
+            ExtensionHook::Server,
+            ctx,
+            client,
+            "",
+            None,
+            None,
+            Some(mode),
+            None,
+            None,
+            None,
+        )
+    }
+
     fn extension_access(
         &self,
         ctx: &AccessContext<'_>,

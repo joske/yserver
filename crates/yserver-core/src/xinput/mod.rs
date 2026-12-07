@@ -65,7 +65,13 @@ pub(crate) fn xi1_event_description(offset: u8) -> EventDescription {
 
 /// Describe one XI2 GenericEvent for access-policy Receive checks.
 pub(crate) fn xi2_event_description(evtype: u16) -> EventDescription {
-    EventDescription::extension(35, XI2_MAJOR_OPCODE, evtype)
+    xi2_event_description_with_opcode(XI2_MAJOR_OPCODE, evtype)
+}
+
+/// `xi2_event_description` for a caller that carries the XI extension's
+/// runtime major opcode instead of the build-time constant.
+pub(crate) fn xi2_event_description_with_opcode(major_opcode: u8, evtype: u16) -> EventDescription {
+    EventDescription::extension(35, major_opcode, evtype)
 }
 
 /// XI2 `XI_HierarchyChanged` event number (XI2.h:99).

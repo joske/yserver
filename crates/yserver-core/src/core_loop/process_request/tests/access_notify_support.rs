@@ -275,6 +275,9 @@ pub(super) enum Order {
     Total,
     /// Calls grouped by client: order is checked within one client, not across clients.
     PerClient,
+    /// As `PerClient`, over the recorded calls the filter keeps. For a row whose drive
+    /// also makes calls this row does not pin (for example natural pointer copies).
+    PerClientOnly(fn(&ExpectedReceive) -> bool),
 }
 
 /// `(description, byte offset, bytes)` pins of a row's fields.
@@ -298,13 +301,22 @@ pub(super) struct Row {
     pub(super) effects: fn(&NotifyFixture) -> String,
 }
 
-/// Splits one client's stream into frames: 32 bytes each, except GenericEvent
-/// (type 35), whose length in the client's byte order gives `32 + 4 * length`.
+impl Row {
+    /// The row compares only the calls `keep` selects, grouped by client.
+    pub(super) const fn only_calls(mut self, keep: fn(&ExpectedReceive) -> bool) -> Self {
+        self.order = Order::PerClientOnly(keep);
+        self
+    }
+}
+
+/// Splits one client's stream into frames: 32 bytes each, except replies
+/// (type 1) and GenericEvents (type 35), whose length in the client's byte
+/// order gives `32 + 4 * length`.
 pub(super) fn split_frames(bytes: &[u8], order: ClientByteOrder) -> Vec<&[u8]> {
     let mut frames = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let size = if (rest[0] & 0x7f) == 35 {
+        let size = if rest[0] == 1 || (rest[0] & 0x7f) == 35 {
             let length: [u8; 4] = rest[4..8].try_into().unwrap();
             let length = match order {
                 ClientByteOrder::LittleEndian => u32::from_le_bytes(length),
@@ -344,6 +356,24 @@ pub(super) fn enc32(order: ClientByteOrder, value: u32) -> Vec<u8> {
     bytes
 }
 
+/// Decoding of one 16-bit field of a frame in `order`; the reader of `enc16`.
+pub(super) fn dec16(bytes: &[u8], order: ClientByteOrder) -> u16 {
+    let bytes: [u8; 2] = bytes.try_into().expect("u16 field bytes");
+    match order {
+        ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
+        ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
+    }
+}
+
+/// Decoding of one 32-bit field of a frame in `order`; the reader of `enc32`.
+pub(super) fn dec32(bytes: &[u8], order: ClientByteOrder) -> u32 {
+    let bytes: [u8; 4] = bytes.try_into().expect("u32 field bytes");
+    match order {
+        ClientByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+        ClientByteOrder::BigEndian => u32::from_be_bytes(bytes),
+    }
+}
+
 fn assert_row_trace(
     row: &Row,
     expected: &[ExpectedReceive],
@@ -353,6 +383,12 @@ fn assert_row_trace(
     match row.order {
         Order::Total => assert_eq!(actual, expected, "{} [{mode}]: Receive calls", row.name),
         Order::PerClient => assert_eq!(
+            by_client(actual),
+            by_client(expected),
+            "{} [{mode}]: Receive calls per client",
+            row.name
+        ),
+        Order::PerClientOnly(_) => assert_eq!(
             by_client(actual),
             by_client(expected),
             "{} [{mode}]: Receive calls per client",
@@ -384,7 +420,11 @@ fn run_row(
     );
     let streams = clients.iter().map(|c| (*c, f.drain(*c))).collect();
     let trace = calls.map_or_else(Vec::new, |calls| {
-        receive_trace(row.name, "policy", &calls.lock().unwrap())
+        let mut trace = receive_trace(row.name, "policy", &calls.lock().unwrap());
+        if let Order::PerClientOnly(keep) = row.order {
+            trace.retain(keep);
+        }
+        trace
     });
     let effects = (row.effects)(&f);
     (f, streams, trace, effects)
@@ -477,17 +517,22 @@ pub(super) fn check_row(row: &Row) {
         "{name}: denial changed state"
     );
     for ((client, allowed), (_, got)) in streams.iter().zip(&denied) {
-        let want = if *client == NOTIFY_RECEIVER_DENIED {
-            let order = allow.state.clients[&client.0].byte_order;
-            split_frames(allowed, order)
-                .into_iter()
-                .filter(|frame| (row.describe)(&allow, order, frame).is_none())
-                .flatten()
-                .copied()
-                .collect()
-        } else {
-            allowed.clone()
-        };
+        let want =
+            if *client == NOTIFY_RECEIVER_DENIED && matches!(row.order, Order::PerClientOnly(_)) {
+                // The drive's other copies (not pinned by the row) are checked too, so the
+                // denied receiver gets nothing at all.
+                Vec::new()
+            } else if *client == NOTIFY_RECEIVER_DENIED {
+                let order = allow.state.clients[&client.0].byte_order;
+                split_frames(allowed, order)
+                    .into_iter()
+                    .filter(|frame| (row.describe)(&allow, order, frame).is_none())
+                    .flatten()
+                    .copied()
+                    .collect()
+            } else {
+                allowed.clone()
+            };
         assert_eq!(*got, want, "{name}: client {client:?} bytes under denial");
     }
 }
@@ -513,6 +558,28 @@ mod split_frame_tests {
                 .map(|frame| frame.len())
                 .collect();
             assert_eq!(lengths, [32, 40], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn split_frames_honours_variable_reply_length() {
+        for order in [ClientByteOrder::LittleEndian, ClientByteOrder::BigEndian] {
+            let mut reply = vec![0_u8; 36];
+            reply[0] = 1;
+            let length = match order {
+                ClientByteOrder::LittleEndian => 1_u32.to_le_bytes(),
+                ClientByteOrder::BigEndian => 1_u32.to_be_bytes(),
+            };
+            reply[4..8].copy_from_slice(&length);
+            let event = vec![0_u8; 32];
+            let stream = [reply, event].concat();
+            let frames = split_frames(&stream, order);
+            assert_eq!(
+                frames.iter().map(|frame| frame.len()).collect::<Vec<_>>(),
+                [36, 32],
+                "{order:?}"
+            );
+            assert_eq!(frames[0][0], 1, "{order:?}: reply stays one frame");
         }
     }
 }

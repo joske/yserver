@@ -1,10 +1,9 @@
 //! Receive checks on XI and XI2 notifications (sites X1–X10 of the PR 4c XI plan).
 //!
 //! Each row drives one site through its production entry under the shared
-//! runner (`access_notify_support::check_row`). Focused tests cover the four
+//! runner (`access_notify_support::check_row`). Focused tests cover the three
 //! places a caller has its own logic: the per-window loops of X1–X3 (one
-//! client, two windows), the X4 bootstrap, the no-policy mapping orders, and
-//! the XTEST DeviceChanged emitter, which has no production caller.
+//! client, two windows), the X4 bootstrap, and the no-policy mapping orders.
 //!
 //! Frames are pinned at the offsets the site chooses (device, subject-facing
 //! fields, request, keycode, property atom), in the recipient's byte order.
@@ -14,7 +13,7 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, FieldPins, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        check_row, enc16, enc32, receive_trace, request_opcodes, split_frames,
+        check_row, dec16, enc16, enc32, receive_trace, request_opcodes, split_frames,
     },
     extensions::ExtensionHook,
     xi_hotplug::{
@@ -222,7 +221,7 @@ fn select_pair(f: &mut NotifyFixture, select: Select) {
 }
 
 /// Label-free XI1 selection of one event class on `device`.
-fn xi1_class(device_id: u16, event_offset: u8) -> u32 {
+pub(super) fn xi1_class(device_id: u16, event_offset: u8) -> u32 {
     (u32::from(device_id) << 8) | u32::from(crate::server::XI_FIRST_EVENT + event_offset)
 }
 
@@ -313,7 +312,7 @@ fn xi_describe(
         35 => Some(EventDescription::extension(
             35,
             XI_MAJOR,
-            read_u16(&frame[8..10], order),
+            dec16(&frame[8..10], order),
         )),
         event if (first..first + 20).contains(&event) => Some(EventDescription::extension(
             event,
@@ -321,14 +320,6 @@ fn xi_describe(
             u16::from(event - first),
         )),
         _ => None,
-    }
-}
-
-fn read_u16(bytes: &[u8], order: ClientByteOrder) -> u16 {
-    let bytes: [u8; 2] = bytes.try_into().unwrap();
-    match order {
-        ClientByteOrder::LittleEndian => u16::from_le_bytes(bytes),
-        ClientByteOrder::BigEndian => u16::from_be_bytes(bytes),
     }
 }
 
@@ -980,8 +971,8 @@ fn receive_xi_bootstrap_drops_only_the_denied_master() {
         .iter()
         .zip([(MASTER_POINTER, POINTER_ID), (MASTER_KEYBOARD, keyboard_id)])
     {
-        assert_eq!(read_u16(&frame[10..12], ClientByteOrder::BigEndian), master);
-        assert_eq!(read_u16(&frame[18..20], ClientByteOrder::BigEndian), slave);
+        assert_eq!(dec16(&frame[10..12], ClientByteOrder::BigEndian), master);
+        assert_eq!(dec16(&frame[18..20], ClientByteOrder::BigEndian), slave);
     }
 
     let (deny_trace, deny_bytes, _) = run(true);
@@ -997,14 +988,14 @@ fn receive_xi_bootstrap_drops_only_the_denied_master() {
 /// client's byte order: `num_classes` (header bytes 16..18) blocks, each sized by
 /// its own length field (class bytes 2..4, in 4-byte units), filling the frame.
 fn assert_class_blocks_walk(frame: &[u8], order: ClientByteOrder) {
-    let num_classes = read_u16(&frame[16..18], order);
+    let num_classes = dec16(&frame[16..18], order);
     let mut offset = 32;
     for _ in 0..num_classes {
         assert!(
             offset + 4 <= frame.len(),
             "class block at {offset} runs past the frame"
         );
-        let units = usize::from(read_u16(&frame[offset + 2..offset + 4], order));
+        let units = usize::from(dec16(&frame[offset + 2..offset + 4], order));
         assert!(units > 0, "class block at {offset} has no length");
         offset += 4 * units;
     }
@@ -1106,84 +1097,9 @@ fn receive_xi_mapping_no_policy_order_matches_control() {
             let bytes = fixture.drain(client);
             let got: Vec<(u8, u16)> = split_frames(&bytes, order)
                 .iter()
-                .map(|frame| (frame[0], read_u16(&frame[2..4], order)))
+                .map(|frame| (frame[0], dec16(&frame[2..4], order)))
                 .collect();
             assert_eq!(got, want, "{request:?}: {client:?} stream");
         }
     }
-}
-
-/// XTEST DeviceChanged (`emit_xi2_device_changed_slave_pointer`) has no production
-/// caller, so this test calls it directly; the named exception to the entries rule.
-#[test]
-fn receive_xtest_device_changed_checks_root_selectors() {
-    let mut fixture = NotifyFixture::new();
-    fixture.state.randr.screen_width = 800;
-    fixture.state.randr.screen_height = 600;
-    fixture.state.start_instant = std::time::Instant::now() + Duration::from_secs(30);
-    denied_big_endian(&mut fixture);
-    select_device_changed(&mut fixture, DENIED, DENIED_SEQ, ROOT_WINDOW, XTEST_POINTER);
-    select_device_changed(
-        &mut fixture,
-        ALLOWED,
-        ALLOWED_SEQ,
-        ROOT_WINDOW,
-        XTEST_POINTER,
-    );
-    for client in [SENDER, DENIED, ALLOWED] {
-        fixture.drain(client);
-    }
-    let calls = fixture.install_policy(|_, call| {
-        if call.hook == ExtensionHook::Receive && call.client == DENIED {
-            DENY
-        } else {
-            Decision::Allow
-        }
-    });
-    let before = xi_effects(&fixture);
-    assert!(
-        crate::core_loop::fanout::emit_xi2_device_changed_slave_pointer(&mut fixture.state, 137)
-            .is_empty(),
-        "policy denial is not a transport disconnect"
-    );
-    assert_eq!(
-        xi_effects(&fixture),
-        before,
-        "denial leaves the device state unchanged"
-    );
-    assert!(
-        crate::core_loop::client_io::failed_writers(&fixture.state.clients).is_empty(),
-        "denial does not fail a writer"
-    );
-    let root = |client| ExpectedReceive {
-        client,
-        request: None,
-        subject: EventSubject::Window(ROOT_WINDOW),
-        events: vec![device_changed_event()],
-    };
-    assert_eq!(
-        multiset(&receive_trace(
-            "XTEST DeviceChanged",
-            "policy",
-            &calls.lock().unwrap()
-        )),
-        multiset(&[root(DENIED), root(ALLOWED)]),
-        "the root selector of each receiver is checked"
-    );
-    assert!(
-        fixture.drain(DENIED).is_empty(),
-        "denied receiver gets nothing"
-    );
-    let allowed = fixture.drain(ALLOWED);
-    let frames = split_frames(&allowed, ClientByteOrder::LittleEndian);
-    assert_eq!(frames.len(), 1, "the other receiver gets its frame");
-    assert_eq!(
-        read_u16(&frames[0][2..4], ClientByteOrder::LittleEndian),
-        ALLOWED_SEQ
-    );
-    assert_eq!(frames[0][0], 35);
-    assert_eq!(
-        read_u16(&frames[0][8..10], ClientByteOrder::LittleEndian),
-        1
-    );
 }

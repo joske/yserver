@@ -159,19 +159,6 @@ fn write_device_info(
     Ok(())
 }
 
-pub(crate) fn build_pointer_classes(
-    byte_order: ClientByteOrder,
-    source_id: u16,
-    data: XiQueryClassData,
-) -> (Vec<u8>, u16) {
-    let shape = if source_id == super::DEVICEID_XTEST_POINTER {
-        XiClassShape::CorePointer
-    } else {
-        XiClassShape::PhysicalPointer
-    };
-    build_pointer_classes_for_shape(byte_order, source_id, data, shape, false)
-}
-
 /// `report_button_state` follows Xorg's caller split: XIQueryDevice's
 /// `ListDeviceClasses` passes `rc == Success` to `ListButtonInfo`
 /// (`Xi/xiquerydevice.c:577-584`), while DeviceChanged zeroes its button mask

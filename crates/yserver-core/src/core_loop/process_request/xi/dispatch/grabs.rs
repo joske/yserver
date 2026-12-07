@@ -1955,7 +1955,13 @@ pub(super) fn handle_xi1_allow_device_events(
                         match stored {
                             crate::server::QueuedInputEvent::Xi1Routed(mut q) => {
                                 q.replay_floor = replay_floor;
-                                let _ = xi1_route_device_event(state, q, true, None);
+                                let _ = xi1_route_device_event(
+                                    state,
+                                    q,
+                                    true,
+                                    None,
+                                    &mut crate::core_loop::fanout::ReceiveMemo::new(),
+                                );
                             }
                             crate::server::QueuedInputEvent::HostPointer(event) => {
                                 let xid_map = backend.xid_map().clone();

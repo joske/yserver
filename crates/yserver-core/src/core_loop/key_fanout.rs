@@ -12,10 +12,13 @@
 //! mirrors it across clients), so the helper picks the first non-ROOT
 //! focus it sees. When every client is rooted, the event is dropped.
 
-use yserver_protocol::x11::{self, ClientId, ResourceId};
+use yserver_protocol::x11::{self, ClientByteOrder, ClientId, ResourceId, SequenceNumber};
 
 use crate::{
-    core_loop::fanout::{fanout_event_to_clients, subscribers_by_id},
+    access::{EventBatch, EventDescription, EventSubject},
+    core_loop::fanout::{
+        fanout_event_to_clients, fanout_event_to_clients_with_receive, receive_allows,
+    },
     host_x11::HostKeyEvent,
     nested::XI2_MAJOR_OPCODE,
     resources::ROOT_WINDOW,
@@ -546,6 +549,7 @@ fn deliver_routed_key_with_master_status(
                 grab.via_xi2,
                 device_id,
                 synthetic_repeat,
+                OwnerWrite::FreshCheck,
             );
             merge_dropped(
                 &mut dropped,
@@ -553,12 +557,21 @@ fn deliver_routed_key_with_master_status(
             );
             return dropped;
         }
+        let xi2_forms = key_xi2_forms(state, event.origin);
         let focus = current_focus(state);
         let mut dropped = if focus == ResourceId(0) {
             Vec::new()
         } else {
-            let target = focused_walk_target(state, focus, &event);
-            deliver_key_to_window(state, &event, target, false, false, synthetic_repeat)
+            let (target, copies) = focused_walk_target(
+                state,
+                focus,
+                &event,
+                &xi2_forms,
+                false,
+                false,
+                synthetic_repeat,
+            );
+            write_key_copies(state, &event, &xi2_forms, target, &copies, synthetic_repeat)
         };
         merge_dropped(
             &mut dropped,
@@ -566,7 +579,11 @@ fn deliver_routed_key_with_master_status(
         );
         return dropped;
     }
-    match key_route(state, &event) {
+    let route = key_route(state, &event);
+    // A matching passive-key release may reattach its slave in key_route, so
+    // resolve the event forms only after routing has updated device state.
+    let xi2_forms = key_xi2_forms(state, event.origin);
+    match route {
         // Core delivery has nowhere to go (focus on root, no grab) —
         // but the XI1 fanout routes by the extension keyboard's own
         // device focus (default PointerRoot → window under pointer),
@@ -606,7 +623,14 @@ fn deliver_routed_key_with_master_status(
             // The activating press skips the walk: ActivatePassiveGrab
             // sends it to the grab window (GH #277).
             let natural = if owner_events && !activating {
-                key_grabbed_natural_target(state, &event, owner)
+                key_grabbed_natural_target(
+                    state,
+                    &event,
+                    &xi2_forms,
+                    owner,
+                    via_xi2,
+                    synthetic_repeat,
+                )
             } else {
                 None
             };
@@ -619,6 +643,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
+                    OwnerWrite::Decided,
                 )
             } else {
                 deliver_key_to_grab_owner(
@@ -629,6 +654,7 @@ fn deliver_routed_key_with_master_status(
                     via_xi2,
                     grab_device_id,
                     synthetic_repeat,
+                    OwnerWrite::FreshCheck,
                 )
             };
             // XI1 leg runs under grabs too — the router handles its
@@ -648,15 +674,17 @@ fn deliver_routed_key_with_master_status(
             // window from the pointer window up (bounded at the
             // focus) where a client selected the event — Xorg
             // DeliverFocusedEvent's pointer-walk leg.
-            let target = focused_walk_target(state, window, &event);
-            let mut dropped = deliver_key_to_window(
+            let (target, copies) = focused_walk_target(
                 state,
+                window,
                 &event,
-                target,
+                &xi2_forms,
                 master_transition_accepted,
                 master_transition_accepted,
                 synthetic_repeat,
             );
+            let mut dropped =
+                write_key_copies(state, &event, &xi2_forms, target, &copies, synthetic_repeat);
             merge_dropped(
                 &mut dropped,
                 deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -684,18 +712,21 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
     if !keyboard_origin_is_live(state, event.origin) {
         return Vec::new();
     }
+    let xi2_forms = key_xi2_forms(state, event.origin);
     let focus = current_focus(state);
     if focus == ResourceId(0) {
         return Vec::new();
     }
-    let mut dropped = deliver_key_to_window(
+    let copies = key_copies_at(
         state,
         &event,
+        &xi2_forms,
         focus,
         master_transition_accepted,
         master_transition_accepted,
         synthetic_repeat,
     );
+    let mut dropped = write_key_copies(state, &event, &xi2_forms, focus, &copies, synthetic_repeat);
     merge_dropped(
         &mut dropped,
         deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -703,107 +734,248 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
     dropped
 }
 
-/// Deliver a key event to a single window's subscribers — the normal
-/// path (focus window, or an explicit-grab window). Core key events and
-/// parallel XI2 device events go to their respective selectors.
-fn deliver_key_to_window(
-    state: &mut ServerState,
+/// The copies one key event produces at a window, with every Receive decision
+/// made once. `core` and `xi2` are written unchecked by `write_key_copies`.
+/// `stops` says whether the focus walk stops at this window.
+struct KeyCopies {
+    core: Vec<ClientId>,
+    /// Per-form recipient slots, slave form before master.
+    xi2: [Vec<ClientId>; 2],
+    stops: bool,
+}
+
+/// One client's decision for one key event at one window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientKeyPlan {
+    /// The client gets its XI2 copies (allowed, not suppressed).
+    xi2_copy: bool,
+    /// The client gets the core copy.
+    core_copy: bool,
+    /// One of the client's selections here stops the focus walk.
+    stops: bool,
+}
+
+/// The slave-first XI2 forms one key event can carry. Their two fixed slots
+/// are shared by every window and client plan for the event.
+type KeyXi2Forms = [Option<(u16, u16)>; 2];
+
+/// The per-selection predicate of the input routing (spec l.353–420), for one
+/// client at one window: whether its selections stop the focus walk, and which
+/// copies it gets. The focus walk takes the "any" over the window's clients, and
+/// a foreign-selector rejection (Task 3) calls the same function for one client.
+///
+/// `receive` decides a copy's Receive result and is called only for a copy the
+/// client would be written: a suppressed or excluded selection is never asked.
+/// The XI2 forms of the client share one call. Core is asked only when not
+/// shadowed by an allowed or suppressed XI2 selection.
+fn client_key_plan(
+    state: &ServerState,
     event: &HostKeyEvent,
-    target_window: ResourceId,
+    forms: &KeyXi2Forms,
+    window: ResourceId,
+    client: ClientId,
     include_master_form: bool,
     include_core_form: bool,
     synthetic_repeat: bool,
-) -> Vec<ClientId> {
+    receive: &dyn Fn(EventDescription) -> bool,
+) -> ClientKeyPlan {
+    let no_selection = ClientKeyPlan {
+        xi2_copy: false,
+        core_copy: false,
+        stops: false,
+    };
+    let Some(record) = state.clients.get(&client.0) else {
+        return no_selection;
+    };
     let mask_bit = if event.pressed {
         KEY_PRESS_MASK
     } else {
         KEY_RELEASE_MASK
     };
-    let fields = key_window_fields(state, event, target_window);
+    let evtype = xi2_evtype_for(event);
+    let xi2_suppressed = synthetic_repeat && !event.pressed;
+    let included =
+        |device_id: u16| include_master_form || device_id != XI2_MASTER_KEYBOARD_DEVICE_ID;
+    let selected = |device_id: u16| key_xi2_form_selected(record, window, device_id, evtype);
+    let mut stops = false;
 
-    // Clients that selected XI2 for this key event on the window. Computed
-    // first because XI2 *shadows* core per client: a client receiving the
-    // XI2 form must NOT also receive the core form of the same physical
-    // event (Xorg behaviour). Without this, a client that selects both
-    // core (XSelectInput KeyPressMask) and XI2 (XISelectEvents) — e.g.
-    // Chromium's Ozone X11 layer — gets every keystroke twice.
-    let xi2_evtype = xi2_evtype_for(event);
-    let forms = key_xi2_forms(state, event.origin)
-        .into_iter()
-        .filter(|(device_id, _)| include_master_form || *device_id != XI2_MASTER_KEYBOARD_DEVICE_ID)
-        .collect::<Vec<_>>();
-    let mut xi2_targets = Vec::new();
-    for (device_id, _) in &forms {
-        for (id, client) in &state.clients {
-            if key_xi2_form_selected(client, target_window, *device_id, xi2_evtype)
-                && !xi2_targets.contains(&ClientId(*id))
-            {
-                xi2_targets.push(ClientId(*id));
+    // An XI2 selection the include flags exclude produces no copy: it stops.
+    if forms
+        .iter()
+        .flatten()
+        .any(|(device_id, _)| !included(*device_id) && selected(*device_id))
+    {
+        stops = true;
+    }
+
+    // Included XI2 selections: a suppressed one produces no copy and stops; an
+    // allowed one produces a copy and stops; a denied one neither.
+    let selects_included_xi2 = forms
+        .iter()
+        .flatten()
+        .any(|(device_id, _)| included(*device_id) && selected(*device_id));
+    let xi2_copy = if !selects_included_xi2 {
+        false
+    } else if xi2_suppressed {
+        stops = true;
+        false
+    } else {
+        let allowed = receive(crate::xinput::xi2_event_description(evtype));
+        stops |= allowed;
+        allowed
+    };
+
+    // Core: shadowed by an XI2 selection that is suppressed or allowed, excluded
+    // by the include flag, or detectable-repeat suppressed => no copy, stops.
+    let shadows_core = selects_included_xi2 && (xi2_suppressed || xi2_copy);
+    let core_selected = record.event_masks.get(&window).copied().unwrap_or(0) & mask_bit != 0;
+    let detectable_suppressed = xi2_suppressed
+        && state
+            .xkb_clients
+            .get(&client.0)
+            .is_some_and(|flags| flags.wants_detectable_auto_repeat());
+    let core_copy = if !core_selected {
+        false
+    } else if !include_core_form || shadows_core || detectable_suppressed {
+        stops = true;
+        false
+    } else {
+        let allowed = receive(EventDescription::core(if event.pressed { 2 } else { 3 }));
+        stops |= allowed;
+        allowed
+    };
+
+    ClientKeyPlan {
+        xi2_copy,
+        core_copy,
+        stops,
+    }
+}
+
+/// Plans the key copies at `window` (Xorg `DeliverDeviceEvents`, one window):
+/// the "any" of `client_key_plan` over the window's clients, in `state.clients`
+/// order. Each recipient's Receive decisions are made by its plan, once.
+fn key_copies_at(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
+    window: ResourceId,
+    include_master_form: bool,
+    include_core_form: bool,
+    synthetic_repeat: bool,
+) -> KeyCopies {
+    let subject = EventSubject::Window(window);
+    let mut stops = false;
+    let mut core = Vec::new();
+    let mut xi2 = [Vec::new(), Vec::new()];
+    for id in state.clients.keys() {
+        let client = ClientId(*id);
+        let plan = client_key_plan(
+            state,
+            event,
+            forms,
+            window,
+            client,
+            include_master_form,
+            include_core_form,
+            synthetic_repeat,
+            &|description| receive_allows(state, client, subject, &EventBatch::new(&[description])),
+        );
+        stops |= plan.stops;
+        if plan.core_copy {
+            core.push(client);
+        }
+        if plan.xi2_copy
+            && let Some(record) = state.clients.get(id)
+        {
+            for (form, targets) in forms.iter().zip(&mut xi2) {
+                if let Some((device_id, _)) = form
+                    && (include_master_form || *device_id != XI2_MASTER_KEYBOARD_DEVICE_ID)
+                    && key_xi2_form_selected(record, window, *device_id, xi2_evtype_for(event))
+                {
+                    targets.push(client);
+                }
             }
         }
     }
+    KeyCopies { core, xi2, stops }
+}
 
-    // Core KeyPress/KeyRelease to KeyPressMask/KeyReleaseMask subscribers,
-    // excluding any client already getting the XI2 form above.
-    let core_targets: Vec<ClientId> = if include_core_form {
-        subscribers_by_id(state, target_window, mask_bit)
-            .into_iter()
-            .filter(|c| {
-                !xi2_targets.contains(c)
-                    && !(synthetic_repeat
-                        && !event.pressed
-                        && state
-                            .xkb_clients
-                            .get(&c.0)
-                            .is_some_and(|flags| flags.wants_detectable_auto_repeat()))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut dropped = if core_targets.is_empty() {
+/// Writes a planned key event at `window`: the core form, then each XI2 form
+/// in plan order. Unchecked: the plan holds the Receive decisions.
+fn write_key_copies(
+    state: &mut ServerState,
+    event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
+    window: ResourceId,
+    copies: &KeyCopies,
+    synthetic_repeat: bool,
+) -> Vec<ClientId> {
+    let fields = key_window_fields(state, event, window);
+    let mut dropped = if copies.core.is_empty() {
         Vec::new()
     } else {
-        fanout_event_to_clients(state, &core_targets, |buf, seq, order| {
+        fanout_event_to_clients(state, &copies.core, |buf, seq, order| {
             x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
         })
     };
-
-    // Keep XI2-selected clients in `xi2_targets` above while suppressing the
-    // synthetic XI2 release here: XI2 still shadows the core form for that
-    // client, even though it receives no release form.
-    if synthetic_repeat && !event.pressed {
-        return dropped;
-    }
-
-    for (device_id, source_id) in forms {
-        let targets: Vec<ClientId> = state
-            .clients
-            .iter()
-            .filter_map(|(id, client)| {
-                key_xi2_form_selected(client, target_window, device_id, xi2_evtype)
-                    .then_some(ClientId(*id))
-            })
-            .collect();
+    for (form, targets) in forms.iter().zip(&copies.xi2) {
+        let Some((device_id, source_id)) = form else {
+            continue;
+        };
         if targets.is_empty() {
             continue;
         }
-        let xi2_dropped = fanout_event_to_clients(state, &targets, |buf, seq, order| {
+        let xi2_dropped = fanout_event_to_clients(state, targets, |buf, seq, order| {
             encode_key_xi2_for_device(
                 buf,
                 order,
                 seq,
                 event,
                 fields,
-                device_id,
-                source_id,
+                *device_id,
+                *source_id,
                 synthetic_repeat,
             );
         });
         merge_dropped(&mut dropped, xi2_dropped);
     }
-
     dropped
+}
+
+/// How the grab owner's copy is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerWrite {
+    /// The natural target: `key_grabbed_natural_target` already asked Receive
+    /// for this copy at this window. The write does not ask again.
+    Decided,
+    /// A fresh write at the grab window (owner_events false, the activating
+    /// press, the fallback, the slave exact grab): Receive is asked here.
+    FreshCheck,
+}
+
+/// Writes the owner's copy through `write`'s policy. The encoder is shared.
+fn fanout_to_grab_owner<F>(
+    state: &mut ServerState,
+    owner: ClientId,
+    grab_window: ResourceId,
+    description: EventDescription,
+    write: OwnerWrite,
+    encode: F,
+) -> Vec<ClientId>
+where
+    F: Fn(&mut Vec<u8>, SequenceNumber, ClientByteOrder),
+{
+    match write {
+        OwnerWrite::Decided => fanout_event_to_clients(state, &[owner], encode),
+        OwnerWrite::FreshCheck => fanout_event_to_clients_with_receive(
+            state,
+            &[owner],
+            EventSubject::Window(grab_window),
+            &EventBatch::new(&[description]),
+            encode,
+        ),
+    }
 }
 
 /// Deliver a key event to the grab owner client, addressed to the
@@ -836,40 +1008,136 @@ fn deliver_key_to_grab_owner(
     via_xi2: bool,
     device_id: u16,
     synthetic_repeat: bool,
+    write: OwnerWrite,
 ) -> Vec<ClientId> {
+    if grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat) {
+        return Vec::new();
+    }
     let fields = key_window_fields(state, event, grab_window);
+    let description = grab_owner_description(event, via_xi2);
     if via_xi2 {
-        if synthetic_repeat && !event.pressed {
-            return Vec::new();
-        }
         let source_id =
             resolve_key_xi_source(state, event.origin).map_or(device_id, |source| source.sourceid);
-        fanout_event_to_clients(state, &[owner], |buf, seq, order| {
-            encode_key_xi2_for_device(
-                buf,
-                order,
-                seq,
-                event,
-                fields,
-                device_id,
-                source_id,
-                synthetic_repeat,
-            );
-        })
+        fanout_to_grab_owner(
+            state,
+            owner,
+            grab_window,
+            description,
+            write,
+            |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+                encode_key_xi2_for_device(
+                    buf,
+                    order,
+                    seq,
+                    event,
+                    fields,
+                    device_id,
+                    source_id,
+                    synthetic_repeat,
+                );
+            },
+        )
     } else {
-        if synthetic_repeat
-            && !event.pressed
-            && state
-                .xkb_clients
-                .get(&owner.0)
-                .is_some_and(|flags| flags.wants_detectable_auto_repeat())
-        {
-            return Vec::new();
-        }
-        fanout_event_to_clients(state, &[owner], |buf, seq, order| {
-            x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
-        })
+        fanout_to_grab_owner(
+            state,
+            owner,
+            grab_window,
+            description,
+            write,
+            |buf: &mut Vec<u8>, seq: SequenceNumber, order: ClientByteOrder| {
+                x11::encode_key_event(buf, order, key_event_wire(event, seq, fields));
+            },
+        )
     }
+}
+
+/// The grab owner's copy is not written: a synthetic XI2 release, or a
+/// synthetic core release to a detectable-repeat owner. The core case follows
+/// Xorg's fake repeat release, which only clients without detectable
+/// autorepeat get (dix/events.c:2102-2116); the XI2 case is a yserver rule.
+/// The suppressed copy is never asked of Receive.
+fn grab_owner_copy_suppressed(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    owner: ClientId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
+) -> bool {
+    if !synthetic_repeat || event.pressed {
+        return false;
+    }
+    via_xi2
+        || state
+            .xkb_clients
+            .get(&owner.0)
+            .is_some_and(|flags| flags.wants_detectable_auto_repeat())
+}
+
+/// The description of the owner's copy in the grab's protocol.
+fn grab_owner_description(event: &HostKeyEvent, via_xi2: bool) -> EventDescription {
+    if via_xi2 {
+        crate::xinput::xi2_event_description(xi2_evtype_for(event))
+    } else {
+        EventDescription::core(if event.pressed { 2 } else { 3 })
+    }
+}
+
+/// Whether the grab owner qualifies for the key at `window`: its copy in the
+/// grab's protocol is suppressed, or Receive allows it. It is asked once here,
+/// and the natural write reuses the answer.
+fn grab_owner_qualifies(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    owner: ClientId,
+    window: ResourceId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
+) -> bool {
+    grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat)
+        || receive_allows(
+            state,
+            owner,
+            EventSubject::Window(window),
+            &EventBatch::new(&[grab_owner_description(event, via_xi2)]),
+        )
+}
+
+/// Whether a client other than `owner` rejects the grabbed walk at `window`:
+/// one of its selections there stops under the per-selection predicate, with
+/// both form classes included. A denied copy does not reject.
+fn foreign_selection_rejects(
+    state: &ServerState,
+    event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
+    owner: ClientId,
+    window: ResourceId,
+    synthetic_repeat: bool,
+) -> bool {
+    let subject = EventSubject::Window(window);
+    // Every foreign client is evaluated, with no short-circuit: the set of
+    // Receive calls must not depend on the iteration order of `state.clients`.
+    state
+        .clients
+        .keys()
+        .map(|id| ClientId(*id))
+        .filter(|client| *client != owner)
+        .map(|client| {
+            client_key_plan(
+                state,
+                event,
+                forms,
+                window,
+                client,
+                true,
+                true,
+                synthetic_repeat,
+                &|description| {
+                    receive_allows(state, client, subject, &EventBatch::new(&[description]))
+                },
+            )
+            .stops
+        })
+        .fold(false, |rejects, stops| rejects | stops)
 }
 
 fn xi2_evtype_for(event: &HostKeyEvent) -> u16 {
@@ -882,18 +1150,16 @@ fn xi2_evtype_for(event: &HostKeyEvent) -> u16 {
 
 /// Device event copies follow Xorg's slave-first mieq pass. A detached
 /// keyboard has only its slave form; attached sources also get a master copy.
-fn key_xi2_forms(state: &ServerState, origin: crate::core_loop::InputOrigin) -> Vec<(u16, u16)> {
+fn key_xi2_forms(state: &ServerState, origin: crate::core_loop::InputOrigin) -> KeyXi2Forms {
     let Some(source) = resolve_key_xi_source(state, origin) else {
-        return Vec::new();
+        return [None, None];
     };
-    let mut forms = Vec::with_capacity(2);
-    if let Some(slave_id) = source.slave_deviceid {
-        forms.push((slave_id, slave_id));
-    }
-    if let Some(master_id) = source.attached_master {
-        forms.push((master_id, source.sourceid));
-    }
-    forms
+    [
+        source.slave_deviceid.map(|slave_id| (slave_id, slave_id)),
+        source
+            .attached_master
+            .map(|master_id| (master_id, source.sourceid)),
+    ]
 }
 
 fn key_xi2_form_selected(
@@ -1149,10 +1415,24 @@ pub(crate) fn deliver_raw_key_master(state: &mut ServerState, event: RawKeyEvent
             && state.clients.get(&g.owner.0).is_some_and(|c| {
                 xi2_mask_for_client(c, ROOT_WINDOW, ROOT_WINDOW, &master_devices) & bit != 0
             });
-        if natural || u64::from(g.xi2_mask) & bit != 0 {
+        // One copy at most. The natural copy is checked with the root as
+        // subject; a denied or absent one falls back to the grab mask's
+        // copy, checked with the grab window as subject.
+        let description = [crate::xinput::xi2_event_description(evtype)];
+        let events = EventBatch::new(&description);
+        let natural_allowed =
+            natural && receive_allows(state, g.owner, EventSubject::Window(ROOT_WINDOW), &events);
+        let grab_allowed = !natural_allowed
+            && u64::from(g.xi2_mask) & bit != 0
+            && receive_allows(state, g.owner, EventSubject::Window(g.grab_window), &events);
+        if natural_allowed || grab_allowed {
             merge_dropped(
                 &mut dropped,
-                send_raw_key(state, &[g.owner], event, master_id, source.sourceid),
+                fanout_event_to_clients(
+                    state,
+                    &[g.owner],
+                    raw_key_encoder(event, master_id, source.sourceid),
+                ),
             );
         }
     }
@@ -1193,20 +1473,14 @@ fn raw_key_root_selectors(state: &ServerState, devices: &[u16], evtype: u16) -> 
         .collect()
 }
 
-/// Write one raw key event with the given `deviceid` and `sourceid` to each
-/// target. Keys carry no valuators; the valuator mask is two zero words
-/// (Xorg `eventToRawEvent`).
-fn send_raw_key(
-    state: &mut ServerState,
-    targets: &[ClientId],
+/// The encoder of one raw key copy with `deviceid` and `sourceid`. Keys carry
+/// no valuators; the valuator mask is two zero words (Xorg `eventToRawEvent`).
+fn raw_key_encoder(
     event: RawKeyEvent,
     deviceid: u16,
     sourceid: u16,
-) -> Vec<ClientId> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    fanout_event_to_clients(state, targets, |buf, seq, order| {
+) -> impl Fn(&mut Vec<u8>, SequenceNumber, ClientByteOrder) {
+    move |buf, seq, order| {
         x11::encode_xi2_raw_event(
             buf,
             order,
@@ -1220,7 +1494,29 @@ fn send_raw_key(
             0,
             0,
         );
-    })
+    }
+}
+
+/// Write one raw key event to each root selector in `targets`. Each copy is
+/// checked with the root as subject; a denial drops only that copy.
+fn send_raw_key(
+    state: &mut ServerState,
+    targets: &[ClientId],
+    event: RawKeyEvent,
+    deviceid: u16,
+    sourceid: u16,
+) -> Vec<ClientId> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let description = [crate::xinput::xi2_event_description(event.evtype())];
+    fanout_event_to_clients_with_receive(
+        state,
+        targets,
+        EventSubject::Window(ROOT_WINDOW),
+        &EventBatch::new(&description),
+        raw_key_encoder(event, deviceid, sourceid),
+    )
 }
 
 fn merge_dropped(into: &mut Vec<ClientId>, more: Vec<ClientId>) {
@@ -1489,20 +1785,24 @@ fn deliver_xi1_focused_key(
         },
         true,
         None,
+        &mut crate::core_loop::fanout::ReceiveMemo::new(),
     )
 }
 
-/// Pointer-walk leg of Xorg `DeliverFocusedEvent`: if the pointer
-/// window P is the focus or a descendant of it, the event window is
-/// the first window from P upward (bounded at the focus, inclusive)
-/// where any client selected the event; otherwise the focus itself.
-/// Under PointerRoot the walk is bounded at the root, not at P.
-fn focused_walk_target(state: &ServerState, focus: ResourceId, event: &HostKeyEvent) -> ResourceId {
-    let mask_bit = if event.pressed {
-        KEY_PRESS_MASK
-    } else {
-        KEY_RELEASE_MASK
-    };
+/// Pointer-walk leg of Xorg `DeliverFocusedEvent`: if the pointer window P is
+/// the focus or a descendant of it, the walk starts at P and goes up to the
+/// focus. It stops at the first window whose copies stop (`KeyCopies::stops`); otherwise the
+/// focus is the target. Returns the target with its copies, so the focus is
+/// checked once. Under PointerRoot the walk is bounded at the root, not at P.
+fn focused_walk_target(
+    state: &ServerState,
+    focus: ResourceId,
+    event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
+    include_master_form: bool,
+    include_core_form: bool,
+    synthetic_repeat: bool,
+) -> (ResourceId, KeyCopies) {
     let focus = if state.core_focus.raw == 1 {
         ROOT_WINDOW
     } else {
@@ -1521,62 +1821,65 @@ fn focused_walk_target(state: &ServerState, focus: ResourceId, event: &HostKeyEv
         chain.push(w.parent);
         cur = w.parent;
     }
-    if !chain.contains(&focus) {
-        return focus;
-    }
-    for w in chain {
-        if !key_selectors(state, event, w, mask_bit).is_empty() {
-            return w;
-        }
-        if w == focus {
-            break;
-        }
-    }
-    focus
-}
-
-/// Clients that selected this key event on `window` in any form: the core
-/// mask or the XI2 mask of one of the event's device forms. Xorg
-/// `DeliverDeviceEvents` stops at the first window where
-/// `EventIsDeliverable` finds any of them (dix/events.c), so a walk that
-/// looks at the core masks alone runs past XI2-only selectors.
-fn key_selectors(
-    state: &ServerState,
-    event: &HostKeyEvent,
-    window: ResourceId,
-    mask_bit: u32,
-) -> Vec<ClientId> {
-    let mut clients = crate::core_loop::fanout::subscribers_by_id(state, window, mask_bit);
-    let evtype = xi2_evtype_for(event);
-    let forms = key_xi2_forms(state, event.origin);
-    for (id, client) in &state.clients {
-        if !clients.contains(&ClientId(*id))
-            && forms
-                .iter()
-                .any(|(device_id, _)| key_xi2_form_selected(client, window, *device_id, evtype))
+    let copies_at = |window: ResourceId| {
+        key_copies_at(
+            state,
+            event,
+            forms,
+            window,
+            include_master_form,
+            include_core_form,
+            synthetic_repeat,
+        )
+    };
+    let Some(depth) = chain.iter().position(|w| *w == focus) else {
+        return (focus, copies_at(focus));
+    };
+    let policies_installed = state.policies_installed();
+    for window in &chain[..depth] {
+        if !policies_installed
+            && !state.clients.keys().any(|id| {
+                client_key_plan(
+                    state,
+                    event,
+                    forms,
+                    *window,
+                    ClientId(*id),
+                    include_master_form,
+                    include_core_form,
+                    synthetic_repeat,
+                    &|_| true,
+                )
+                .stops
+            })
         {
-            clients.push(ClientId(*id));
+            continue;
+        }
+        let copies = copies_at(*window);
+        if copies.stops {
+            return (*window, copies);
         }
     }
-    clients
+    (focus, copies_at(focus))
 }
 
-/// Natural-delivery probe for an `owner_events` keyboard grab — the
-/// keyboard analogue of `pointer_fanout::grabbed_natural_target`
-/// (Xorg `DeliverDeviceEvents` with the grab as client filter): walk
-/// from the pointer window (if inside the focus subtree) or the focus
-/// up; at the FIRST window with any subscriber, deliver there if the
-/// grab owner is among them, else abort (grab-window fallback).
+/// Natural-delivery probe for an `owner_events` keyboard grab, Xorg
+/// `DeliverDeviceEvents` with the grab as client filter. It walks from the
+/// pointer window (if inside the focus subtree) or the focus up. At each window:
+/// the owner qualifies when it selects the key there and its copy in the grab's
+/// protocol is allowed or suppressed, and the walk delivers there. Otherwise a
+/// foreign selector whose copy stops the walk rejects it, and the grab window
+/// gets the key (`None`). Otherwise the walk continues to today's stop.
+/// Foreign clients are checked only when the owner does not qualify.
 fn key_grabbed_natural_target(
     state: &ServerState,
     event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
     owner: ClientId,
+    via_xi2: bool,
+    synthetic_repeat: bool,
 ) -> Option<ResourceId> {
-    let mask_bit = if event.pressed {
-        KEY_PRESS_MASK
-    } else {
-        KEY_RELEASE_MASK
-    };
+    let policies_installed = state.policies_installed();
     let focus = current_focus(state);
     if focus == ResourceId(0) {
         return None;
@@ -1604,9 +1907,41 @@ fn key_grabbed_natural_target(
     };
     let mut cur = start;
     for _ in 0..256 {
-        let subs = key_selectors(state, event, cur, mask_bit);
-        if !subs.is_empty() {
-            return subs.contains(&owner).then_some(cur);
+        let selects = |client| {
+            client_key_plan(
+                state,
+                event,
+                forms,
+                cur,
+                client,
+                true,
+                true,
+                synthetic_repeat,
+                &|_| true,
+            )
+            .stops
+        };
+        let owner_selects = selects(owner);
+        if !policies_installed {
+            if owner_selects {
+                return Some(cur);
+            }
+            if state
+                .clients
+                .keys()
+                .any(|id| ClientId(*id) != owner && selects(ClientId(*id)))
+            {
+                return None;
+            }
+        } else {
+            if owner_selects
+                && grab_owner_qualifies(state, event, owner, cur, via_xi2, synthetic_repeat)
+            {
+                return Some(cur);
+            }
+            if foreign_selection_rejects(state, event, forms, owner, cur, synthetic_repeat) {
+                return None;
+            }
         }
         if cur == stop {
             return None;
