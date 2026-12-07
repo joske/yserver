@@ -61,7 +61,7 @@ pub(crate) const XI2_MAJOR_OPCODE: u8 = 137;
 pub(crate) const XI2_FIRST_EVENT: u8 = 66;
 pub(crate) const XI2_FIRST_ERROR: u8 = 157;
 
-const XFIXES_MAJOR_OPCODE: u8 = 140;
+pub(crate) const XFIXES_MAJOR_OPCODE: u8 = 140;
 pub(crate) const XFIXES_FIRST_EVENT: u8 = 87; // matches Xorg: Selection=87, Cursor=88
 pub(crate) const XFIXES_FIRST_ERROR: u8 = 163;
 

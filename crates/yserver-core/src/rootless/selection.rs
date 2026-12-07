@@ -181,10 +181,28 @@ pub fn watch_selection(
 /// none), its last change at `time`; a watched selection is the host's to
 /// hear.
 pub(crate) fn note_owner(state: &mut ServerState, selection: AtomId, owner: u32, time: u32) {
-    let Some(rootless) = state.rootless.as_mut() else {
+    let watched = state
+        .rootless
+        .as_ref()
+        .is_some_and(|rootless| rootless.selection.selections.contains(&selection));
+    if !watched {
         return;
-    };
-    if rootless.selection.selections.contains(&selection) {
+    }
+    let descriptions = [EventDescription::extension(
+        crate::nested::XFIXES_FIRST_EVENT,
+        crate::nested::XFIXES_MAJOR_OPCODE,
+        0,
+    )];
+    let batch = EventBatch::new(&descriptions);
+    if let Decision::Deny(_) = state.check_receive(
+        SERVER_OWNER,
+        EventSubject::Global,
+        &batch,
+        state.receive_request,
+    ) {
+        return;
+    }
+    if let Some(rootless) = state.rootless.as_mut() {
         rootless.selection.events.push(SelectionEvent::Owner {
             selection,
             owner: (owner != 0).then_some(ResourceId(owner)),

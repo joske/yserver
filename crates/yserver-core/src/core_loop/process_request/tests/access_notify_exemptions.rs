@@ -1087,28 +1087,51 @@ fn receive_deny_all_keeps_later_extension_writers() {
         super::access_notify_selection::run_xfixes_owner_change(false);
     let (xfixes_denied, xfixes_calls, xfixes_denied_bounds) =
         super::access_notify_selection::run_xfixes_owner_change(true);
-    super::access_notify_selection::assert_xfixes_event_matches_except_timestamps(
-        &xfixes_denied[1],
-        xfixes_denied_bounds,
-        &xfixes_baseline[1],
-        xfixes_baseline_bounds,
-    );
     assert_eq!(
-        xfixes_denied[1].first(),
+        xfixes_baseline[1].first(),
         Some(&crate::nested::XFIXES_FIRST_EVENT),
-        "XFIXES event arrives under deny-all Receive"
+        "no-policy baseline still carries the XFIXES event"
+    );
+    let _ = (xfixes_denied_bounds, xfixes_baseline_bounds);
+    assert!(
+        xfixes_denied[1].is_empty(),
+        "deny-all Receive omits the selected XFIXES copy"
     );
     assert!(
         xfixes_denied[0].is_empty(),
         "denied core SelectionClear is omitted"
     );
-    assert_eq!(
-        receive_calls(&xfixes_calls).len(),
-        1,
-        "only SelectionClear has a hook"
-    );
-    assert_eq!(
-        receive_calls(&xfixes_calls)[0].events,
-        Some(vec![EventDescription::core(29)])
-    );
+    let xfixes_receives = receive_calls(&xfixes_calls);
+    assert_eq!(xfixes_receives.len(), 2);
+    assert!(xfixes_receives.iter().any(|call| {
+        call.client == NOTIFY_SENDER
+            && call.receive
+                == Some(crate::access::EventSubject::Window(
+                    yserver_protocol::x11::ResourceId(0x0057_0001),
+                ))
+            && call.events == Some(vec![EventDescription::core(29)])
+            && call.request
+                == Some(crate::access::RequestOpcodes {
+                    major: 22,
+                    minor: 0,
+                })
+    }));
+    assert!(xfixes_receives.iter().any(|call| {
+        call.client == NOTIFY_RECEIVER_DENIED
+            && call.receive
+                == Some(crate::access::EventSubject::Window(
+                    yserver_protocol::x11::ResourceId(0x0057_00f2),
+                ))
+            && call.events
+                == Some(vec![EventDescription::extension(
+                    crate::nested::XFIXES_FIRST_EVENT,
+                    crate::nested::XFIXES_MAJOR_OPCODE,
+                    0,
+                )])
+            && call.request
+                == Some(crate::access::RequestOpcodes {
+                    major: 22,
+                    minor: 0,
+                })
+    }));
 }
