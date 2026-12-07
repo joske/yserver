@@ -377,23 +377,33 @@ fn receive_selection_clear_targets_previous_setter() {
         &control_xfixes,
         control_bounds,
     );
-    let allow_receives = receive_checks(&allow_calls.lock().unwrap());
-    assert_eq!(allow_receives.len(), 2);
-    assert!(allow_receives.iter().any(|call| {
-        call.client == A
-            && call.receive == Some(EventSubject::Window(OWNER_WINDOW))
-            && call.events == Some(vec![EventDescription::core(29)])
-    }));
-    assert!(allow_receives.iter().any(|call| {
-        call.client == B
-            && call.receive == Some(EventSubject::Window(subscriber))
-            && call.events
-                == Some(vec![EventDescription::extension(
-                    crate::nested::XFIXES_FIRST_EVENT,
-                    crate::nested::XFIXES_MAJOR_OPCODE,
-                    0,
-                )])
-    }));
+    let xfixes_description = EventDescription::extension(
+        crate::nested::XFIXES_FIRST_EVENT,
+        crate::nested::XFIXES_MAJOR_OPCODE,
+        0,
+    );
+    let expected_receives = vec![
+        ExpectedReceive {
+            client: A,
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(OWNER_WINDOW),
+            events: vec![EventDescription::core(29)],
+        },
+        ExpectedReceive {
+            client: B,
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(subscriber),
+            events: vec![xfixes_description],
+        },
+    ];
+    assert_eq!(
+        receive_trace(
+            "SelectionClear and XFIXES",
+            "allow-all",
+            &allow_calls.lock().unwrap()
+        ),
+        expected_receives
+    );
 
     let (mut denied, selection, _, _) = selection_owner_fixture();
     let subscriber = fixture_window_for_xfixes(&mut denied, B);
@@ -450,40 +460,13 @@ fn receive_selection_clear_targets_previous_setter() {
         }
     );
     assert!(denied.state.clients.contains_key(&A.0));
-    let receives = receive_checks(&calls.lock().unwrap());
-    assert_eq!(receives.len(), 2);
-    let clear_call = receives
-        .iter()
-        .find(|call| call.events == Some(vec![EventDescription::core(29)]))
-        .expect("the denied core SelectionClear check remains recorded");
-    assert_eq!(clear_call.client, A, "setter, not window creator");
-    assert_eq!(clear_call.receive, Some(EventSubject::Window(OWNER_WINDOW)));
     assert_eq!(
-        clear_call.request,
-        Some(RequestOpcodes {
-            major: 22,
-            minor: 0
-        })
-    );
-    let xfixes_call = receives
-        .iter()
-        .find(|call| {
-            call.events
-                == Some(vec![EventDescription::extension(
-                    crate::nested::XFIXES_FIRST_EVENT,
-                    crate::nested::XFIXES_MAJOR_OPCODE,
-                    0,
-                )])
-        })
-        .expect("the independent XFIXES copy has its own Receive check");
-    assert_eq!(xfixes_call.client, B);
-    assert_eq!(xfixes_call.receive, Some(EventSubject::Window(subscriber)));
-    assert_eq!(
-        xfixes_call.request,
-        Some(RequestOpcodes {
-            major: 22,
-            minor: 0
-        })
+        receive_trace(
+            "SelectionClear and XFIXES",
+            "deny core clear",
+            &calls.lock().unwrap()
+        ),
+        expected_receives
     );
     assert!(
         !calls
@@ -512,9 +495,7 @@ fn fixture_window_for_xfixes(fixture: &mut NotifyFixture, owner: ClientId) -> Re
     window
 }
 
-pub(super) fn run_xfixes_owner_change(
-    deny_receive: bool,
-) -> (Vec<Vec<u8>>, Vec<RecordedExtensionCheck>, (u32, u32)) {
+pub(super) fn run_xfixes_owner_change(deny_receive: bool) -> (Vec<Vec<u8>>, (u32, u32)) {
     let (mut fixture, selection, _, _) = selection_owner_fixture();
     fixture.state.start_instant = std::time::Instant::now()
         - std::time::Duration::from_secs(if deny_receive { 65 } else { 60 });
@@ -523,6 +504,31 @@ pub(super) fn run_xfixes_owner_change(
         (NOTIFY_RECEIVER_DENIED.0, subscriber, selection),
         1 << x11xfixes::SELECTION_NOTIFY_SET_OWNER,
     );
+    let (subscriber_client, subscriber_window, _) = *fixture
+        .state
+        .xfixes_selection_masks
+        .keys()
+        .find(|(_, window, selected)| *window == subscriber && *selected == selection)
+        .expect("the selected XFIXES subscriber is in the fixture");
+    let owner = &fixture.state.selections[&selection];
+    let expected_receives = vec![
+        ExpectedReceive {
+            client: owner.client.expect("selection fixture owner client"),
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(owner.window),
+            events: vec![EventDescription::core(29)],
+        },
+        ExpectedReceive {
+            client: ClientId(subscriber_client),
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(subscriber_window),
+            events: vec![EventDescription::extension(
+                crate::nested::XFIXES_FIRST_EVENT,
+                crate::nested::XFIXES_MAJOR_OPCODE,
+                0,
+            )],
+        },
+    ];
     let requestor = ResourceId(0x0057_0004);
     create_window(&mut fixture, NOTIFY_RECEIVER_ALLOWED, requestor);
     let checks = deny_receive.then(|| {
@@ -565,7 +571,13 @@ pub(super) fn run_xfixes_owner_change(
         );
     }
     let calls = checks.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone());
-    (outputs, calls, (before, after))
+    if deny_receive {
+        assert_eq!(
+            receive_trace("XFIXES owner-change sweep", "deny-all", &calls),
+            expected_receives
+        );
+    }
+    (outputs, (before, after))
 }
 
 fn timestamp_is_between(value: u32, (before, after): (u32, u32)) -> bool {
@@ -1330,33 +1342,35 @@ fn receive_bridge_clear_denial_does_not_queue() {
             .collect::<Vec<_>>(),
         "recording-Allow bridge queue parity"
     );
-    let allow_receives = receive_checks(&allow_calls);
-    assert_eq!(allow_receives.len(), 3);
-    assert!(allow_receives.iter().any(|call| {
-        call.client == SERVER_OWNER
-            && call.receive == Some(EventSubject::Window(ROOTLESS_SELECTION_WINDOW))
-            && call.events == Some(vec![EventDescription::core(29)])
-    }));
-    assert!(allow_receives.iter().any(|call| {
-        call.client == SERVER_OWNER
-            && call.receive == Some(EventSubject::Global)
-            && call.events
-                == Some(vec![EventDescription::extension(
-                    crate::nested::XFIXES_FIRST_EVENT,
-                    crate::nested::XFIXES_MAJOR_OPCODE,
-                    0,
-                )])
-    }));
-    assert!(allow_receives.iter().any(|call| {
-        call.client == B
-            && call.receive == Some(EventSubject::Window(REQUESTOR_B))
-            && call.events
-                == Some(vec![EventDescription::extension(
-                    crate::nested::XFIXES_FIRST_EVENT,
-                    crate::nested::XFIXES_MAJOR_OPCODE,
-                    0,
-                )])
-    }));
+    let xfixes_description = EventDescription::extension(
+        crate::nested::XFIXES_FIRST_EVENT,
+        crate::nested::XFIXES_MAJOR_OPCODE,
+        0,
+    );
+    let expected_receives = vec![
+        ExpectedReceive {
+            client: SERVER_OWNER,
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(ROOTLESS_SELECTION_WINDOW),
+            events: vec![EventDescription::core(29)],
+        },
+        ExpectedReceive {
+            client: SERVER_OWNER,
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Global,
+            events: vec![xfixes_description],
+        },
+        ExpectedReceive {
+            client: B,
+            request: request_opcodes(22, 0),
+            subject: EventSubject::Window(REQUESTOR_B),
+            events: vec![xfixes_description],
+        },
+    ];
+    assert_eq!(
+        receive_trace("bridge owner change", "allow-all", &allow_calls),
+        expected_receives
+    );
 
     let (mut denied, selection, denied_xfixes, calls, denied_bounds) = run(Some(true));
     assert_xfixes_event_matches_except_timestamps(
@@ -1384,43 +1398,10 @@ fn receive_bridge_clear_denial_does_not_queue() {
         }
         other => panic!("complete denied bridge selection records: {other:?}"),
     }
-    let receives = receive_checks(&calls);
     assert_eq!(
-        receives.len(),
-        3,
-        "both independent XFIXES paths and the denied bridge clear are checked once"
+        receive_trace("bridge owner change", "deny bridge clear", &calls),
+        expected_receives
     );
-    let clear_call = receives
-        .iter()
-        .find(|call| call.events == Some(vec![EventDescription::core(29)]))
-        .expect("the denied bridge SelectionClear check");
-    assert_eq!(clear_call.client, SERVER_OWNER);
-    assert_eq!(
-        clear_call.receive,
-        Some(EventSubject::Window(ROOTLESS_SELECTION_WINDOW))
-    );
-    let xfixes_description = EventDescription::extension(
-        crate::nested::XFIXES_FIRST_EVENT,
-        crate::nested::XFIXES_MAJOR_OPCODE,
-        0,
-    );
-    assert!(receives.iter().any(|call| {
-        call.client == SERVER_OWNER
-            && call.receive == Some(EventSubject::Global)
-            && call.events == Some(vec![xfixes_description])
-    }));
-    assert!(receives.iter().any(|call| {
-        call.client == B
-            && call.receive == Some(EventSubject::Window(REQUESTOR_B))
-            && call.events == Some(vec![xfixes_description])
-    }));
-    assert!(receives.iter().all(|call| {
-        call.request
-            == Some(RequestOpcodes {
-                major: 22,
-                minor: 0,
-            })
-    }));
 }
 
 fn rootless_host_fixture() -> (NotifyFixture, ResourceId, rootless::ToplevelId) {

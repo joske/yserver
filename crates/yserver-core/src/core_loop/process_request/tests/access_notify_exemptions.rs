@@ -583,20 +583,12 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
             }
         })
     });
-    let mut body = Vec::with_capacity(40);
-    body.extend_from_slice(&SHM_NOTIFY_DRAWABLE.0.to_le_bytes());
-    body.extend_from_slice(&SHM_NOTIFY_GC.0.to_le_bytes());
-    body.extend_from_slice(&4_u16.to_le_bytes()); // total width
-    body.extend_from_slice(&4_u16.to_le_bytes()); // total height
-    body.extend_from_slice(&0_i16.to_le_bytes()); // source x
-    body.extend_from_slice(&0_i16.to_le_bytes()); // source y
-    body.extend_from_slice(&4_u16.to_le_bytes()); // source width
-    body.extend_from_slice(&4_u16.to_le_bytes()); // source height
-    body.extend_from_slice(&0_i16.to_le_bytes()); // destination x
-    body.extend_from_slice(&0_i16.to_le_bytes()); // destination y
-    body.extend_from_slice(&[24, x11shm::PIXMAP_FORMAT_Z_PIXMAP, 1, 0]);
-    body.extend_from_slice(&SHM_NOTIFY_SEGMENT.0.to_le_bytes());
-    body.extend_from_slice(&0_u32.to_le_bytes()); // segment offset
+    let body = super::access_shm::put_image_body(
+        SHM_NOTIFY_DRAWABLE,
+        SHM_NOTIFY_GC,
+        SHM_NOTIFY_SEGMENT,
+        true,
+    );
     assert_eq!(body[26], 1, "ShmPutImage send_event byte");
     let length_units = u32::try_from(1 + body.len().div_ceil(4)).unwrap();
     fixture
@@ -637,24 +629,10 @@ fn receive_exempt_shm_completion() {
     assert_eq!(baseline_completion.len(), 1, "PutImage produced Completion");
 
     let (denied, denied_calls) = run_shm_completion(true);
-    assert_eq!(denied.len() % 32, 0);
-    let denied_frames: Vec<_> = denied.chunks_exact(32).collect();
-    assert!(
-        denied_frames
-            .iter()
-            .all(|frame| frame[0] != crate::nested::DAMAGE_FIRST_EVENT),
-        "deny-all Receive suppresses the DamageNotify report"
-    );
-    let denied_completion: Vec<_> = denied_frames
-        .iter()
-        .filter(|frame| frame[0] == 65)
-        .collect();
-    assert_eq!(denied_completion.len(), 1, "Completion remains exempt");
-    assert_eq!(denied_completion[0], baseline_completion[0]);
     assert_eq!(
         denied.as_slice(),
         *baseline_completion[0],
-        "deny-all stream contains only the unchanged Completion frame"
+        "deny-all stream contains only the unchanged Completion frame, with no DamageNotify"
     );
 
     let receives = receive_calls(&denied_calls);
@@ -1338,9 +1316,9 @@ fn receive_deny_all_keeps_later_extension_writers() {
         "Allow policy preserves fixed wire bytes"
     );
 
-    let (xfixes_baseline, _, xfixes_baseline_bounds) =
+    let (xfixes_baseline, xfixes_baseline_bounds) =
         super::access_notify_selection::run_xfixes_owner_change(false);
-    let (xfixes_denied, xfixes_calls, xfixes_denied_bounds) =
+    let (xfixes_denied, xfixes_denied_bounds) =
         super::access_notify_selection::run_xfixes_owner_change(true);
     assert_eq!(
         xfixes_baseline[1].first(),
@@ -1356,37 +1334,4 @@ fn receive_deny_all_keeps_later_extension_writers() {
         xfixes_denied[0].is_empty(),
         "denied core SelectionClear is omitted"
     );
-    let xfixes_receives = receive_calls(&xfixes_calls);
-    assert_eq!(xfixes_receives.len(), 2);
-    assert!(xfixes_receives.iter().any(|call| {
-        call.client == NOTIFY_SENDER
-            && call.receive
-                == Some(crate::access::EventSubject::Window(
-                    yserver_protocol::x11::ResourceId(0x0057_0001),
-                ))
-            && call.events == Some(vec![EventDescription::core(29)])
-            && call.request
-                == Some(crate::access::RequestOpcodes {
-                    major: 22,
-                    minor: 0,
-                })
-    }));
-    assert!(xfixes_receives.iter().any(|call| {
-        call.client == NOTIFY_RECEIVER_DENIED
-            && call.receive
-                == Some(crate::access::EventSubject::Window(
-                    yserver_protocol::x11::ResourceId(0x0057_00f2),
-                ))
-            && call.events
-                == Some(vec![EventDescription::extension(
-                    crate::nested::XFIXES_FIRST_EVENT,
-                    crate::nested::XFIXES_MAJOR_OPCODE,
-                    0,
-                )])
-            && call.request
-                == Some(crate::access::RequestOpcodes {
-                    major: 22,
-                    minor: 0,
-                })
-    }));
 }

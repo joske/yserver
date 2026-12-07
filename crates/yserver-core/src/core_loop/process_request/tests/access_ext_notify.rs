@@ -8,6 +8,7 @@ use super::{
     },
     access_resources::words,
     access_saver::{select_input_body as saver_select_input_body, set_attributes_body},
+    extensions::RecordedExtensionCheck,
 };
 use crate::{
     access::{Decision, EventDescription, EventSubject},
@@ -16,6 +17,7 @@ use crate::{
     rootless::{self, CoordinatePolicy, SelectionEvent},
     server::{DamageObject, ScreenSaverActive, XFixesRegion},
 };
+use std::sync::{Arc, Mutex};
 use yserver_protocol::x11::{
     AtomId, ClientByteOrder, ClientId, CreateWindowRequest, RequestHeader, ResourceId,
     SequenceNumber, damage as x11damage, dpms as x11dpms, screensaver as x11ss, shape as x11shape,
@@ -317,17 +319,6 @@ fn setup_split_clip_damage(f: &mut NotifyFixture) {
             1,
         ),
     );
-    for id in [
-        DAMAGE_DENIED_FIRST,
-        DAMAGE_ALLOWED_FIRST,
-        DAMAGE_ALLOWED_SECOND,
-    ] {
-        let damage = f.state.damage_objects.get_mut(&id).expect("damage object");
-        damage.rects.clear();
-        damage.pending_notify_fired = false;
-        damage.last_reported_geometry = None;
-    }
-    f.state.damage_notify_flush_pending = false;
 }
 
 #[derive(Debug)]
@@ -342,10 +333,14 @@ struct ClearDamageRun {
     trace: Vec<ExpectedReceive>,
 }
 
-fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
+fn damage_report_fixture(
+    policy: Option<&[ClientId]>,
+) -> (
+    NotifyFixture,
+    Option<Arc<Mutex<Vec<RecordedExtensionCheck>>>>,
+) {
     let mut f = NotifyFixture::new();
     f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    setup_split_clip_damage(&mut f);
     let calls = policy.map(|deny| {
         let deny = deny.to_vec();
         f.install_policy(move |_, call| {
@@ -357,6 +352,24 @@ fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
             }
         })
     });
+    (f, calls)
+}
+
+fn damage_receive_trace(
+    name: &str,
+    calls: Option<Arc<Mutex<Vec<RecordedExtensionCheck>>>>,
+) -> Vec<ExpectedReceive> {
+    calls.map_or_else(Vec::new, |calls| {
+        receive_trace(name, "policy", &calls.lock().unwrap())
+    })
+}
+
+fn run_split_clip_clear(policy: Option<&[ClientId]>, gone_owner: bool) -> ClearDamageRun {
+    let (mut f, calls) = damage_report_fixture(policy);
+    setup_split_clip_damage(&mut f);
+    if gone_owner {
+        f.state.clients.get_mut(&DENIED.0).unwrap().gone = true;
+    }
     let mut body = DAMAGE_WINDOW.0.to_le_bytes().to_vec();
     body.extend_from_slice(&0_i16.to_le_bytes());
     body.extend_from_slice(&0_i16.to_le_bytes());
@@ -377,9 +390,7 @@ fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
     let sender_bytes = f.drain(SENDER);
     let denied_bytes = f.drain(DENIED);
     let allowed_bytes = f.drain(ALLOWED);
-    let trace = calls.map_or_else(Vec::new, |calls| {
-        receive_trace("DamageNotify ClearArea", "policy", &calls.lock().unwrap())
-    });
+    let trace = damage_receive_trace("DamageNotify ClearArea", calls);
     ClearDamageRun {
         sender_bytes,
         denied_frames: damage_frames(&f, DENIED, &denied_bytes),
@@ -430,16 +441,17 @@ fn assert_delta_reports(frames: &[Vec<u8>], report_count: usize, drawable: Resou
 // description each and this report-count assertion fails. Mutation: memoize
 // by (owner, drawable); ALLOWED then gets one call instead of two. Mutation:
 // set damage_notify_flush_pending only after an allowed report; all-denied
-// state differs from the no-policy snapshot. Mutation: leave report state at
-// its reset values; the pinned post-ClearArea state fails. Mutation: skip
-// report-state advancement whenever a policy is installed; allow-all's state
+// state differs from the no-policy snapshot. Mutation: leave report state
+// unchanged during ClearArea; the pinned post-request state fails. Mutation:
+// skip report-state advancement whenever a policy is installed; allow-all's state
 // comparison fails. Mutation: encode a different Damage ID; the pinned
 // wire-order IDs fail. Mutation: emit an X error to the ClearArea issuer; its
-// drained stream is no longer empty.
+// drained stream is no longer empty. Mutation: remove DAMAGE's gone-owner
+// guard; the folded case below then records a Receive call for DENIED.
 #[test]
 fn d1_delta_report_is_one_decision() {
-    let plain = run_split_clip_clear(None);
-    let allow = run_split_clip_clear(Some(&[]));
+    let plain = run_split_clip_clear(None, false);
+    let allow = run_split_clip_clear(Some(&[]), false);
     assert_eq!(allow.denied_bytes, plain.denied_bytes);
     assert_eq!(allow.allowed_bytes, plain.allowed_bytes);
     assert_eq!(
@@ -525,7 +537,7 @@ fn d1_delta_report_is_one_decision() {
     );
     assert!(plain.flush_pending, "ClearArea sets the damage flush latch");
 
-    let denied_one = run_split_clip_clear(Some(&[DENIED]));
+    let denied_one = run_split_clip_clear(Some(&[DENIED]), false);
     assert!(
         denied_one.denied_frames.is_empty(),
         "DENIED gets no DamageNotify"
@@ -539,7 +551,7 @@ fn d1_delta_report_is_one_decision() {
     assert_eq!(denied_one.flush_pending, plain.flush_pending);
     assert_eq!(denied_one.trace.len(), 3, "one decision per Damage object");
 
-    let denied_both = run_split_clip_clear(Some(&[DENIED, ALLOWED]));
+    let denied_both = run_split_clip_clear(Some(&[DENIED, ALLOWED]), false);
     assert!(denied_both.denied_frames.is_empty());
     assert!(denied_both.allowed_frames.is_empty());
     assert!(denied_both.denied_bytes.is_empty());
@@ -585,6 +597,23 @@ fn d1_delta_report_is_one_decision() {
             "{mode}: separate calls for ALLOWED's two Damage objects"
         );
     }
+
+    let gone_owner = run_split_clip_clear(Some(&[]), true);
+    assert_eq!(gone_owner.sender_bytes, plain.sender_bytes);
+    assert!(
+        gone_owner.denied_bytes.is_empty(),
+        "gone owner gets no frame"
+    );
+    assert_eq!(gone_owner.allowed_bytes, plain.allowed_bytes);
+    assert_eq!(gone_owner.damage_state, plain.damage_state);
+    assert_eq!(gone_owner.flush_pending, plain.flush_pending);
+    assert_eq!(gone_owner.trace.len(), 2);
+    assert!(gone_owner.trace.iter().all(|call| call.client == ALLOWED));
+    assert!(gone_owner.trace.iter().all(|call| {
+        call.request == request_opcodes(61, 0)
+            && call.subject == EventSubject::Drawable(DAMAGE_WINDOW)
+            && call.events == vec![damage_description(); 2]
+    }));
 }
 
 #[derive(Debug)]
@@ -597,12 +626,10 @@ struct SubtractDamageRun {
     last_reported_geometry: Option<x11damage::Rectangle>,
     backend_calls: Vec<RecordedCall>,
     trace: Vec<ExpectedReceive>,
-    errors: Vec<Vec<u8>>,
 }
 
 fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
-    let mut f = NotifyFixture::new();
-    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (mut f, calls) = damage_report_fixture(policy);
     create_notify_window(&mut f, DENIED, SUBTRACT_WINDOW);
     let _ = f.state.resources.map_window(SUBTRACT_WINDOW);
     let old_rects = vec![
@@ -650,18 +677,6 @@ fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
             region: crate::region::Region::default(),
         },
     );
-    let calls = policy.map(|deny| {
-        let deny = deny.to_vec();
-        f.install_policy(move |_, call| {
-            if call.hook == super::extensions::ExtensionHook::Receive && deny.contains(&call.client)
-            {
-                DENY
-            } else {
-                Decision::Allow
-            }
-        })
-    });
-
     let body: Vec<u8> = [SUBTRACT_DAMAGE, SUBTRACT_REPAIR, SUBTRACT_PARTS]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -680,17 +695,10 @@ fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
 
     let bytes = f.drain(DENIED);
     let frames = damage_frames(&f, DENIED, &bytes);
-    let errors = split_frames(&bytes, f.state.clients[&DENIED.0].byte_order)
-        .into_iter()
-        .filter(|frame| frame[0] == 0)
-        .map(<[u8]>::to_vec)
-        .collect();
     let damage = &f.state.damage_objects[&SUBTRACT_DAMAGE];
     let parts = f.state.xfixes_regions[&SUBTRACT_PARTS].rects();
     let backend_calls = f.backend.calls();
-    let trace = calls.map_or_else(Vec::new, |calls| {
-        receive_trace("DamageNotify Subtract", "policy", &calls.lock().unwrap())
-    });
+    let trace = damage_receive_trace("DamageNotify Subtract", calls);
     SubtractDamageRun {
         bytes,
         frames,
@@ -700,28 +708,37 @@ fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
         last_reported_geometry: damage.last_reported_geometry,
         backend_calls,
         trace,
-        errors,
     }
 }
 
 // Mutation: check each rereport frame independently; two calls replace one
 // report decision. Mutation: drop the whole report regardless of policy;
-// the no-policy and allow-all byte assertions then miss both frames.
+// the no-policy and allow-all byte assertions then miss both frames. Mutation:
+// append a reply/error under denial; the whole-stream empty assertion fails.
+// Mutation: append a non-DAMAGE frame without policy; the exact frame-stream
+// comparison fails.
 #[test]
 fn d2_subtract_rereport_is_one_decision() {
     let plain = run_subtract_rereport(None);
     let allow = run_subtract_rereport(Some(&[]));
     let denied = run_subtract_rereport(Some(&[DENIED]));
 
-    assert_eq!(allow.bytes, plain.bytes, "allow-all bytes match no policy");
     assert_eq!(
         plain.frames.len(),
         2,
         "residual Delta report has two frames"
     );
     assert_eq!(allow.frames, plain.frames);
-    assert!(denied.frames.is_empty(), "denied report has no frames");
-    assert!(denied.errors.is_empty(), "Receive denial adds no X error");
+    assert_eq!(
+        plain.bytes,
+        plain.frames.concat(),
+        "no-policy stream is only the two DAMAGE frames"
+    );
+    assert_eq!(allow.bytes, plain.bytes, "allow-all bytes match no policy");
+    assert!(
+        denied.bytes.is_empty(),
+        "denied DAMAGE Subtract stream is empty"
+    );
     for run in [&allow, &denied] {
         assert_eq!(run.damage_rects, plain.damage_rects);
         assert_eq!(run.parts, plain.parts);
@@ -1283,13 +1300,18 @@ fn effects_selection_destroy_row(f: &NotifyFixture) -> String {
     )
 }
 
-fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
+fn setup_alarm_row(
+    f: &mut NotifyFixture,
+    counter_value: i64,
+    trigger_value: u32,
+    select_other_client: bool,
+) {
     sync_request(
         f,
         SENDER,
         1,
         x11sync::CREATE_COUNTER,
-        &sync_counter_body(ALARM_COUNTER, 0),
+        &sync_counter_body(ALARM_COUNTER, counter_value),
     );
     let mask = x11sync::CA_COUNTER
         | x11sync::CA_VALUE_TYPE
@@ -1309,7 +1331,7 @@ fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
                 ALARM_COUNTER.0,
                 x11sync::VALUE_TYPE_ABSOLUTE,
                 0,
-                10,
+                trigger_value,
                 x11sync::TEST_POSITIVE_COMPARISON,
                 0,
                 5,
@@ -1317,13 +1339,23 @@ fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
             ],
         ),
     );
-    sync_request(
-        f,
-        ALLOWED,
-        1,
-        x11sync::CHANGE_ALARM,
-        &sync_alarm_body(ALARM_ID, x11sync::CA_EVENTS, &[1]),
-    );
+    if select_other_client {
+        sync_request(
+            f,
+            ALLOWED,
+            1,
+            x11sync::CHANGE_ALARM,
+            &sync_alarm_body(ALARM_ID, x11sync::CA_EVENTS, &[1]),
+        );
+    }
+}
+
+fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
+    setup_alarm_row(f, 0, 10, true);
+}
+
+fn setup_alarm_immediate_row(f: &mut NotifyFixture) {
+    setup_alarm_row(f, 10, 100, false);
 }
 
 fn drive_alarm_crossing_row(f: &mut NotifyFixture) {
@@ -1346,6 +1378,25 @@ fn expect_alarm_crossing_row(_: &NotifyFixture) -> Vec<ExpectedReceive> {
             events: vec![alarm_description()],
         })
         .collect()
+}
+
+fn drive_alarm_immediate_row(f: &mut NotifyFixture) {
+    sync_request(
+        f,
+        DENIED,
+        2,
+        x11sync::CHANGE_ALARM,
+        &sync_alarm_body(ALARM_ID, x11sync::CA_VALUE, &[0, 10]),
+    );
+}
+
+fn expect_alarm_immediate_row(_: &NotifyFixture) -> Vec<ExpectedReceive> {
+    vec![ExpectedReceive {
+        client: DENIED,
+        request: request_opcodes(142, x11sync::CHANGE_ALARM),
+        subject: EventSubject::Global,
+        events: vec![alarm_description()],
+    }]
 }
 
 fn describe_alarm(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<EventDescription> {
@@ -1698,46 +1749,10 @@ fn v2_cycle_reschedules_when_every_copy_is_denied() {
     }
 }
 
-fn immediate_alarm_setup(f: &mut NotifyFixture) {
-    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    sync_request(
-        f,
-        SENDER,
-        1,
-        x11sync::CREATE_COUNTER,
-        &sync_counter_body(ALARM_COUNTER, 10),
-    );
-    let mask = x11sync::CA_COUNTER
-        | x11sync::CA_VALUE_TYPE
-        | x11sync::CA_VALUE
-        | x11sync::CA_TEST_TYPE
-        | x11sync::CA_DELTA
-        | x11sync::CA_EVENTS;
-    sync_request(
-        f,
-        DENIED,
-        1,
-        x11sync::CREATE_ALARM,
-        &sync_alarm_body(
-            ALARM_ID,
-            mask,
-            &[
-                ALARM_COUNTER.0,
-                x11sync::VALUE_TYPE_ABSOLUTE,
-                0,
-                100,
-                x11sync::TEST_POSITIVE_COMPARISON,
-                0,
-                5,
-                1,
-            ],
-        ),
-    );
-}
-
 fn run_immediate_alarm(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<ExpectedReceive>) {
     let mut f = NotifyFixture::new();
-    immediate_alarm_setup(&mut f);
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    setup_alarm_immediate_row(&mut f);
     let calls = policy.then(|| {
         f.install_policy(|_, call| {
             if call.hook == super::extensions::ExtensionHook::Receive && call.client == DENIED {
@@ -1747,13 +1762,7 @@ fn run_immediate_alarm(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<ExpectedRec
             }
         })
     });
-    sync_request(
-        &mut f,
-        DENIED,
-        2,
-        x11sync::CHANGE_ALARM,
-        &sync_alarm_body(ALARM_ID, x11sync::CA_VALUE, &[0, 10]),
-    );
+    drive_alarm_immediate_row(&mut f);
     let bytes = f.drain(DENIED);
     let trace = calls.map_or_else(Vec::new, |calls| {
         receive_trace("A2 immediate AlarmNotify", "deny", &calls.lock().unwrap())
@@ -1832,6 +1841,18 @@ const ROWS: &[Row] = &[
         fields: fields_alarm_crossing_row,
         effects: effects_alarm_crossing_row,
     },
+    // Mutation: defer ChangeAlarm re-arming until an allowed copy; the shared
+    // state snapshot and the focused wait-value assertion below must fail.
+    Row {
+        name: "A2 AlarmNotify immediate on ChangeAlarm",
+        setup: setup_alarm_immediate_row,
+        drive: drive_alarm_immediate_row,
+        expect: expect_alarm_immediate_row,
+        order: Order::Total,
+        describe: describe_alarm,
+        fields: fields_alarm_crossing_row,
+        effects: effects_alarm_crossing_row,
+    },
     // Mutation: treat a Receive denial as a transport failure; V1's effects
     // snapshot then sees DENIED removed from selected_by.
     Row {
@@ -1888,15 +1909,7 @@ fn alarm_notify_rearms_even_when_receive_is_denied() {
         denied_bytes.is_empty(),
         "the denied ChangeAlarm gets neither an AlarmNotify nor an error"
     );
-    assert_eq!(
-        calls,
-        [ExpectedReceive {
-            client: DENIED,
-            request: request_opcodes(142, x11sync::CHANGE_ALARM),
-            subject: EventSubject::Global,
-            events: vec![alarm_description()],
-        }]
-    );
+    assert_eq!(calls, expect_alarm_immediate_row(&denied));
 }
 
 // Mutation: remove the `client.gone` policy-enabled precheck in shared fanout;
