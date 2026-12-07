@@ -547,33 +547,8 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
     );
     fixture.state.resources.create_gc(
         NOTIFY_SENDER,
-        CreateGcRequest {
-            gc: SHM_NOTIFY_GC,
-            drawable: SHM_NOTIFY_DRAWABLE,
-            function: None,
-            plane_mask: None,
-            foreground: None,
-            background: None,
-            line_width: None,
-            line_style: None,
-            cap_style: None,
-            join_style: None,
-            fill_style: None,
-            fill_rule: None,
-            tile: None,
-            stipple: None,
-            tile_x_origin: None,
-            tile_y_origin: None,
-            font: None,
-            subwindow_mode: None,
-            graphics_exposures: None,
-            clip_x_origin: None,
-            clip_y_origin: None,
-            clip_mask: None,
-            dash_offset: None,
-            dashes: None,
-            arc_mode: None,
-        },
+        x11::create_gc_request(&words(&[SHM_NOTIFY_GC.0, SHM_NOTIFY_DRAWABLE.0, 0]))
+            .expect("zero-mask test GC request"),
     );
 
     let shm_fd =
@@ -623,6 +598,7 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
     body.extend_from_slice(&SHM_NOTIFY_SEGMENT.0.to_le_bytes());
     body.extend_from_slice(&0_u32.to_le_bytes()); // segment offset
     assert_eq!(body[26], 1, "ShmPutImage send_event byte");
+    let length_units = u32::try_from(1 + body.len().div_ceil(4)).unwrap();
     fixture
         .request(
             NOTIFY_SENDER,
@@ -630,7 +606,7 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
             RequestHeader {
                 opcode: 130,
                 data: x11shm::PUT_IMAGE,
-                length_units: 11,
+                length_units,
             },
             &body,
         )
@@ -640,8 +616,9 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
     (bytes, calls)
 }
 
-// Mutation: route ShmCompletion through checked fanout; the deny-all run must
-// record a second Receive and suppress the Completion frame.
+// Mutations: route ShmCompletion through checked fanout (a second Receive and
+// no Completion), or append a BadAccess frame to the deny-all stream (the
+// exact-stream assertion below must fail).
 #[test]
 fn receive_exempt_shm_completion() {
     let (baseline, baseline_calls) = run_shm_completion(false);
@@ -674,6 +651,11 @@ fn receive_exempt_shm_completion() {
         .collect();
     assert_eq!(denied_completion.len(), 1, "Completion remains exempt");
     assert_eq!(denied_completion[0], baseline_completion[0]);
+    assert_eq!(
+        denied.as_slice(),
+        *baseline_completion[0],
+        "deny-all stream contains only the unchanged Completion frame"
+    );
 
     let receives = receive_calls(&denied_calls);
     assert_eq!(receives.len(), 1, "only DamageNotify asks Receive");
