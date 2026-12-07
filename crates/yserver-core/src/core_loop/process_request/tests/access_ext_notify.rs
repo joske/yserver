@@ -355,15 +355,25 @@ fn assert_delta_reports(frames: &[Vec<u8>], report_count: usize, drawable: Resou
 // by (owner, drawable); ALLOWED then gets one call instead of two. Mutation:
 // set damage_notify_flush_pending only after an allowed report; all-denied
 // state differs from the no-policy snapshot. Mutation: leave report state at
-// its reset values; the pinned post-ClearArea state fails. Mutation: encode a
-// different Damage ID; the pinned wire-order IDs fail. Mutation: emit an X
-// error to the ClearArea issuer; its drained stream is no longer empty.
+// its reset values; the pinned post-ClearArea state fails. Mutation: skip
+// report-state advancement whenever a policy is installed; allow-all's state
+// comparison fails. Mutation: encode a different Damage ID; the pinned
+// wire-order IDs fail. Mutation: emit an X error to the ClearArea issuer; its
+// drained stream is no longer empty.
 #[test]
 fn d1_delta_report_is_one_decision() {
     let plain = run_split_clip_clear(None);
     let allow = run_split_clip_clear(Some(&[]));
     assert_eq!(allow.denied_bytes, plain.denied_bytes);
     assert_eq!(allow.allowed_bytes, plain.allowed_bytes);
+    assert_eq!(
+        allow.damage_state, plain.damage_state,
+        "allow-all advances every Damage object's report state"
+    );
+    assert_eq!(
+        allow.flush_pending, plain.flush_pending,
+        "allow-all sets the damage flush latch"
+    );
     assert_delta_reports(&plain.denied_frames, 1, DAMAGE_WINDOW);
     assert_delta_reports(&plain.allowed_frames, 2, DAMAGE_WINDOW);
     assert_eq!(
