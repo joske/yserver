@@ -7,13 +7,15 @@ use super::access_notify_support::{
 };
 use crate::{
     access::{Decision, EventDescription, EventSubject},
-    backend::recording::RecordingBackend,
+    backend::recording::{RecordedCall, RecordingBackend},
     resources::SERVER_OWNER,
     rootless::{self, CoordinatePolicy, SelectionEvent},
+    server::{DamageObject, XFixesRegion},
 };
 use yserver_protocol::x11::{
     AtomId, ClientByteOrder, ClientId, CreateWindowRequest, RequestHeader, ResourceId,
-    SequenceNumber, shape as x11shape, xfixes as x11xfixes,
+    SequenceNumber, damage as x11damage, shape as x11shape, xfixes as x11xfixes,
+    xfixes::RegionRect,
 };
 
 const SHAPE_WINDOW: ResourceId = ResourceId(0x0051_0021);
@@ -33,6 +35,631 @@ const CLOSE_SENDER: ResourceId = ResourceId(0x0051_0402);
 const CLOSE_DENIED: ResourceId = ResourceId(0x0051_0403);
 const CLOSE_ALLOWED: ResourceId = ResourceId(0x0051_0404);
 const BRIDGE_SUBSCRIBER: ResourceId = ResourceId(0x0051_0501);
+const DAMAGE_PARENT: ResourceId = ResourceId(0x0051_0601);
+const DAMAGE_WINDOW: ResourceId = ResourceId(0x0051_0602);
+const DAMAGE_OCCLUDER: ResourceId = ResourceId(0x0051_0603);
+const DAMAGE_DENIED_FIRST: u32 = 0x0051_0611;
+const DAMAGE_ALLOWED_FIRST: u32 = 0x0051_0612;
+const DAMAGE_ALLOWED_SECOND: u32 = 0x0051_0613;
+const SUBTRACT_WINDOW: ResourceId = ResourceId(0x0051_0621);
+const SUBTRACT_DAMAGE: u32 = 0x0051_0622;
+const SUBTRACT_REPAIR: u32 = 0x0051_0623;
+const SUBTRACT_PARTS: u32 = 0x0051_0624;
+const ALIAS_WINDOW: ResourceId = ResourceId(0x0051_0631);
+const ALIAS_PIXMAP: ResourceId = ResourceId(0x0051_0632);
+const ALIAS_DAMAGE: u32 = 0x0051_0633;
+
+fn damage_description() -> EventDescription {
+    EventDescription::extension(
+        crate::nested::DAMAGE_FIRST_EVENT,
+        crate::nested::DAMAGE_MAJOR_OPCODE,
+        0,
+    )
+}
+
+fn damage_object(
+    owner: ClientId,
+    drawable: ResourceId,
+    level: u8,
+    rects: Vec<RegionRect>,
+    pending_notify_fired: bool,
+    list_pos: u64,
+) -> DamageObject {
+    DamageObject {
+        owner,
+        drawable,
+        level,
+        rects,
+        pending_notify_fired,
+        last_reported_geometry: None,
+        list_pos,
+        created: list_pos,
+    }
+}
+
+fn damage_frames(f: &NotifyFixture, client: ClientId, bytes: &[u8]) -> Vec<Vec<u8>> {
+    let order = f.state.clients[&client.0].byte_order;
+    split_frames(bytes, order)
+        .into_iter()
+        .filter(|frame| frame[0] == crate::nested::DAMAGE_FIRST_EVENT)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn damage_areas(frames: &[Vec<u8>]) -> Vec<(i16, i16, u16, u16)> {
+    frames
+        .iter()
+        .map(|frame| {
+            (
+                i16::from_le_bytes(frame[16..18].try_into().unwrap()),
+                i16::from_le_bytes(frame[18..20].try_into().unwrap()),
+                u16::from_le_bytes(frame[20..22].try_into().unwrap()),
+                u16::from_le_bytes(frame[22..24].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn damage_state(
+    f: &NotifyFixture,
+    ids: &[u32],
+) -> Vec<(u32, Vec<RegionRect>, bool, Option<x11damage::Rectangle>)> {
+    ids.iter()
+        .map(|id| {
+            let damage = f.state.damage_objects.get(id).expect("damage object");
+            (
+                *id,
+                damage.rects.clone(),
+                damage.pending_notify_fired,
+                damage.last_reported_geometry,
+            )
+        })
+        .collect()
+}
+
+fn create_clear_area_window(
+    f: &mut NotifyFixture,
+    sequence: u16,
+    window: ResourceId,
+    parent: ResourceId,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    background: Option<u32>,
+) {
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&window.0.to_le_bytes());
+    body.extend_from_slice(&parent.0.to_le_bytes());
+    body.extend_from_slice(&x.to_le_bytes());
+    body.extend_from_slice(&y.to_le_bytes());
+    body.extend_from_slice(&width.to_le_bytes());
+    body.extend_from_slice(&height.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes());
+    body.extend_from_slice(&background.map_or(0, |_| 0x0002_u32).to_le_bytes());
+    if let Some(background) = background {
+        body.extend_from_slice(&background.to_le_bytes());
+    }
+    f.request(
+        SENDER,
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode: 1,
+            data: 0,
+            length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
+        },
+        &body,
+    )
+    .expect("CreateWindow through production dispatcher");
+}
+
+fn setup_split_clip_damage(f: &mut NotifyFixture) {
+    create_clear_area_window(
+        f,
+        1,
+        DAMAGE_PARENT,
+        crate::resources::ROOT_WINDOW,
+        50,
+        50,
+        400,
+        300,
+        None,
+    );
+    create_clear_area_window(
+        f,
+        2,
+        DAMAGE_WINDOW,
+        DAMAGE_PARENT,
+        20,
+        20,
+        200,
+        150,
+        Some(0x0040_4040),
+    );
+    create_clear_area_window(
+        f,
+        3,
+        DAMAGE_OCCLUDER,
+        DAMAGE_PARENT,
+        120,
+        95,
+        150,
+        100,
+        Some(0x0000_ff00),
+    );
+    for (sequence, opcode) in [(4, 9), (5, 8)] {
+        f.request(
+            SENDER,
+            SequenceNumber(sequence),
+            RequestHeader {
+                opcode,
+                data: 0,
+                length_units: 2,
+            },
+            &DAMAGE_PARENT.0.to_le_bytes(),
+        )
+        .expect("MapSubwindows/MapWindow through production dispatcher");
+    }
+    assert_eq!(
+        crate::core_loop::clip_list::clip_list(&f.state, DAMAGE_WINDOW).len(),
+        2,
+        "the later sibling splits the ClearArea clip list"
+    );
+
+    f.state.damage_objects.insert(
+        DAMAGE_DENIED_FIRST,
+        damage_object(
+            DENIED,
+            DAMAGE_WINDOW,
+            x11damage::report_level::DELTA_RECTANGLES,
+            Vec::new(),
+            false,
+            3,
+        ),
+    );
+    f.state.damage_objects.insert(
+        DAMAGE_ALLOWED_FIRST,
+        damage_object(
+            ALLOWED,
+            DAMAGE_WINDOW,
+            x11damage::report_level::DELTA_RECTANGLES,
+            Vec::new(),
+            false,
+            2,
+        ),
+    );
+    f.state.damage_objects.insert(
+        DAMAGE_ALLOWED_SECOND,
+        damage_object(
+            ALLOWED,
+            DAMAGE_WINDOW,
+            x11damage::report_level::DELTA_RECTANGLES,
+            Vec::new(),
+            false,
+            1,
+        ),
+    );
+    for id in [
+        DAMAGE_DENIED_FIRST,
+        DAMAGE_ALLOWED_FIRST,
+        DAMAGE_ALLOWED_SECOND,
+    ] {
+        let damage = f.state.damage_objects.get_mut(&id).expect("damage object");
+        damage.rects.clear();
+        damage.pending_notify_fired = false;
+        damage.last_reported_geometry = None;
+    }
+    f.state.damage_notify_flush_pending = false;
+}
+
+#[derive(Debug)]
+struct ClearDamageRun {
+    denied_bytes: Vec<u8>,
+    allowed_bytes: Vec<u8>,
+    denied_frames: Vec<Vec<u8>>,
+    allowed_frames: Vec<Vec<u8>>,
+    damage_state: Vec<(u32, Vec<RegionRect>, bool, Option<x11damage::Rectangle>)>,
+    flush_pending: bool,
+    trace: Vec<ExpectedReceive>,
+}
+
+fn run_split_clip_clear(policy: Option<&[ClientId]>) -> ClearDamageRun {
+    let mut f = NotifyFixture::new();
+    setup_split_clip_damage(&mut f);
+    let calls = policy.map(|deny| {
+        let deny = deny.to_vec();
+        f.install_policy(move |_, call| {
+            if call.hook == super::extensions::ExtensionHook::Receive && deny.contains(&call.client)
+            {
+                DENY
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let mut body = DAMAGE_WINDOW.0.to_le_bytes().to_vec();
+    body.extend_from_slice(&0_i16.to_le_bytes());
+    body.extend_from_slice(&0_i16.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    f.request(
+        SENDER,
+        SequenceNumber(61),
+        RequestHeader {
+            opcode: 61,
+            data: 0,
+            length_units: 4,
+        },
+        &body,
+    )
+    .expect("ClearArea through production dispatcher");
+    let denied_bytes = f.drain(DENIED);
+    let allowed_bytes = f.drain(ALLOWED);
+    let trace = calls.map_or_else(Vec::new, |calls| {
+        receive_trace("DamageNotify ClearArea", "policy", &calls.lock().unwrap())
+    });
+    ClearDamageRun {
+        denied_frames: damage_frames(&f, DENIED, &denied_bytes),
+        allowed_frames: damage_frames(&f, ALLOWED, &allowed_bytes),
+        denied_bytes,
+        allowed_bytes,
+        damage_state: damage_state(
+            &f,
+            &[
+                DAMAGE_DENIED_FIRST,
+                DAMAGE_ALLOWED_FIRST,
+                DAMAGE_ALLOWED_SECOND,
+            ],
+        ),
+        flush_pending: f.state.damage_notify_flush_pending,
+        trace,
+    }
+}
+
+fn assert_delta_reports(frames: &[Vec<u8>], report_count: usize, drawable: ResourceId) {
+    assert_eq!(frames.len(), report_count * 2, "complete two-frame reports");
+    for report in frames.chunks_exact(2) {
+        assert_eq!(report[0][0], crate::nested::DAMAGE_FIRST_EVENT);
+        assert_eq!(report[1][0], crate::nested::DAMAGE_FIRST_EVENT);
+        assert_ne!(report[0][1] & x11damage::MORE_FLAG, 0, "first frame MORE");
+        assert_eq!(
+            report[1][1] & x11damage::MORE_FLAG,
+            0,
+            "last frame clears MORE"
+        );
+        assert_eq!(
+            dec32(&report[0][4..8], ClientByteOrder::LittleEndian),
+            drawable.0
+        );
+        assert_eq!(
+            dec32(&report[1][4..8], ClientByteOrder::LittleEndian),
+            drawable.0
+        );
+        assert_eq!(
+            &report[0][8..12],
+            &report[1][8..12],
+            "one Damage object per report"
+        );
+    }
+}
+
+// Mutation: check each pending frame separately; Receive calls then have one
+// description each and this report-count assertion fails. Mutation: memoize
+// by (owner, drawable); ALLOWED then gets one call instead of two. Mutation:
+// set damage_notify_flush_pending only after an allowed report; all-denied
+// state differs from the no-policy snapshot.
+#[test]
+fn d1_delta_report_is_one_decision() {
+    let plain = run_split_clip_clear(None);
+    let allow = run_split_clip_clear(Some(&[]));
+    assert_eq!(allow.denied_bytes, plain.denied_bytes);
+    assert_eq!(allow.allowed_bytes, plain.allowed_bytes);
+    assert_delta_reports(&plain.denied_frames, 1, DAMAGE_WINDOW);
+    assert_delta_reports(&plain.allowed_frames, 2, DAMAGE_WINDOW);
+    let clip_areas = [(0, 0, 200, 75), (0, 75, 100, 75)];
+    assert_eq!(damage_areas(&plain.denied_frames), clip_areas);
+    assert_eq!(
+        damage_areas(&plain.allowed_frames),
+        [clip_areas, clip_areas].concat()
+    );
+
+    let denied_one = run_split_clip_clear(Some(&[DENIED]));
+    assert!(
+        denied_one.denied_frames.is_empty(),
+        "DENIED gets no DamageNotify"
+    );
+    assert!(
+        denied_one.denied_bytes.is_empty(),
+        "DENIED gets no event or error"
+    );
+    assert_eq!(denied_one.allowed_bytes, plain.allowed_bytes);
+    assert_eq!(denied_one.damage_state, plain.damage_state);
+    assert_eq!(denied_one.flush_pending, plain.flush_pending);
+    assert_eq!(denied_one.trace.len(), 3, "one decision per Damage object");
+
+    let denied_both = run_split_clip_clear(Some(&[DENIED, ALLOWED]));
+    assert!(denied_both.denied_frames.is_empty());
+    assert!(denied_both.allowed_frames.is_empty());
+    assert!(denied_both.denied_bytes.is_empty());
+    assert!(denied_both.allowed_bytes.is_empty());
+    assert_eq!(denied_both.damage_state, plain.damage_state);
+    assert_eq!(denied_both.flush_pending, plain.flush_pending);
+
+    for (mode, trace) in [
+        ("allow-all", &allow.trace),
+        ("one-owner denial", &denied_one.trace),
+        ("all-denied", &denied_both.trace),
+    ] {
+        assert_eq!(trace.len(), 3, "{mode}: one Receive call per Damage object");
+        for call in trace {
+            assert_eq!(call.request, request_opcodes(61, 0), "{mode}");
+            assert_eq!(
+                call.subject,
+                EventSubject::Drawable(DAMAGE_WINDOW),
+                "{mode}"
+            );
+            assert_eq!(call.events, vec![damage_description(); 2], "{mode}");
+        }
+        assert_eq!(
+            trace.iter().filter(|call| call.client == DENIED).count(),
+            1,
+            "{mode}: one call for DENIED's Damage object"
+        );
+        assert_eq!(
+            trace.iter().filter(|call| call.client == ALLOWED).count(),
+            2,
+            "{mode}: separate calls for ALLOWED's two Damage objects"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct SubtractDamageRun {
+    bytes: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    damage_rects: Vec<RegionRect>,
+    parts: Vec<RegionRect>,
+    pending_notify_fired: bool,
+    last_reported_geometry: Option<x11damage::Rectangle>,
+    backend_calls: Vec<RecordedCall>,
+    trace: Vec<ExpectedReceive>,
+    errors: Vec<Vec<u8>>,
+}
+
+fn run_subtract_rereport(policy: Option<&[ClientId]>) -> SubtractDamageRun {
+    let mut f = NotifyFixture::new();
+    create_notify_window(&mut f, DENIED, SUBTRACT_WINDOW);
+    let _ = f.state.resources.map_window(SUBTRACT_WINDOW);
+    let old_rects = vec![
+        RegionRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+        RegionRect {
+            x: 20,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+    ];
+    f.state.damage_objects.insert(
+        SUBTRACT_DAMAGE,
+        damage_object(
+            DENIED,
+            SUBTRACT_WINDOW,
+            x11damage::report_level::DELTA_RECTANGLES,
+            old_rects,
+            true,
+            1,
+        ),
+    );
+    let repair = RegionRect {
+        x: 0,
+        y: 0,
+        width: 5,
+        height: 10,
+    };
+    f.state.xfixes_regions.insert(
+        SUBTRACT_REPAIR,
+        XFixesRegion {
+            owner: DENIED,
+            region: crate::region::Region::from_rects(&[repair]),
+        },
+    );
+    f.state.xfixes_regions.insert(
+        SUBTRACT_PARTS,
+        XFixesRegion {
+            owner: DENIED,
+            region: crate::region::Region::default(),
+        },
+    );
+    let calls = policy.map(|deny| {
+        let deny = deny.to_vec();
+        f.install_policy(move |_, call| {
+            if call.hook == super::extensions::ExtensionHook::Receive && deny.contains(&call.client)
+            {
+                DENY
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+
+    let body: Vec<u8> = [SUBTRACT_DAMAGE, SUBTRACT_REPAIR, SUBTRACT_PARTS]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    f.request(
+        DENIED,
+        SequenceNumber(143),
+        RequestHeader {
+            opcode: crate::nested::DAMAGE_MAJOR_OPCODE,
+            data: x11damage::SUBTRACT,
+            length_units: 4,
+        },
+        &body,
+    )
+    .expect("DAMAGE Subtract through production dispatcher");
+
+    let bytes = f.drain(DENIED);
+    let frames = damage_frames(&f, DENIED, &bytes);
+    let errors = split_frames(&bytes, f.state.clients[&DENIED.0].byte_order)
+        .into_iter()
+        .filter(|frame| frame[0] == 0)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let damage = &f.state.damage_objects[&SUBTRACT_DAMAGE];
+    let parts = f.state.xfixes_regions[&SUBTRACT_PARTS].rects();
+    let backend_calls = f.backend.calls();
+    let trace = calls.map_or_else(Vec::new, |calls| {
+        receive_trace("DamageNotify Subtract", "policy", &calls.lock().unwrap())
+    });
+    SubtractDamageRun {
+        bytes,
+        frames,
+        damage_rects: damage.rects.clone(),
+        parts,
+        pending_notify_fired: damage.pending_notify_fired,
+        last_reported_geometry: damage.last_reported_geometry,
+        backend_calls,
+        trace,
+        errors,
+    }
+}
+
+// Mutation: check each rereport frame independently; two calls replace one
+// report decision. Mutation: drop the whole report regardless of policy;
+// the no-policy and allow-all byte assertions then miss both frames.
+#[test]
+fn d2_subtract_rereport_is_one_decision() {
+    let plain = run_subtract_rereport(None);
+    let allow = run_subtract_rereport(Some(&[]));
+    let denied = run_subtract_rereport(Some(&[DENIED]));
+
+    assert_eq!(allow.bytes, plain.bytes, "allow-all bytes match no policy");
+    assert_eq!(
+        plain.frames.len(),
+        2,
+        "residual Delta report has two frames"
+    );
+    assert_eq!(allow.frames, plain.frames);
+    assert!(denied.frames.is_empty(), "denied report has no frames");
+    assert!(denied.errors.is_empty(), "Receive denial adds no X error");
+    for run in [&allow, &denied] {
+        assert_eq!(run.damage_rects, plain.damage_rects);
+        assert_eq!(run.parts, plain.parts);
+        assert_eq!(run.pending_notify_fired, plain.pending_notify_fired);
+        assert_eq!(run.last_reported_geometry, plain.last_reported_geometry);
+        assert_eq!(run.backend_calls, plain.backend_calls);
+    }
+    assert_eq!(
+        plain.damage_rects.len(),
+        2,
+        "two residual disjoint rectangles remain"
+    );
+    assert_eq!(
+        plain.damage_rects,
+        vec![
+            RegionRect {
+                x: 5,
+                y: 0,
+                width: 5,
+                height: 10
+            },
+            RegionRect {
+                x: 20,
+                y: 0,
+                width: 10,
+                height: 10
+            },
+        ]
+    );
+    assert_eq!(
+        plain.parts,
+        vec![RegionRect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 10,
+        }]
+    );
+    assert_eq!(
+        damage_areas(&plain.frames),
+        [(5, 0, 5, 10), (20, 0, 10, 10)]
+    );
+    assert_delta_reports(&plain.frames, 1, SUBTRACT_WINDOW);
+    let expected = ExpectedReceive {
+        client: DENIED,
+        request: request_opcodes(crate::nested::DAMAGE_MAJOR_OPCODE, x11damage::SUBTRACT),
+        subject: EventSubject::Drawable(SUBTRACT_WINDOW),
+        events: vec![damage_description(); 2],
+    };
+    assert_eq!(allow.trace, vec![expected.clone()]);
+    assert_eq!(denied.trace, vec![expected]);
+    assert_eq!(
+        plain.backend_calls,
+        vec![RecordedCall::FlushBeforeDamageNotify],
+        "Subtract's explicit backend flush runs in every mode"
+    );
+}
+
+// Mutation: use the Damage object's alias pixmap as the Receive subject;
+// the trace must instead name the drawable written into DamageNotify.
+#[test]
+fn d3_alias_subject() {
+    let mut f = NotifyFixture::new();
+    create_notify_window(&mut f, SENDER, ALIAS_WINDOW);
+    let _ = f.state.resources.map_window(ALIAS_WINDOW);
+    f.state
+        .resources
+        .window_mut(ALIAS_WINDOW)
+        .expect("alias window")
+        .composite_named_pixmaps
+        .push(crate::resources::NamedCompositePixmap {
+            client_pixmap: ALIAS_PIXMAP,
+            host_pixmap: crate::backend::PixmapHandle::from_raw_for_test(0xDEAD_BEEF),
+            width: 48,
+            height: 48,
+        });
+    f.state.damage_objects.insert(
+        ALIAS_DAMAGE,
+        damage_object(
+            DENIED,
+            ALIAS_PIXMAP,
+            x11damage::report_level::DELTA_RECTANGLES,
+            Vec::new(),
+            false,
+            1,
+        ),
+    );
+    let calls = f.install_policy(|_, _| Decision::Allow);
+
+    let _ = crate::core_loop::damage_fanout::accumulate_damage_full_to_state(
+        &mut f.state,
+        ALIAS_WINDOW,
+    );
+
+    assert_eq!(
+        receive_trace("DamageNotify alias", "policy", &calls.lock().unwrap()),
+        vec![ExpectedReceive {
+            client: DENIED,
+            request: None,
+            subject: EventSubject::Drawable(ALIAS_WINDOW),
+            events: vec![damage_description()],
+        }]
+    );
+    let bytes = f.drain(DENIED);
+    let frames = damage_frames(&f, DENIED, &bytes);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        dec32(&frames[0][4..8], ClientByteOrder::LittleEndian),
+        ALIAS_WINDOW.0
+    );
+}
 
 fn create_notify_window(f: &mut NotifyFixture, owner: ClientId, window: ResourceId) {
     f.state.resources.create_window(

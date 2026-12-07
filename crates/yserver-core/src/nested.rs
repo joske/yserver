@@ -73,7 +73,7 @@ const SYNC_MAJOR_OPCODE: u8 = 142;
 pub(crate) const SYNC_FIRST_EVENT: u8 = 83; // matches Xorg: Counter=83, Alarm=84
 pub(crate) const SYNC_FIRST_ERROR: u8 = 164;
 
-const DAMAGE_MAJOR_OPCODE: u8 = 143;
+pub(crate) const DAMAGE_MAJOR_OPCODE: u8 = 143;
 pub(crate) const DAMAGE_FIRST_EVENT: u8 = 91; // matches Xorg: DamageNotify=91
 const DAMAGE_FIRST_ERROR: u8 = 167;
 

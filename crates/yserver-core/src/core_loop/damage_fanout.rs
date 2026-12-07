@@ -11,9 +11,13 @@
 
 use yserver_protocol::x11::{ClientId, ResourceId, SequenceNumber, damage as x11damage, xfixes};
 
-use crate::{core_loop::fanout::fanout_event_to_clients, server::ServerState};
+use crate::{
+    access::{EventBatch, EventDescription, EventSubject},
+    core_loop::fanout::{fanout_event_to_clients, receive_allows},
+    server::ServerState,
+};
 
-use crate::nested::DAMAGE_FIRST_EVENT;
+use crate::nested::{DAMAGE_FIRST_EVENT, DAMAGE_MAJOR_OPCODE};
 
 /// One DamageNotify worth of identity that has already been
 /// "committed" against `state.damage_objects` (rect pushed, fired
@@ -443,20 +447,7 @@ pub fn accumulate_damage_region_to_state(
     // compositor can receive this wake and sample the backing pixmap.
     state.damage_notify_flush_pending = true;
 
-    let mut dropped: Vec<ClientId> = Vec::new();
-    for n in pending {
-        let geometry = n.geometry;
-        let area = n.area;
-        let extras = fanout_event_to_clients(state, &[n.owner], |buf, seq, order| {
-            encode_damage_notify(buf, order, seq, &n, timestamp, area, geometry);
-        });
-        for cid in extras {
-            if !dropped.contains(&cid) {
-                dropped.push(cid);
-            }
-        }
-    }
-    dropped
+    write_pending_notify_reports(state, &pending, timestamp)
 }
 
 /// Xorg's `damageSetWindowPixmap` (`miext/damage/damage.c:1547-1575`) for
@@ -611,18 +602,68 @@ pub fn report_existing_damage_to_state(state: &mut ServerState, damage_id: u32) 
     }
 
     let timestamp = state.timestamp_now();
+    write_pending_notify_reports(state, &pending, timestamp)
+}
+
+/// Make one Receive decision for each complete DamageNotify report, then use
+/// the existing per-frame writer for every allowed report. `MORE_FLAG` is the
+/// wire boundary between reports; checking the whole run keeps a denial from
+/// splitting its multi-frame sequence.
+fn write_pending_notify_reports(
+    state: &mut ServerState,
+    pending: &[PendingNotify],
+    timestamp: u32,
+) -> Vec<ClientId> {
     let mut dropped: Vec<ClientId> = Vec::new();
-    for n in pending {
-        let geometry = n.geometry;
-        let area = n.area;
-        let extras = fanout_event_to_clients(state, &[n.owner], |buf, seq, order| {
-            encode_damage_notify(buf, order, seq, &n, timestamp, area, geometry);
-        });
-        for cid in extras {
-            if !dropped.contains(&cid) {
-                dropped.push(cid);
+    let mut start = 0;
+    while start < pending.len() {
+        let first = &pending[start];
+        let mut end = start + 1;
+        while end < pending.len()
+            && pending[end - 1].level & x11damage::MORE_FLAG != 0
+            && pending[end].damage_id == first.damage_id
+        {
+            end += 1;
+        }
+        let report = &pending[start..end];
+        let owner = first.owner;
+
+        // A departing client can still be present while teardown repaints.
+        // With policy enabled its transport would discard this copy, so do
+        // not ask Receive; without policy keep the historical write attempt.
+        if state.policies_installed()
+            && state.clients.get(&owner.0).is_none_or(|client| client.gone)
+        {
+            start = end;
+            continue;
+        }
+
+        let descriptions =
+            vec![
+                EventDescription::extension(DAMAGE_FIRST_EVENT, DAMAGE_MAJOR_OPCODE, 0);
+                report.len()
+            ];
+        let events = EventBatch::new(&descriptions);
+        if receive_allows(
+            state,
+            owner,
+            EventSubject::Drawable(ResourceId(first.drawable)),
+            &events,
+        ) {
+            for n in report {
+                let geometry = n.geometry;
+                let area = n.area;
+                let extras = fanout_event_to_clients(state, &[owner], |buf, seq, order| {
+                    encode_damage_notify(buf, order, seq, n, timestamp, area, geometry);
+                });
+                for cid in extras {
+                    if !dropped.contains(&cid) {
+                        dropped.push(cid);
+                    }
+                }
             }
         }
+        start = end;
     }
     dropped
 }
