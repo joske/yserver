@@ -4,21 +4,22 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        check_row, dec32, enc32, receive_trace, request_opcodes, split_frames,
+        check_row, dec16, dec32, enc16, enc32, receive_trace, request_opcodes, split_frames,
     },
     access_resources::words,
+    access_saver::{select_input_body as saver_select_input_body, set_attributes_body},
 };
 use crate::{
     access::{Decision, EventDescription, EventSubject},
     backend::recording::{RecordedCall, RecordingBackend},
-    resources::SERVER_OWNER,
+    resources::{ROOT_WINDOW, SCREEN_SAVER_WINDOW, SERVER_OWNER},
     rootless::{self, CoordinatePolicy, SelectionEvent},
-    server::{DamageObject, XFixesRegion},
+    server::{DamageObject, ScreenSaverActive, XFixesRegion},
 };
 use yserver_protocol::x11::{
     AtomId, ClientByteOrder, ClientId, CreateWindowRequest, RequestHeader, ResourceId,
-    SequenceNumber, damage as x11damage, shape as x11shape, sync as x11sync, xfixes as x11xfixes,
-    xfixes::RegionRect,
+    SequenceNumber, damage as x11damage, dpms as x11dpms, screensaver as x11ss, shape as x11shape,
+    sync as x11sync, xfixes as x11xfixes, xfixes::RegionRect,
 };
 
 const SHAPE_WINDOW: ResourceId = ResourceId(0x0051_0021);
@@ -53,6 +54,35 @@ const ALIAS_PIXMAP: ResourceId = ResourceId(0x0051_0632);
 const ALIAS_DAMAGE: u32 = 0x0051_0633;
 const ALARM_COUNTER: ResourceId = ResourceId(0x0051_0701);
 const ALARM_ID: ResourceId = ResourceId(0x0051_0702);
+const SAVER_CYCLE_MS: u32 = 2_400;
+
+fn saver_request(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, body: &[u8]) {
+    f.request(
+        client,
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode: crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+            data: minor,
+            length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
+        },
+        body,
+    )
+    .expect("MIT-SCREEN-SAVER request through production dispatcher");
+}
+
+fn dpms_request(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, body: &[u8]) {
+    f.request(
+        client,
+        SequenceNumber(sequence),
+        RequestHeader {
+            opcode: crate::nested::DPMS_MAJOR_OPCODE,
+            data: minor,
+            length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
+        },
+        body,
+    )
+    .expect("DPMS request through production dispatcher");
+}
 
 fn damage_description() -> EventDescription {
     EventDescription::extension(
@@ -1354,6 +1384,320 @@ fn effects_alarm_crossing_row(f: &NotifyFixture) -> String {
     )
 }
 
+fn setup_saver_notify_row(f: &mut NotifyFixture) {
+    saver_request(
+        f,
+        SENDER,
+        1,
+        x11ss::SET_ATTRIBUTES,
+        &set_attributes_body(ROOT_WINDOW, 0, &[]),
+    );
+    for (sequence, client) in [(2, DENIED), (3, ALLOWED)] {
+        saver_request(
+            f,
+            client,
+            sequence,
+            x11ss::SELECT_INPUT,
+            &saver_select_input_body(ROOT_WINDOW),
+        );
+    }
+}
+
+fn drive_saver_notify_row(f: &mut NotifyFixture) {
+    f.request(
+        SENDER,
+        SequenceNumber(4),
+        RequestHeader {
+            opcode: 115,
+            data: 1,
+            length_units: 1,
+        },
+        &[],
+    )
+    .expect("ForceScreenSaver(Activate) through production dispatcher");
+}
+
+fn expect_saver_notify_row(_: &NotifyFixture) -> Vec<ExpectedReceive> {
+    [DENIED, ALLOWED]
+        .into_iter()
+        .map(|client| ExpectedReceive {
+            client,
+            request: request_opcodes(115, 0),
+            subject: EventSubject::Window(ROOT_WINDOW),
+            events: vec![EventDescription::extension(
+                crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+                crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+                0,
+            )],
+        })
+        .collect()
+}
+
+fn describe_saver_notify_row(
+    _: &NotifyFixture,
+    _: ClientByteOrder,
+    frame: &[u8],
+) -> Option<EventDescription> {
+    (frame[0] == crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT).then(|| {
+        EventDescription::extension(
+            crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+            crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+            0,
+        )
+    })
+}
+
+fn fields_saver_notify_row(
+    _: &NotifyFixture,
+    order: ClientByteOrder,
+) -> Vec<(EventDescription, usize, Vec<u8>)> {
+    vec![(
+        EventDescription::extension(
+            crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+            crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+            0,
+        ),
+        8,
+        enc32(order, ROOT_WINDOW.0),
+    )]
+}
+
+fn effects_saver_notify_row(f: &NotifyFixture) -> String {
+    let mut selected: Vec<_> = f
+        .state
+        .screensaver
+        .selected_by
+        .iter()
+        .map(|(client, mask)| (*client, *mask))
+        .collect();
+    selected.sort_by_key(|(client, _)| client.0);
+    format!(
+        "{:?}|{}|{}|{selected:?}",
+        f.state.screensaver.active,
+        f.state.screensaver.forced,
+        f.state.resources.window(SCREEN_SAVER_WINDOW).is_some(),
+    )
+}
+
+fn setup_dpms_notify_row(f: &mut NotifyFixture) {
+    dpms_request(f, SENDER, 1, x11dpms::ENABLE, &[]);
+    for (sequence, client) in [(2, DENIED), (3, ALLOWED)] {
+        dpms_request(
+            f,
+            client,
+            sequence,
+            x11dpms::SELECT_INPUT,
+            &words(&[x11dpms::DPMS_INFO_NOTIFY_MASK]),
+        );
+        saver_request(
+            f,
+            client,
+            sequence + 2,
+            x11ss::SELECT_INPUT,
+            &saver_select_input_body(ROOT_WINDOW),
+        );
+    }
+}
+
+fn drive_dpms_notify_row(f: &mut NotifyFixture) {
+    dpms_request(
+        f,
+        SENDER,
+        6,
+        x11dpms::FORCE_LEVEL,
+        &words(&[u32::from(x11dpms::DPMS_MODE_OFF)]),
+    );
+}
+
+fn expect_dpms_notify_row(_: &NotifyFixture) -> Vec<ExpectedReceive> {
+    [DENIED, ALLOWED]
+        .into_iter()
+        .flat_map(|client| {
+            [
+                ExpectedReceive {
+                    client,
+                    request: request_opcodes(134, x11dpms::FORCE_LEVEL),
+                    subject: EventSubject::Window(ROOT_WINDOW),
+                    events: vec![EventDescription::extension(
+                        crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+                        crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+                        0,
+                    )],
+                },
+                ExpectedReceive {
+                    client,
+                    request: request_opcodes(134, x11dpms::FORCE_LEVEL),
+                    subject: EventSubject::Global,
+                    events: vec![EventDescription::extension(
+                        35,
+                        crate::nested::DPMS_MAJOR_OPCODE,
+                        0,
+                    )],
+                },
+            ]
+        })
+        .collect()
+}
+
+fn describe_dpms_notify_row(
+    _: &NotifyFixture,
+    order: ClientByteOrder,
+    frame: &[u8],
+) -> Option<EventDescription> {
+    if frame[0] == crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT {
+        Some(EventDescription::extension(
+            crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+            crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+            0,
+        ))
+    } else if frame[0] == 35
+        && frame[1] == crate::nested::DPMS_MAJOR_OPCODE
+        && dec16(&frame[8..10], order) == x11dpms::EVENT_INFO_NOTIFY
+    {
+        Some(EventDescription::extension(
+            35,
+            crate::nested::DPMS_MAJOR_OPCODE,
+            0,
+        ))
+    } else {
+        None
+    }
+}
+
+fn fields_dpms_notify_row(
+    _: &NotifyFixture,
+    order: ClientByteOrder,
+) -> Vec<(EventDescription, usize, Vec<u8>)> {
+    vec![
+        (
+            EventDescription::extension(
+                crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+                crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+                0,
+            ),
+            8,
+            enc32(order, ROOT_WINDOW.0),
+        ),
+        (
+            EventDescription::extension(35, crate::nested::DPMS_MAJOR_OPCODE, 0),
+            16,
+            enc16(order, x11dpms::DPMS_MODE_OFF),
+        ),
+    ]
+}
+
+fn effects_dpms_notify_row(f: &NotifyFixture) -> String {
+    let mut saver_selected: Vec<_> = f
+        .state
+        .screensaver
+        .selected_by
+        .iter()
+        .map(|(client, mask)| (*client, *mask))
+        .collect();
+    saver_selected.sort_by_key(|(client, _)| client.0);
+    let mut dpms_selected: Vec<_> = f.state.dpms.selected_by.iter().copied().collect();
+    dpms_selected.sort_by_key(|client| client.0);
+    format!(
+        "{}|{}|{:?}|{}|{}|{}|{saver_selected:?}|{dpms_selected:?}|{:?}",
+        f.state.dpms.power_level,
+        f.state.dpms.enabled,
+        f.state.screensaver.active,
+        f.state.screensaver.forced,
+        f.state.screensaver.window_shown,
+        f.state.resources.window(SCREEN_SAVER_WINDOW).is_some(),
+        f.backend.calls(),
+    )
+}
+
+fn run_saver_cycle(
+    deny: bool,
+) -> (
+    Option<std::time::Instant>,
+    std::time::Instant,
+    std::time::Instant,
+    Vec<u8>,
+    Vec<ExpectedReceive>,
+    Option<u32>,
+) {
+    let mut f = NotifyFixture::new();
+    f.state.screensaver.active = ScreenSaverActive::On;
+    f.state.screensaver.interval_ms = SAVER_CYCLE_MS;
+    f.state.screensaver.next_cycle =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    saver_request(
+        &mut f,
+        DENIED,
+        1,
+        x11ss::SELECT_INPUT,
+        &words(&[ROOT_WINDOW.0, x11ss::SCREEN_SAVER_CYCLE_MASK]),
+    );
+    let calls = deny.then(|| {
+        f.install_policy(|_, call| {
+            if call.hook == super::extensions::ExtensionHook::Receive && call.client == DENIED {
+                DENY
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+
+    let before = std::time::Instant::now();
+    crate::core_loop::run::evaluate_screen_saver_post_poll(&mut f.state, &mut f.backend);
+    let after = std::time::Instant::now();
+    let bytes = f.drain(DENIED);
+    let trace = calls.map_or_else(Vec::new, |calls| {
+        receive_trace("V2 saver Cycle", "deny", &calls.lock().unwrap())
+    });
+    (
+        f.state.screensaver.next_cycle,
+        before,
+        after,
+        bytes,
+        trace,
+        f.state.screensaver.selected_by.get(&DENIED).copied(),
+    )
+}
+
+// Mutation: reschedule only after an allowed copy; under denial `next_cycle`
+// remains expired and the interval assertion below fails.
+#[test]
+fn v2_cycle_reschedules_when_every_copy_is_denied() {
+    let cycle = std::time::Duration::from_millis(u64::from(SAVER_CYCLE_MS));
+    for deny in [false, true] {
+        let (next_cycle, before, after, bytes, trace, selected) = run_saver_cycle(deny);
+        let next_cycle = next_cycle.expect("cycle evaluator reschedules the next deadline");
+        assert!(
+            next_cycle >= before + cycle && next_cycle <= after + cycle,
+            "cycle deadline must be based on this evaluator run: {next_cycle:?} not in [{:?}, {:?}]",
+            before + cycle,
+            after + cycle,
+        );
+        assert_eq!(selected, Some(x11ss::SCREEN_SAVER_CYCLE_MASK));
+        if deny {
+            assert!(bytes.is_empty(), "denied Cycle copy must not be delivered");
+            assert_eq!(
+                trace,
+                [ExpectedReceive {
+                    client: DENIED,
+                    request: None,
+                    subject: EventSubject::Window(ROOT_WINDOW),
+                    events: vec![EventDescription::extension(
+                        crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+                        crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+                        0,
+                    )],
+                }]
+            );
+        } else {
+            assert_eq!(bytes[0], crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT);
+            assert!(
+                trace.is_empty(),
+                "no-policy evaluation makes no Receive call"
+            );
+        }
+    }
+}
+
 fn immediate_alarm_setup(f: &mut NotifyFixture) {
     f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
     sync_request(
@@ -1487,6 +1831,30 @@ const ROWS: &[Row] = &[
         describe: describe_alarm,
         fields: fields_alarm_crossing_row,
         effects: effects_alarm_crossing_row,
+    },
+    // Mutation: treat a Receive denial as a transport failure; V1's effects
+    // snapshot then sees DENIED removed from selected_by.
+    Row {
+        name: "V1 ScreenSaverNotify from ForceScreenSaver(Activate)",
+        setup: setup_saver_notify_row,
+        drive: drive_saver_notify_row,
+        expect: expect_saver_notify_row,
+        order: Order::PerClient,
+        describe: describe_saver_notify_row,
+        fields: fields_saver_notify_row,
+        effects: effects_saver_notify_row,
+    },
+    // Mutation: emit DPMSInfoNotify before the coupled saver transition;
+    // the per-client expected order is ScreenSaverNotify, then DPMSInfoNotify.
+    Row {
+        name: "V3 DPMSInfoNotify from DPMSForceLevel",
+        setup: setup_dpms_notify_row,
+        drive: drive_dpms_notify_row,
+        expect: expect_dpms_notify_row,
+        order: Order::PerClient,
+        describe: describe_dpms_notify_row,
+        fields: fields_dpms_notify_row,
+        effects: effects_dpms_notify_row,
     },
 ];
 

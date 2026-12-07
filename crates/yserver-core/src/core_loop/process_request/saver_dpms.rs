@@ -95,7 +95,11 @@ pub(crate) fn apply_dpms_transition(
 /// Uses the existing `fanout_event_to_clients` helper for sequence
 /// + byte-order + per-client write_or_buffer handling.
 fn emit_dpms_notify(state: &mut ServerState) {
-    use crate::nested::DPMS_MAJOR_OPCODE;
+    use crate::{
+        access::{EventBatch, EventDescription, EventSubject},
+        core_loop::fanout::fanout_event_to_clients_with_receive,
+        nested::DPMS_MAJOR_OPCODE,
+    };
     use yserver_protocol::x11::dpms as x11dpms;
     if state.dpms.selected_by.is_empty() {
         return;
@@ -103,10 +107,13 @@ fn emit_dpms_notify(state: &mut ServerState) {
     let ts = state.timestamp_now();
     let level = u16::from(state.dpms.power_level);
     let enabled = state.dpms.enabled;
+    let events = [EventDescription::extension(35, DPMS_MAJOR_OPCODE, 0)];
     let subscribers: Vec<ClientId> = state.dpms.selected_by.iter().copied().collect();
-    let dropped = crate::core_loop::fanout::fanout_event_to_clients(
+    let dropped = fanout_event_to_clients_with_receive(
         state,
         &subscribers,
+        EventSubject::Global,
+        &EventBatch::new(&events),
         |buf, seq, order| {
             x11dpms::encode_dpms_info_notify_event(
                 buf,
@@ -488,7 +495,11 @@ pub(crate) fn emit_screen_saver_notify(
     notify_state: ScreenSaverActive,
     forced: bool,
 ) {
-    use crate::nested::MIT_SCREEN_SAVER_FIRST_EVENT;
+    use crate::{
+        access::{EventBatch, EventDescription, EventSubject},
+        core_loop::fanout::fanout_event_to_clients_with_receive,
+        nested::MIT_SCREEN_SAVER_FIRST_EVENT,
+    };
     use yserver_protocol::x11::screensaver as x11ss;
     let (active_state, deliver_mask) = match notify_state {
         ScreenSaverActive::Off => (x11ss::SCREEN_SAVER_OFF, x11ss::SCREEN_SAVER_NOTIFY_MASK),
@@ -508,8 +519,17 @@ pub(crate) fn emit_screen_saver_notify(
     let ts = state.timestamp_now();
     let root = crate::resources::ROOT_WINDOW.0;
     let kind = screen_saver_kind(state);
-    let dropped =
-        crate::core_loop::fanout::fanout_event_to_clients(state, &subs, |buf, seq, order| {
+    let events = [EventDescription::extension(
+        MIT_SCREEN_SAVER_FIRST_EVENT,
+        crate::nested::MIT_SCREEN_SAVER_MAJOR_OPCODE,
+        0,
+    )];
+    let dropped = fanout_event_to_clients_with_receive(
+        state,
+        &subs,
+        EventSubject::Window(crate::resources::ROOT_WINDOW),
+        &EventBatch::new(&events),
+        |buf, seq, order| {
             x11ss::encode_screen_saver_notify_event(
                 buf,
                 order,
@@ -522,7 +542,8 @@ pub(crate) fn emit_screen_saver_notify(
                 kind,
                 forced,
             );
-        });
+        },
+    );
     for cid in dropped {
         state.screensaver.selected_by.remove(&cid);
     }

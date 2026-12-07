@@ -93,7 +93,7 @@ fn query_info_body(drawable: ResourceId) -> Vec<u8> {
     words(&[drawable.0])
 }
 
-fn select_input_body(drawable: ResourceId) -> Vec<u8> {
+pub(super) fn select_input_body(drawable: ResourceId) -> Vec<u8> {
     words(&[drawable.0, 1])
 }
 
@@ -101,7 +101,7 @@ fn unset_attributes_body(drawable: ResourceId) -> Vec<u8> {
     words(&[drawable.0])
 }
 
-fn set_attributes_body(drawable: ResourceId, mask: u32, values: &[u32]) -> Vec<u8> {
+pub(super) fn set_attributes_body(drawable: ResourceId, mask: u32, values: &[u32]) -> Vec<u8> {
     let mut body = words(&[drawable.0]);
     for value in [0_u16, 0, 1, 1, 0] {
         body.extend_from_slice(&value.to_le_bytes());
