@@ -1,5 +1,6 @@
 use super::{
     access_notify_support::*,
+    access_resources::words,
     extensions::{ExtensionHook, RecordedExtensionCheck},
     *,
 };
@@ -431,9 +432,7 @@ fn run_await_counter_notify(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensi
     let mut fixture = NotifyFixture::new();
     fixture.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
 
-    let mut counter_body = COUNTER.0.to_le_bytes().to_vec();
-    counter_body.extend_from_slice(&0_i32.to_le_bytes());
-    counter_body.extend_from_slice(&0_u32.to_le_bytes());
+    let counter_body = words(&[COUNTER.0, 0, 0]);
     fixture
         .request(
             NOTIFY_SENDER,
@@ -456,13 +455,15 @@ fn run_await_counter_notify(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensi
             }
         })
     });
-    let mut await_body = COUNTER.0.to_le_bytes().to_vec();
-    await_body.extend_from_slice(&x11sync::VALUE_TYPE_ABSOLUTE.to_le_bytes());
-    await_body.extend_from_slice(&0_i32.to_le_bytes());
-    await_body.extend_from_slice(&5_u32.to_le_bytes());
-    await_body.extend_from_slice(&x11sync::TEST_POSITIVE_COMPARISON.to_le_bytes());
-    await_body.extend_from_slice(&0_i32.to_le_bytes());
-    await_body.extend_from_slice(&0_u32.to_le_bytes());
+    let await_body = words(&[
+        COUNTER.0,
+        x11sync::VALUE_TYPE_ABSOLUTE,
+        0,
+        5,
+        x11sync::TEST_POSITIVE_COMPARISON,
+        0,
+        0,
+    ]);
     fixture
         .request(
             NOTIFY_RECEIVER_DENIED,
@@ -482,9 +483,7 @@ fn run_await_counter_notify(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensi
             .contains_key(&NOTIFY_RECEIVER_DENIED.0)
     );
 
-    let mut set_counter_body = COUNTER.0.to_le_bytes().to_vec();
-    set_counter_body.extend_from_slice(&0_i32.to_le_bytes());
-    set_counter_body.extend_from_slice(&10_u32.to_le_bytes());
+    let set_counter_body = words(&[COUNTER.0, 0, 10]);
     fixture
         .request(
             NOTIFY_SENDER,

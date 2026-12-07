@@ -1,9 +1,12 @@
 //! Receive checks for selected-extension notifications covered by PR 4d.
 
-use super::access_notify_support::{
-    DENY, ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED, NOTIFY_RECEIVER_DENIED as DENIED,
-    NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row, check_row, dec32, enc32, receive_trace,
-    request_opcodes, split_frames,
+use super::{
+    access_notify_support::{
+        DENY, ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
+        NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
+        check_row, dec32, enc32, receive_trace, request_opcodes, split_frames,
+    },
+    access_resources::words,
 };
 use crate::{
     access::{Decision, EventDescription, EventSubject},
@@ -102,29 +105,23 @@ fn damage_areas(frames: &[Vec<u8>]) -> Vec<(i16, i16, u16, u16)> {
         .collect()
 }
 
-fn sync_i64_words(value: i64) -> Vec<u8> {
+fn sync_i64_words(value: i64) -> [u32; 2] {
     let bytes = value.to_be_bytes();
     let high = u32::from_be_bytes(bytes[..4].try_into().unwrap());
     let low = u32::from_be_bytes(bytes[4..].try_into().unwrap());
-    [high.to_le_bytes(), low.to_le_bytes()].concat()
+    [high, low]
 }
 
 fn sync_counter_body(counter: ResourceId, value: i64) -> Vec<u8> {
-    [
-        counter.0.to_le_bytes().as_slice(),
-        sync_i64_words(value).as_slice(),
-    ]
-    .concat()
+    let [high, low] = sync_i64_words(value);
+    words(&[counter.0, high, low])
 }
 
 fn sync_alarm_body(alarm: ResourceId, mask: u32, values: &[u32]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + values.len() * 4);
-    body.extend_from_slice(&alarm.0.to_le_bytes());
-    body.extend_from_slice(&mask.to_le_bytes());
-    for value in values {
-        body.extend_from_slice(&value.to_le_bytes());
-    }
-    body
+    let mut body_words = Vec::with_capacity(2 + values.len());
+    body_words.extend_from_slice(&[alarm.0, mask]);
+    body_words.extend_from_slice(values);
+    words(&body_words)
 }
 
 fn sync_request(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, body: &[u8]) {
@@ -1257,7 +1254,6 @@ fn effects_selection_destroy_row(f: &NotifyFixture) -> String {
 }
 
 fn setup_alarm_crossing_row(f: &mut NotifyFixture) {
-    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
     sync_request(
         f,
         SENDER,
@@ -1389,7 +1385,7 @@ fn immediate_alarm_setup(f: &mut NotifyFixture) {
                 x11sync::TEST_POSITIVE_COMPARISON,
                 0,
                 5,
-                0,
+                1,
             ],
         ),
     );
@@ -1412,11 +1408,7 @@ fn run_immediate_alarm(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<ExpectedRec
         DENIED,
         2,
         x11sync::CHANGE_ALARM,
-        &sync_alarm_body(
-            ALARM_ID,
-            x11sync::CA_VALUE | x11sync::CA_EVENTS,
-            &[0, 10, 1],
-        ),
+        &sync_alarm_body(ALARM_ID, x11sync::CA_VALUE, &[0, 10]),
     );
     let bytes = f.drain(DENIED);
     let trace = calls.map_or_else(Vec::new, |calls| {

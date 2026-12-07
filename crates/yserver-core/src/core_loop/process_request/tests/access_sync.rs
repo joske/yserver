@@ -258,22 +258,7 @@ fn sync_resource_calls(
         match call.hook {
             ExtensionHook::Resource => resources.push(call.clone()),
             ExtensionHook::Dispatch => dispatches.push(call),
-            ExtensionHook::Receive => {
-                assert_eq!(
-                    call.receive,
-                    Some(crate::access::EventSubject::Global),
-                    "only AlarmNotify Receive calls are expected in SYNC resource tests"
-                );
-                assert_eq!(
-                    call.events,
-                    Some(vec![crate::access::EventDescription::extension(
-                        crate::nested::SYNC_FIRST_EVENT + 1,
-                        crate::nested::SYNC_MAJOR_OPCODE,
-                        1,
-                    )]),
-                    "only the SYNC AlarmNotify descriptor is accepted"
-                );
-            }
+            ExtensionHook::Receive => panic!("unexpected Receive for request {:?}", call.request),
             hook => panic!("unexpected {hook:?} for request {:?}", call.request),
         }
     }
@@ -973,6 +958,38 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
 }
 
 #[test]
+#[should_panic(expected = "unexpected Receive")]
+fn sync_resource_calls_reject_alarm_notify_outside_alarm_ask_test() {
+    // Mutation: let sync_resource_calls accept Global AlarmNotify checks; this must stop panicking.
+    use yserver_protocol::x11::sync;
+
+    let call = RecordedExtensionCheck {
+        hook: ExtensionHook::Receive,
+        client: CLIENT,
+        extension: "SYNC".to_owned(),
+        request: Some(RequestOpcodes {
+            major: 142,
+            minor: sync::AWAIT,
+        }),
+        peer: None,
+        admission: None,
+        target: None,
+        property: None,
+        mode: None,
+        send: None,
+        receive: Some(crate::access::EventSubject::Global),
+        events: Some(vec![crate::access::EventDescription::extension(
+            crate::nested::SYNC_FIRST_EVENT + 1,
+            crate::nested::SYNC_MAJOR_OPCODE,
+            1,
+        )]),
+        owner: None,
+        target_owner: None,
+    };
+    sync_resource_calls(&[call], &[]);
+}
+
+#[test]
 fn create_alarm_denied_creation_creates_nothing() {
     // Mutation: move or omit CreateAlarm's CREATE check after insertion; the denied alarm must remain absent.
     use yserver_protocol::x11::sync;
@@ -1551,8 +1568,15 @@ fn sync_alarm_resource_requests_present_expected_checks() {
         );
         assert_eq!(call.request, Some(RequestOpcodes { major: 142, minor }));
     }
+    // The AlarmNotify calls are asserted exactly above; keep the shared resource
+    // assertion strict by passing it only the remaining resource and dispatch calls.
+    let resource_and_dispatch_calls = recorded
+        .iter()
+        .filter(|call| call.hook != ExtensionHook::Receive)
+        .cloned()
+        .collect::<Vec<_>>();
     let resource_calls = sync_resource_calls(
-        &recorded,
+        &resource_and_dispatch_calls,
         &[
             (CLIENT, sync::AWAIT),
             (CLIENT, sync::CREATE_ALARM),
