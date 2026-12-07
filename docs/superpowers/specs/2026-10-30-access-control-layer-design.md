@@ -677,11 +677,13 @@ critical direct result (`dix/dispatch.c:1718-1756`). Present
 free its pixmap. yserver's `PixmapSynced` request shares that completion path
 and its issuer is exempt the same way. The `CompleteNotify` that answers a
 `NotifyMSC` is likewise a direct result for the client that issued the
-`NotifyMSC`, whether it is written at once or when the target MSC is reached:
-a denial would leave that client waiting for a wake-up that never comes, as
-with `Await`. Present notifications delivered to any other selecting client,
-and every `ConfigureNotify`, are checked for that recipient with the event's
-window as subject. Xorg writes all three Present notifications to the
+`NotifyMSC`, whenever it is written: at once, when the target MSC is reached,
+or when a clock change completes it early. A denial would leave that client
+waiting for a completion it asked for. The existing window and event-mask
+selection decides which copies are written at all; among those, each copy
+selected by the issuer is exempt, and each copy selected by any other client,
+including each of its event IDs, gets its own check. Every `ConfigureNotify`
+copy is checked the same way. The subject is the event's window. Xorg writes all three Present notifications to the
 selected clients with no check at all (`present/present_event.c:133, 171,
 201`); this is a yserver decision, not Xorg behaviour. The legacy event writers in `server.rs`
 with no production callers remain out of scope.
