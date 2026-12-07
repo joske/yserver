@@ -674,7 +674,12 @@ critical direct result (`dix/dispatch.c:1718-1756`). Present
 `CompleteNotify` and `IdleNotify` delivered to the client that issued the
 `PresentPixmap` are direct results of its request and are exempt, like SHM
 `Completion`: a denied `IdleNotify` would leave that client unable to reuse or
-free its pixmap. Present notifications delivered to any other selecting client,
+free its pixmap. yserver's `PixmapSynced` request shares that completion path
+and its issuer is exempt the same way. The `CompleteNotify` that answers a
+`NotifyMSC` is likewise a direct result for the client that issued the
+`NotifyMSC`, whether it is written at once or when the target MSC is reached:
+a denial would leave that client waiting for a wake-up that never comes, as
+with `Await`. Present notifications delivered to any other selecting client,
 and every `ConfigureNotify`, are checked for that recipient with the event's
 window as subject. Xorg writes all three Present notifications to the
 selected clients with no check at all (`present/present_event.c:133, 171,
