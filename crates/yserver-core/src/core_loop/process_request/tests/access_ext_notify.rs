@@ -872,8 +872,9 @@ fn run_client_close(policy: bool) -> (NotifyFixture, Vec<u8>, Vec<u8>, Vec<Expec
     (f, denied_bytes, allowed_bytes, trace)
 }
 
-// Mutation: remove the `gone` precheck in checked fanout; process_disconnect then records
-// a Receive call for the departing owner, which this assertion rejects.
+// Mutation: remove the `gone` precheck in checked fanout; this assertion rejects a
+// Receive call for the departing owner. Retaining `owner.window` on ClientClose is
+// rejected by the full cleared-record assertions below.
 #[test]
 fn x4_client_close_skips_the_departing_client() {
     let (baseline, baseline_denied, baseline_allowed, no_policy_calls) = run_client_close(false);
@@ -883,12 +884,12 @@ fn x4_client_close_skips_the_departing_client() {
         1
     );
     assert_eq!(
-        baseline
-            .state
-            .selections
-            .get(&SELECTION)
-            .and_then(|owner| owner.client),
-        None,
+        baseline.state.selections.get(&SELECTION),
+        Some(&crate::server::SelectionOwner {
+            window: ResourceId(0),
+            last_time_changed: 0,
+            client: None,
+        }),
         "the selection is cleared without a policy"
     );
     let (denied, denied_bytes, allowed_bytes, calls) = run_client_close(true);
