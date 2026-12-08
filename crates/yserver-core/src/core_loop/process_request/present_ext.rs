@@ -196,6 +196,11 @@ fn fire_present_idle_notify_now(
     const PRESENT_MAJOR_OPCODE: u8 = 145;
     /// `PresentEventMaskIdleNotify`.
     const IDLE_NOTIFY_MASK: u32 = 0x4;
+    let idle_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_IDLE_NOTIFY),
+    );
 
     let window = ResourceId(event.dst_host_xid);
     let pixmap_xid = event.host_xid;
@@ -215,6 +220,15 @@ fn fire_present_idle_notify_now(
 
     for (eid, owner, mask) in targets {
         if mask & IDLE_NOTIFY_MASK == 0 {
+            continue;
+        }
+        if !present_copy_allowed(
+            state,
+            owner,
+            Some(event.client_id),
+            window,
+            idle_description,
+        ) {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner.0) else {
@@ -2773,6 +2787,16 @@ pub(crate) fn fire_present_completion_events_at(
     const COMPLETE_NOTIFY_MASK: u32 = 0x2;
     /// `PresentEventMaskIdleNotify`.
     const IDLE_NOTIFY_MASK: u32 = 0x4;
+    let idle_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_IDLE_NOTIFY),
+    );
+    let complete_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_COMPLETE_NOTIFY),
+    );
 
     let window = ResourceId(event.dst_host_xid);
     // Report the provenance-aware display sample selected by the caller.
@@ -2810,6 +2834,27 @@ pub(crate) fn fire_present_completion_events_at(
     );
 
     for (eid, owner, mask) in targets {
+        let idle_allowed = emit_idle
+            && mask & IDLE_NOTIFY_MASK != 0
+            && present_copy_allowed(
+                state,
+                owner,
+                Some(event.client_id),
+                window,
+                idle_description,
+            );
+        let complete_allowed = emit_complete
+            && mask & COMPLETE_NOTIFY_MASK != 0
+            && present_copy_allowed(
+                state,
+                owner,
+                Some(event.client_id),
+                window,
+                complete_description,
+            );
+        if !idle_allowed && !complete_allowed {
+            continue;
+        }
         let Some(client) = state.clients.get_mut(&owner.0) else {
             continue;
         };
@@ -2829,7 +2874,7 @@ pub(crate) fn fire_present_completion_events_at(
         // CompleteNotify fires on vblank afterwards. Mesa's
         // loader_dri3 expects this order — flipping it makes
         // vkAcquireNextImage hang on the second frame.
-        if emit_idle && mask & IDLE_NOTIFY_MASK != 0 {
+        if idle_allowed {
             let ev = x11present::encode_idle_notify(
                 byte_order,
                 seq,
@@ -2850,7 +2895,7 @@ pub(crate) fn fire_present_completion_events_at(
                 client.outbound.len(),
             );
         }
-        if emit_complete && mask & COMPLETE_NOTIFY_MASK != 0 {
+        if complete_allowed {
             let ev = x11present::encode_complete_notify(
                 byte_order,
                 seq,
