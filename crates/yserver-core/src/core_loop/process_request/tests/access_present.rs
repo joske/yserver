@@ -39,12 +39,14 @@ struct PresentAccessFixture {
 pub(super) struct PixmapArgs {
     pub(super) window: ResourceId,
     pub(super) pixmap: ResourceId,
+    pub(super) serial: u32,
     pub(super) valid: ResourceId,
     pub(super) update: ResourceId,
     pub(super) target_crtc: ResourceId,
     pub(super) wait_fence: ResourceId,
     pub(super) idle_fence: ResourceId,
     pub(super) options: u32,
+    pub(super) target_msc: u64,
     pub(super) divisor: u64,
     pub(super) remainder: u64,
     pub(super) notifies: Vec<(ResourceId, u32)>,
@@ -55,12 +57,14 @@ impl Default for PixmapArgs {
         Self {
             window: WINDOW,
             pixmap: PIXMAP,
+            serial: 7,
             valid: VALID_REGION,
             update: UPDATE_REGION,
             target_crtc: CRTC,
             wait_fence: WAIT_FENCE,
             idle_fence: IDLE_FENCE,
             options: 0,
+            target_msc: 0,
             divisor: 0,
             remainder: 0,
             notifies: Vec::new(),
@@ -72,6 +76,7 @@ impl Default for PixmapArgs {
 pub(super) struct PixmapSyncedArgs {
     pub(super) window: ResourceId,
     pub(super) pixmap: ResourceId,
+    pub(super) serial: u32,
     pub(super) valid: ResourceId,
     pub(super) update: ResourceId,
     pub(super) target_crtc: ResourceId,
@@ -80,6 +85,7 @@ pub(super) struct PixmapSyncedArgs {
     pub(super) acquire_value: u64,
     pub(super) release_value: u64,
     pub(super) options: u32,
+    pub(super) target_msc: u64,
     pub(super) divisor: u64,
     pub(super) remainder: u64,
     pub(super) notifies: Vec<(ResourceId, u32)>,
@@ -90,6 +96,7 @@ impl Default for PixmapSyncedArgs {
         Self {
             window: WINDOW,
             pixmap: PIXMAP,
+            serial: 8,
             valid: VALID_REGION,
             update: UPDATE_REGION,
             target_crtc: CRTC,
@@ -98,6 +105,7 @@ impl Default for PixmapSyncedArgs {
             acquire_value: 1,
             release_value: 2,
             options: 0,
+            target_msc: 0,
             divisor: 0,
             remainder: 0,
             notifies: Vec::new(),
@@ -249,7 +257,13 @@ pub(super) fn test_output(
 
 pub(super) fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
     let mut body = Vec::with_capacity(68 + args.notifies.len() * 8);
-    for word in [args.window.0, args.pixmap.0, 7, args.valid.0, args.update.0] {
+    for word in [
+        args.window.0,
+        args.pixmap.0,
+        args.serial,
+        args.valid.0,
+        args.update.0,
+    ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
     body.extend_from_slice(&0i16.to_le_bytes());
@@ -263,7 +277,7 @@ pub(super) fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
     ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
-    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&args.target_msc.to_le_bytes());
     body.extend_from_slice(&args.divisor.to_le_bytes());
     body.extend_from_slice(&args.remainder.to_le_bytes());
     for (window, serial) in &args.notifies {
@@ -275,7 +289,13 @@ pub(super) fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
 
 pub(super) fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     let mut body = Vec::with_capacity(84 + args.notifies.len() * 8);
-    for word in [args.window.0, args.pixmap.0, 8, args.valid.0, args.update.0] {
+    for word in [
+        args.window.0,
+        args.pixmap.0,
+        args.serial,
+        args.valid.0,
+        args.update.0,
+    ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
     body.extend_from_slice(&0i16.to_le_bytes());
@@ -291,7 +311,7 @@ pub(super) fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     body.extend_from_slice(&args.release_value.to_le_bytes());
     body.extend_from_slice(&args.options.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&args.target_msc.to_le_bytes());
     body.extend_from_slice(&args.divisor.to_le_bytes());
     body.extend_from_slice(&args.remainder.to_le_bytes());
     for (window, serial) in &args.notifies {

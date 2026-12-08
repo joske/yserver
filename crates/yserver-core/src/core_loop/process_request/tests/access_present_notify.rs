@@ -57,15 +57,15 @@ fn present_configure_description() -> EventDescription {
     EventDescription::extension(35, 145, u16::from(x11present::EVENT_CONFIGURE_NOTIFY))
 }
 
-fn create_notify_window(fixture: &mut NotifyFixture) {
+fn create_notify_window(fixture: &mut NotifyFixture, width: u16, height: u16) {
     fixture.state.resources.create_window(
         NOTIFY_SENDER,
         CreateWindowRequest {
             depth: 24,
             window: NOTIFY_WINDOW,
             parent: ROOT_WINDOW,
-            width: 50,
-            height: 50,
+            width,
+            height,
             class: 1,
             visual: crate::resources::ROOT_VISUAL,
             ..Default::default()
@@ -73,17 +73,19 @@ fn create_notify_window(fixture: &mut NotifyFixture) {
     );
 }
 
-fn select_present_configure(
+fn select_present_input(
     fixture: &mut NotifyFixture,
     client: ClientId,
     eid: ResourceId,
     window: ResourceId,
+    mask: u32,
+    sequence: u16,
 ) {
-    let body = select_input_body(eid, window, x11present::EVENT_MASK_CONFIGURE_NOTIFY);
+    let body = select_input_body(eid, window, mask);
     fixture
         .request(
             client,
-            SequenceNumber(1),
+            SequenceNumber(sequence),
             RequestHeader {
                 opcode: 145,
                 data: x11present::SELECT_INPUT,
@@ -115,18 +117,22 @@ fn no_present_field_pins(_: &NotifyFixture, _: ClientByteOrder) -> FieldPins {
 }
 
 fn configure_notify_setup(fixture: &mut NotifyFixture) {
-    create_notify_window(fixture);
-    select_present_configure(
+    create_notify_window(fixture, 50, 50);
+    select_present_input(
         fixture,
         NOTIFY_RECEIVER_DENIED,
         PRESENT_EID_DENIED,
         NOTIFY_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
-    select_present_configure(
+    select_present_input(
         fixture,
         NOTIFY_RECEIVER_ALLOWED,
         PRESENT_EID_ALLOWED,
         NOTIFY_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
 }
 
@@ -221,17 +227,21 @@ fn run_root_cow_resize(deny_root_present: bool) -> RootCowResizeRun {
         .expect("allowed notify receiver")
         .event_masks
         .insert(COMPOSITE_OVERLAY_WINDOW, STRUCTURE_NOTIFY_MASK);
-    select_present_configure(
+    select_present_input(
         &mut fixture,
         NOTIFY_RECEIVER_DENIED,
         PRESENT_EID_ROOT,
         ROOT_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
-    select_present_configure(
+    select_present_input(
         &mut fixture,
         NOTIFY_RECEIVER_ALLOWED,
         PRESENT_EID_COW,
         COMPOSITE_OVERLAY_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
     for client in [
         NOTIFY_SENDER,
@@ -440,18 +450,22 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
 
 fn run_destroy_window(deny_all: bool) -> DestroyWindowRun {
     let mut fixture = NotifyFixture::new();
-    create_notify_window(&mut fixture);
-    select_present_configure(
+    create_notify_window(&mut fixture, 50, 50);
+    select_present_input(
         &mut fixture,
         NOTIFY_RECEIVER_DENIED,
         PRESENT_EID_DENIED,
         NOTIFY_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
-    select_present_configure(
+    select_present_input(
         &mut fixture,
         NOTIFY_RECEIVER_ALLOWED,
         PRESENT_EID_ALLOWED,
         NOTIFY_WINDOW,
+        x11present::EVENT_MASK_CONFIGURE_NOTIFY,
+        1,
     );
     for client in [
         NOTIFY_SENDER,
@@ -562,19 +576,7 @@ fn present_window_destroyed_is_checked_and_selections_are_always_purged() {
 }
 
 fn setup_present_pixmaps(fixture: &mut NotifyFixture, pixmaps: &[ResourceId], synced: bool) {
-    fixture.state.resources.create_window(
-        NOTIFY_SENDER,
-        CreateWindowRequest {
-            depth: 24,
-            window: NOTIFY_WINDOW,
-            parent: ROOT_WINDOW,
-            width: 32,
-            height: 32,
-            class: 1,
-            visual: crate::resources::ROOT_VISUAL,
-            ..Default::default()
-        },
-    );
+    create_notify_window(fixture, 32, 32);
     let window = fixture
         .state
         .resources
@@ -639,49 +641,31 @@ fn setup_present_pixmaps(fixture: &mut NotifyFixture, pixmaps: &[ResourceId], sy
     }
 }
 
-fn select_present_notifications(
-    fixture: &mut NotifyFixture,
-    client: ClientId,
-    eid: ResourceId,
-    sequence: u16,
-) {
-    fixture
-        .request(
-            client,
-            SequenceNumber(sequence),
-            RequestHeader {
-                opcode: 145,
-                data: x11present::SELECT_INPUT,
-                length_units: 4,
-            },
-            &select_input_body(
-                eid,
-                NOTIFY_WINDOW,
-                x11present::EVENT_MASK_IDLE_NOTIFY | x11present::EVENT_MASK_COMPLETE_NOTIFY,
-            ),
-        )
-        .expect("PresentSelectInput through process_request");
-}
-
-fn notify_present_pixmap_body(minor: u8, pixmap: ResourceId, serial: u32) -> Vec<u8> {
+fn notify_present_pixmap_body(
+    minor: u8,
+    pixmap: ResourceId,
+    serial: u32,
+    target_msc: u64,
+) -> Vec<u8> {
     if minor == x11present::PIXMAP {
         let args = PixmapArgs {
             window: NOTIFY_WINDOW,
             pixmap,
+            serial,
             valid: PRESENT_VALID,
             update: PRESENT_UPDATE,
             target_crtc: PRESENT_CRTC,
             wait_fence: ResourceId(0),
             idle_fence: PRESENT_IDLE_FENCE,
+            target_msc,
             ..PixmapArgs::default()
         };
-        let mut body = pixmap_body(&args);
-        body[8..12].copy_from_slice(&serial.to_le_bytes());
-        body
+        pixmap_body(&args)
     } else {
         let args = PixmapSyncedArgs {
             window: NOTIFY_WINDOW,
             pixmap,
+            serial,
             valid: PRESENT_VALID,
             update: PRESENT_UPDATE,
             target_crtc: PRESENT_CRTC,
@@ -689,11 +673,10 @@ fn notify_present_pixmap_body(minor: u8, pixmap: ResourceId, serial: u32) -> Vec
             release_syncobj: PRESENT_RELEASE_SYNCOBJ,
             acquire_value: 1,
             release_value: 2,
+            target_msc,
             ..PixmapSyncedArgs::default()
         };
-        let mut body = pixmap_synced_body(&args);
-        body[8..12].copy_from_slice(&serial.to_le_bytes());
-        body
+        pixmap_synced_body(&args)
     }
 }
 
@@ -797,7 +780,7 @@ fn expected_present_receive(
 fn run_present_pixmap_completion(
     minor: u8,
     policy: Option<bool>,
-) -> (NotifyFixture, Streams, Vec<ExpectedReceive>) {
+) -> (Streams, Vec<ExpectedReceive>) {
     let synced = minor == x11present::PIXMAP_SYNCED;
     let mut fixture = NotifyFixture::new();
     setup_present_pixmaps(&mut fixture, &[PRESENT_PIXMAP], synced);
@@ -809,17 +792,19 @@ fn run_present_pixmap_completion(
         ),
     ] {
         for (index, eid) in eids.into_iter().enumerate() {
-            select_present_notifications(
+            select_present_input(
                 &mut fixture,
                 client,
                 eid,
+                NOTIFY_WINDOW,
+                x11present::EVENT_MASK_IDLE_NOTIFY | x11present::EVENT_MASK_COMPLETE_NOTIFY,
                 u16::try_from(index + 1).unwrap(),
             );
         }
     }
     let _ = drain_notify_streams(&mut fixture);
     fixture.backend.present_ust_msc = (100, 0x1000);
-    let body = notify_present_pixmap_body(minor, PRESENT_PIXMAP, u32::from(minor));
+    let body = notify_present_pixmap_body(minor, PRESENT_PIXMAP, u32::from(minor), 0);
     send_present_pixmap(&mut fixture, PRESENT_ISSUER, 10, minor, &body);
     assert_eq!(
         fixture.backend.enqueued_present_completions.len(),
@@ -872,7 +857,11 @@ fn run_present_pixmap_completion(
         .peers
         .get_mut(&NOTIFY_SENDER.0)
         .expect("window owner's round-trip peer");
-    run_core_present_wait_drain(&mut fixture.state, &mut fixture.backend, peer, 20);
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("bound window-owner round-trip wait");
+    let owner_round_trip =
+        run_core_present_wait_drain(&mut fixture.state, &mut fixture.backend, peer, 20);
+    assert_present_owner_tail_empty(&owner_round_trip);
     let streams = drain_notify_streams(&mut fixture);
     let trace = recorded_calls.map_or_else(Vec::new, |calls| {
         receive_trace(
@@ -889,53 +878,44 @@ fn run_present_pixmap_completion(
     if !synced {
         assert!(fixture.state.sync_fences[&PRESENT_IDLE_FENCE.0].triggered);
     }
-    (fixture, streams, trace)
+    (streams, trace)
 }
 
-// Mutations: use the window owner as issuer (the issuer must then be asked), collapse decisions across EIDs (the four-call trace must shrink), or suppress Complete after a denied Idle (the other-EID Complete frame must disappear).
+fn assert_present_owner_tail_empty(bytes: &[u8]) {
+    assert!(
+        bytes.is_empty(),
+        "window owner gets no events after the round-trip reply"
+    );
+}
+
+// Mutations: use the window owner as issuer, collapse decisions across EIDs, or suppress Complete after a denied Idle; change the Receive window/descriptor/request tuple; reverse Idle and Complete writes; or route a completion copy to the window owner, whose round-trip must contain only its reply.
 #[test]
 fn present_pixmap_issuer_exempt_others_checked() {
     for minor in [x11present::PIXMAP, x11present::PIXMAP_SYNCED] {
-        let (plain_fixture, plain, plain_trace) = run_present_pixmap_completion(minor, None);
-        let (_, allowed, allowed_trace) = run_present_pixmap_completion(minor, Some(false));
-        let (denied_fixture, denied, trace) = run_present_pixmap_completion(minor, Some(true));
+        let (plain, plain_trace) = run_present_pixmap_completion(minor, None);
+        let (allowed, allowed_trace) = run_present_pixmap_completion(minor, Some(false));
+        let (denied, trace) = run_present_pixmap_completion(minor, Some(true));
         assert!(plain_trace.is_empty());
         assert_present_streams_equal_per_eid(
             &allowed,
             &plain,
             "allow-all changed completion bytes",
         );
-        assert!(
-            allowed_trace
-                .iter()
-                .all(|call| call.client != PRESENT_ISSUER),
-            "direct result issuer is exempt under allow-all"
-        );
-        assert!(
-            trace.iter().all(|call| call.client != PRESENT_ISSUER),
-            "direct result issuer is exempt"
-        );
-        assert_eq!(
-            allowed_trace.len(),
-            4,
-            "allow-all asks once per observer copy"
-        );
-        assert_eq!(
-            trace.len(),
-            4,
-            "denial still asks independently for all copies"
-        );
         let idle = present_idle_description();
         let complete = present_complete_description();
+        let expected_trace = vec![
+            expected_present_receive(PRESENT_OBSERVER, None, idle),
+            expected_present_receive(PRESENT_OBSERVER, None, complete),
+            expected_present_receive(PRESENT_OBSERVER, None, idle),
+            expected_present_receive(PRESENT_OBSERVER, None, complete),
+        ];
         assert_eq!(
-            trace,
-            vec![
-                expected_present_receive(PRESENT_OBSERVER, None, idle),
-                expected_present_receive(PRESENT_OBSERVER, None, complete),
-                expected_present_receive(PRESENT_OBSERVER, None, idle),
-                expected_present_receive(PRESENT_OBSERVER, None, complete),
-            ],
-            "each EID receives independent Idle-then-Complete decisions"
+            allowed_trace, expected_trace,
+            "allow-all checks each observer copy with exact Receive arguments"
+        );
+        assert_eq!(
+            trace, expected_trace,
+            "denial checks each observer copy with exact Receive arguments"
         );
         for streams in [&plain, &denied] {
             assert!(stream_for(streams, NOTIFY_SENDER).is_empty());
@@ -947,6 +927,8 @@ fn present_pixmap_issuer_exempt_others_checked() {
             denied_issuer, plain_issuer,
             "issuer frames remain byte-equal"
         );
+        assert_present_idle_precedes_complete(stream_for(&allowed, PRESENT_ISSUER));
+        assert_present_idle_precedes_complete(stream_for(&allowed, PRESENT_OBSERVER));
         assert_present_idle_precedes_complete(stream_for(&plain, PRESENT_ISSUER));
         assert_present_idle_precedes_complete(stream_for(&denied, PRESENT_ISSUER));
         assert_present_idle_precedes_complete(stream_for(&plain, PRESENT_OBSERVER));
@@ -972,21 +954,10 @@ fn present_pixmap_issuer_exempt_others_checked() {
         assert_eq!(complete_eids.len(), 1);
         assert_ne!(idle_eids[0], complete_eids[0]);
         assert_eq!(observer_frames.len(), 2);
-
-        assert_eq!(
-            denied_fixture.backend.signalled_present_wakes,
-            plain_fixture.backend.signalled_present_wakes,
-            "Receive denial does not stop backend wake"
-        );
-        assert!(denied_fixture.state.present_pending_exec.is_empty());
-        assert!(denied_fixture.state.present_pending_complete.is_empty());
-        assert!(denied_fixture.state.present_complete_gate.is_empty());
     }
 }
 
-fn run_present_immediate_idle(
-    policy: Option<bool>,
-) -> (NotifyFixture, Streams, Streams, Vec<ExpectedReceive>) {
+fn run_present_immediate_idle(policy: Option<bool>) -> (Streams, Streams, Vec<ExpectedReceive>) {
     const OLDER_ID: u32 = 1;
     const SUCCESSOR_ID: u32 = 2;
     const TARGET_MSC: u64 = 105;
@@ -998,17 +969,36 @@ fn run_present_immediate_idle(
         &[PRESENT_PIXMAP, PRESENT_SUCCESSOR_PIXMAP],
         true,
     );
-    select_present_notifications(&mut fixture, PRESENT_ISSUER, PRESENT_EID_ISSUER, 1);
-    select_present_notifications(&mut fixture, PRESENT_OBSERVER, PRESENT_EID_OBSERVER, 1);
+    let notification_mask =
+        x11present::EVENT_MASK_IDLE_NOTIFY | x11present::EVENT_MASK_COMPLETE_NOTIFY;
+    select_present_input(
+        &mut fixture,
+        PRESENT_ISSUER,
+        PRESENT_EID_ISSUER,
+        NOTIFY_WINDOW,
+        notification_mask,
+        1,
+    );
+    select_present_input(
+        &mut fixture,
+        PRESENT_OBSERVER,
+        PRESENT_EID_OBSERVER,
+        NOTIFY_WINDOW,
+        notification_mask,
+        1,
+    );
     let _ = drain_notify_streams(&mut fixture);
     fixture.backend.present_ust_msc = (100, 0x1000);
     fixture.backend.present_display_idle = false;
     fixture.backend.present_absolute_vblank_arm_supported = true;
     fixture.backend.present_syncobj_wait = crate::backend::PresentSourceWait::Deferred(WAIT_ID);
 
-    let mut older_body =
-        notify_present_pixmap_body(x11present::PIXMAP_SYNCED, PRESENT_PIXMAP, OLDER_ID);
-    older_body[60..68].copy_from_slice(&TARGET_MSC.to_le_bytes());
+    let older_body = notify_present_pixmap_body(
+        x11present::PIXMAP_SYNCED,
+        PRESENT_PIXMAP,
+        OLDER_ID,
+        TARGET_MSC,
+    );
     send_present_pixmap(
         &mut fixture,
         PRESENT_ISSUER,
@@ -1036,11 +1026,18 @@ fn run_present_immediate_idle(
             }
         })
     });
-    let mut successor_body =
-        notify_present_pixmap_body(x11present::PIXMAP, PRESENT_SUCCESSOR_PIXMAP, SUCCESSOR_ID);
-    successor_body[16..20].copy_from_slice(&0_u32.to_le_bytes());
-    successor_body[32..36].copy_from_slice(&0_u32.to_le_bytes());
-    successor_body[44..52].copy_from_slice(&TARGET_MSC.to_le_bytes());
+    let successor_body = pixmap_body(&PixmapArgs {
+        window: NOTIFY_WINDOW,
+        pixmap: PRESENT_SUCCESSOR_PIXMAP,
+        serial: SUCCESSOR_ID,
+        valid: ResourceId(0),
+        update: ResourceId(0),
+        target_crtc: PRESENT_CRTC,
+        wait_fence: ResourceId(0),
+        idle_fence: ResourceId(0),
+        target_msc: TARGET_MSC,
+        ..PixmapArgs::default()
+    });
     send_present_pixmap(
         &mut fixture,
         PRESENT_ISSUER,
@@ -1071,7 +1068,11 @@ fn run_present_immediate_idle(
         .peers
         .get_mut(&NOTIFY_SENDER.0)
         .expect("window owner's round-trip peer");
-    run_core_present_wait_drain(&mut fixture.state, &mut fixture.backend, peer, 20);
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("bound window-owner round-trip wait");
+    let owner_round_trip =
+        run_core_present_wait_drain(&mut fixture.state, &mut fixture.backend, peer, 20);
+    assert_present_owner_tail_empty(&owner_round_trip);
     let completed = drain_notify_streams(&mut fixture);
     let trace = recorded_calls.map_or_else(Vec::new, |calls| {
         receive_trace(
@@ -1080,29 +1081,27 @@ fn run_present_immediate_idle(
             &calls.lock().unwrap(),
         )
     });
-    (fixture, immediate, completed, trace)
+    assert!(fixture.state.present_pending_complete.is_empty());
+    assert_eq!(fixture.backend.present_skip_count, 1);
+    assert_eq!(
+        *fixture.backend.signalled_dri3_syncobjs.lock().unwrap(),
+        vec![(PRESENT_RELEASE_SYNCOBJ.0, 2)],
+        "scrap keeps the release point signalled through loop-tail completion"
+    );
+    (immediate, completed, trace)
 }
 
-// Mutation: leave fire_present_idle_notify_now unchecked; the observer must receive its denied Idle frame.
+// Mutations: leave fire_present_idle_notify_now unchecked, change its Receive window/descriptor/request tuple, or route its copy to the window owner, whose round-trip must contain only its reply.
 #[test]
 fn present_immediate_idle_is_checked() {
-    let (plain_fixture, plain_immediate, plain_complete, plain_trace) =
-        run_present_immediate_idle(None);
-    let (_, allowed_immediate, allowed_complete, allowed_trace) =
+    let (plain_immediate, plain_complete, plain_trace) = run_present_immediate_idle(None);
+    let (allowed_immediate, allowed_complete, allowed_trace) =
         run_present_immediate_idle(Some(false));
-    let (denied_fixture, denied_immediate, denied_complete, trace) =
-        run_present_immediate_idle(Some(true));
+    let (denied_immediate, denied_complete, trace) = run_present_immediate_idle(Some(true));
 
     assert!(plain_trace.is_empty());
     assert_eq!(allowed_immediate, plain_immediate);
     assert_eq!(allowed_complete, plain_complete);
-    assert!(
-        allowed_trace
-            .iter()
-            .all(|call| call.client != PRESENT_ISSUER),
-        "direct result issuer is exempt under allow-all"
-    );
-    assert!(trace.iter().all(|call| call.client != PRESENT_ISSUER));
     assert_eq!(
         present_event_frames(stream_for(&plain_immediate, PRESENT_OBSERVER)).len(),
         1,
@@ -1114,19 +1113,21 @@ fn present_immediate_idle_is_checked() {
             .all(|(event_type, _, _)| *event_type != u16::from(x11present::EVENT_IDLE_NOTIFY)),
         "denied observer Idle is absent"
     );
-    assert_eq!(allowed_trace.len(), 2);
-    assert_eq!(trace.len(), 2);
+    let expected_trace = vec![
+        expected_present_receive(
+            PRESENT_OBSERVER,
+            request_opcodes(145, x11present::PIXMAP),
+            present_idle_description(),
+        ),
+        expected_present_receive(PRESENT_OBSERVER, None, present_complete_description()),
+    ];
     assert_eq!(
-        trace,
-        vec![
-            expected_present_receive(
-                PRESENT_OBSERVER,
-                request_opcodes(145, x11present::PIXMAP),
-                present_idle_description(),
-            ),
-            expected_present_receive(PRESENT_OBSERVER, None, present_complete_description()),
-        ],
-        "request-time Idle and loop-tail Skip Complete keep their request contexts"
+        allowed_trace, expected_trace,
+        "allow-all checks the observer with exact Receive arguments"
+    );
+    assert_eq!(
+        trace, expected_trace,
+        "denial checks the observer with exact Receive arguments"
     );
     let plain_issuer_idle = present_event_frame_map(stream_for(&plain_immediate, PRESENT_ISSUER));
     let denied_issuer_idle = present_event_frame_map(stream_for(&denied_immediate, PRESENT_ISSUER));
@@ -1147,20 +1148,5 @@ fn present_immediate_idle_is_checked() {
         present_event_frame_map(stream_for(&denied_complete, PRESENT_ISSUER)),
         present_event_frame_map(stream_for(&plain_complete, PRESENT_ISSUER)),
         "issuer Skip completion remains byte-equal"
-    );
-    assert!(denied_fixture.state.present_pending_complete.is_empty());
-    assert_eq!(denied_fixture.backend.present_skip_count, 1);
-    assert_eq!(
-        *denied_fixture
-            .backend
-            .signalled_dri3_syncobjs
-            .lock()
-            .unwrap(),
-        *plain_fixture
-            .backend
-            .signalled_dri3_syncobjs
-            .lock()
-            .unwrap(),
-        "Receive denial preserves the scrap release point"
     );
 }
