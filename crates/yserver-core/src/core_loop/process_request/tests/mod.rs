@@ -19,6 +19,7 @@ mod access_notify_support;
 mod access_notify_windows;
 mod access_pointer_input;
 mod access_present;
+mod access_present_notify;
 mod access_properties;
 mod access_randr;
 mod access_record;

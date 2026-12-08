@@ -301,7 +301,7 @@ fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     body
 }
 
-fn select_input_body(event_id: ResourceId, window: ResourceId, mask: u32) -> Vec<u8> {
+pub(super) fn select_input_body(event_id: ResourceId, window: ResourceId, mask: u32) -> Vec<u8> {
     [event_id.0, window.0, mask]
         .into_iter()
         .flat_map(u32::to_le_bytes)

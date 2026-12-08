@@ -1290,23 +1290,65 @@ fn receive_deny_all_keeps_later_extension_writers() {
         "complete no-policy Present and core ConfigureNotify frames"
     );
     let (present_allow, allow_calls, allow_position) = run_present_configure(Some(false));
-    assert_eq!(
-        receive_calls(&allow_calls).len(),
-        1,
-        "one core ConfigureNotify Receive hook"
+    let present_receive = crate::access::EventDescription::extension(
+        35,
+        145,
+        u16::from(x11present::EVENT_CONFIGURE_NOTIFY),
     );
+    let core_receive = crate::access::EventDescription::core(22);
+    let configure_request = Some(crate::access::RequestOpcodes {
+        major: 12,
+        minor: 0,
+    });
+    let expected_receives = [
+        crate::access::EventSubject::Window(NOTIFY_WINDOW),
+        crate::access::EventSubject::Window(NOTIFY_WINDOW),
+    ];
+    let present_allow_receives = receive_calls(&allow_calls);
+    assert_eq!(present_allow_receives.len(), 2);
+    assert_eq!(present_allow_receives[0].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_allow_receives[0].receive,
+        Some(expected_receives[0])
+    );
+    assert_eq!(
+        present_allow_receives[0].events,
+        Some(vec![present_receive])
+    );
+    assert_eq!(present_allow_receives[0].request, configure_request);
+    assert_eq!(present_allow_receives[1].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_allow_receives[1].receive,
+        Some(expected_receives[1])
+    );
+    assert_eq!(present_allow_receives[1].events, Some(vec![core_receive]));
+    assert_eq!(present_allow_receives[1].request, configure_request);
     assert_eq!(allow_position, baseline_position);
     let (present_denied, deny_calls, denied_position) = run_present_configure(Some(true));
     assert_eq!(
         present_denied,
-        literal_present_configure(4),
-        "complete Present frame survives Receive denial"
+        Vec::<u8>::new(),
+        "deny-all Receive omits Present and core ConfigureNotify frames"
+    );
+    let present_denied_receives = receive_calls(&deny_calls);
+    assert_eq!(present_denied_receives.len(), 2);
+    assert_eq!(present_denied_receives[0].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_denied_receives[0].receive,
+        Some(expected_receives[0])
     );
     assert_eq!(
-        receive_calls(&deny_calls).len(),
-        1,
-        "one Receive hook before the core event"
+        present_denied_receives[0].events,
+        Some(vec![present_receive])
     );
+    assert_eq!(present_denied_receives[0].request, configure_request);
+    assert_eq!(present_denied_receives[1].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_denied_receives[1].receive,
+        Some(expected_receives[1])
+    );
+    assert_eq!(present_denied_receives[1].events, Some(vec![core_receive]));
+    assert_eq!(present_denied_receives[1].request, configure_request);
     assert_eq!(
         denied_position, baseline_position,
         "configure operation still succeeds"

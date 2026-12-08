@@ -14,7 +14,7 @@ use std::{
 };
 use yserver_protocol::x11::{ClientByteOrder, ClientId};
 
-type Streams = Vec<(ClientId, Vec<u8>)>;
+pub(super) type Streams = Vec<(ClientId, Vec<u8>)>;
 
 pub(super) const NOTIFY_SENDER: ClientId = ClientId(1);
 pub(super) const NOTIFY_RECEIVER_DENIED: ClientId = ClientId(2);

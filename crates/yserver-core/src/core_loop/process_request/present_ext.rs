@@ -1,8 +1,12 @@
 use crate::{
-    access::{AccessMode, Creation, RequestOpcodes, ResourceKind, ResourceTarget},
+    access::{
+        AccessMode, Creation, EventBatch, EventDescription, EventSubject, RequestOpcodes,
+        ResourceKind, ResourceTarget,
+    },
     backend::{Backend, OriginContext},
     core_loop::{
         damage_fanout::accumulate_damage_to_state,
+        fanout::receive_allows,
         process_request::{
             PRESENT_ALL_OPTIONS, PresentDomainSelection, RANDR_BAD_CRTC, RequestOutcome,
             SYNC_BAD_FENCE, XFIXES_BAD_REGION, check_resource, emit_x11_error_with_minor,
@@ -2930,6 +2934,19 @@ fn send_present_configure_notify(
         if mask & x11present::EVENT_MASK_CONFIGURE_NOTIFY == 0 {
             continue;
         }
+        if !present_copy_allowed(
+            state,
+            owner,
+            None,
+            window_id,
+            EventDescription::extension(
+                35,
+                PRESENT_MAJOR_OPCODE,
+                u16::from(x11present::EVENT_CONFIGURE_NOTIFY),
+            ),
+        ) {
+            continue;
+        }
         let Some(client) = state.clients.get_mut(&owner.0) else {
             continue;
         };
@@ -2962,6 +2979,35 @@ fn send_present_configure_notify(
             owner.0, window_id.0,
         );
     }
+}
+
+/// Apply Receive to one selected Present event copy before mutably borrowing
+/// its recipient. With no policy, or for an exempt issuer copy, preserve the
+/// existing write path without building an event batch.
+fn present_copy_allowed(
+    state: &ServerState,
+    owner: ClientId,
+    issuer: Option<ClientId>,
+    window: ResourceId,
+    description: EventDescription,
+) -> bool {
+    if !state.policies_installed() || issuer == Some(owner) {
+        return true;
+    }
+    let Some(client) = state.clients.get(&owner.0) else {
+        return false;
+    };
+    if client.gone {
+        return false;
+    }
+
+    let events = [description];
+    receive_allows(
+        state,
+        owner,
+        EventSubject::Window(window),
+        &EventBatch::new(&events),
+    )
 }
 
 fn fire_present_notify_msc_complete_events(

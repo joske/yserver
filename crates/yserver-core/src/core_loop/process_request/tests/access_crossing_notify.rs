@@ -474,13 +474,28 @@ fn xi1_focus_event(focus_in: bool) -> EventDescription {
 
 // ---- descriptions, fields and effects -------------------------------------------------
 
-/// Core ConfigureNotify (type 22); every other frame is unchecked here.
+/// Core ConfigureNotify and the Present ConfigureNotify selected by R2-R4.
 fn configure_describe(
     _: &NotifyFixture,
-    _: ClientByteOrder,
+    order: ClientByteOrder,
     frame: &[u8],
 ) -> Option<EventDescription> {
-    (frame[0] == 22).then(|| EventDescription::core(22))
+    if frame[0] == 22 {
+        Some(EventDescription::core(22))
+    } else if frame.len() >= 10
+        && frame[0] & 0x7f == 35
+        && frame[1] == 145
+        && dec16(&frame[8..10], order)
+            == u16::from(yserver_protocol::x11::present::EVENT_CONFIGURE_NOTIFY)
+    {
+        Some(EventDescription::extension(
+            35,
+            145,
+            u16::from(yserver_protocol::x11::present::EVENT_CONFIGURE_NOTIFY),
+        ))
+    } else {
+        None
+    }
 }
 
 /// Core Enter (7) and Leave (8); motion and the rest are unchecked.
@@ -709,7 +724,8 @@ const R1_MONITOR_ROOT: Row = row!(
 /// RRSetScreenSize. The root gets the StructureNotify copy (R2, to both root selectors
 /// because DENIED selects both root bits) and the parent SubstructureNotify copy (R4, for
 /// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED and ALLOWED
-/// each receive the three copies in that emitter order.
+/// each receive the three core copies in that emitter order. DENIED also gets its selected
+/// Present ConfigureNotify on the overlay after the core copies.
 fn resize_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     f.state
@@ -774,6 +790,16 @@ const R234_SCREEN_RESIZE: Row = row!(
             call(DENIED, request, ROOT_WINDOW, root),
             call(DENIED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(DENIED, request, ROOT_WINDOW, root),
+            call(
+                DENIED,
+                request,
+                COMPOSITE_OVERLAY_WINDOW,
+                EventDescription::extension(
+                    35,
+                    145,
+                    u16::from(yserver_protocol::x11::present::EVENT_CONFIGURE_NOTIFY),
+                ),
+            ),
             call(ALLOWED, request, ROOT_WINDOW, root),
             call(ALLOWED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(ALLOWED, request, ROOT_WINDOW, root),
