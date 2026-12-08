@@ -185,6 +185,13 @@ fn run_root_cow_resize(deny_root_present: bool) -> RootCowResizeRun {
             .event_masks
             .insert(window, STRUCTURE_NOTIFY_MASK);
     }
+    fixture
+        .state
+        .clients
+        .get_mut(&NOTIFY_RECEIVER_ALLOWED.0)
+        .expect("allowed notify receiver")
+        .event_masks
+        .insert(COMPOSITE_OVERLAY_WINDOW, STRUCTURE_NOTIFY_MASK);
     select_present_configure(
         &mut fixture,
         NOTIFY_RECEIVER_DENIED,
@@ -282,8 +289,9 @@ fn is_present_configure(frame: &[u8], order: ClientByteOrder) -> bool {
         && dec16(&frame[8..10], order) == u16::from(x11present::EVENT_CONFIGURE_NOTIFY)
 }
 
-// Mutations: skip the COW Present resize check, reverse the root/COW core ConfigureNotify order,
-// or inject an X11 error into the RRSetScreenSize sender stream; each expected trace/order/empty-stream assertion must fail.
+// Mutations: skip the COW Present resize check, move either Present frame before its core ConfigureNotify,
+// reverse the root/COW core ConfigureNotify order, or inject an X11 error into the RRSetScreenSize sender stream;
+// each expected trace/order/empty-stream assertion must fail.
 #[test]
 fn present_configure_notify_checks_root_and_materialized_cow_resize() {
     let (baseline, _, baseline_dimensions) = run_root_cow_resize(false);
@@ -315,6 +323,12 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
             client: NOTIFY_RECEIVER_ALLOWED,
             request,
             subject: EventSubject::Window(COMPOSITE_OVERLAY_WINDOW),
+            events: vec![EventDescription::core(22)],
+        },
+        ExpectedReceive {
+            client: NOTIFY_RECEIVER_ALLOWED,
+            request,
+            subject: EventSubject::Window(COMPOSITE_OVERLAY_WINDOW),
             events: vec![present_configure_description()],
         },
     ];
@@ -338,10 +352,12 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
         "root core, root Present, then COW core ConfigureNotify"
     );
     assert!(
-        baseline_root
-            .iter()
-            .any(|frame| is_present_configure(frame, order)),
-        "baseline includes root Present ConfigureNotify"
+        is_core_configure(baseline_root[0]),
+        "root core ConfigureNotify arrives first"
+    );
+    assert!(
+        is_present_configure(baseline_root[1], order),
+        "root Present ConfigureNotify follows root core ConfigureNotify"
     );
     let baseline_core: Vec<_> = baseline_root
         .iter()
@@ -372,10 +388,19 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
     assert!(denied_root.iter().all(|frame| is_core_configure(frame)));
     assert_eq!(
         baseline_cow.len(),
-        1,
-        "allowed COW selector gets Present ConfigureNotify"
+        2,
+        "allowed COW selector gets core then Present ConfigureNotify"
     );
-    assert!(is_present_configure(baseline_cow[0], order));
+    assert!(is_core_configure(baseline_cow[0]));
+    assert_eq!(
+        dec32(&baseline_cow[0][8..12], order),
+        COMPOSITE_OVERLAY_WINDOW.0,
+        "allowed recipient's COW core ConfigureNotify arrives first"
+    );
+    assert!(
+        is_present_configure(baseline_cow[1], order),
+        "COW Present ConfigureNotify follows COW core ConfigureNotify"
+    );
     assert_eq!(denied_cow, baseline_cow, "allowed COW bytes are unchanged");
     assert_eq!(
         by_client(&trace),
