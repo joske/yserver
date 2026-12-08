@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn present_test_output(
+fn present_test_output(
     output_id: u32,
     crtc_id: u32,
     x: i16,

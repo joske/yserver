@@ -5,7 +5,7 @@ use super::{
         select_input_body, test_output,
     },
     extensions::ExtensionHook,
-    present_pixmap::{present_test_output, run_core_present_wait_drain},
+    present_pixmap::run_core_present_wait_drain,
     randr_crtc::{dp4_screen_resize_output, screen_resize_grow_body},
 };
 use crate::{
@@ -1099,10 +1099,8 @@ fn run_present_notify_msc(
 ) -> (Streams, Vec<ExpectedReceive>) {
     let mut fixture = NotifyFixture::new();
     create_notify_window(&mut fixture, 50, 50);
-    fixture.state.randr = RandrState::from_outputs(
-        1,
-        vec![present_test_output(1, PRESENT_CRTC.0, 0, 0, 100, 100, true)],
-    );
+    fixture.state.randr =
+        RandrState::from_outputs(1, vec![test_output(1, PRESENT_CRTC.0, true, 1)]);
     fixture
         .backend
         .present_crtc_clock_epoch_by_crtc
@@ -1113,14 +1111,19 @@ fn run_present_notify_msc(
         .insert(PRESENT_CRTC.0, (100, 0x1000));
 
     if issuer_selects {
-        select_present_input(
-            &mut fixture,
-            PRESENT_ISSUER,
-            PRESENT_EID_ISSUER,
-            NOTIFY_WINDOW,
-            x11present::EVENT_MASK_COMPLETE_NOTIFY,
-            1,
-        );
+        for (sequence, eid) in [PRESENT_EID_ISSUER_A, PRESENT_EID_ISSUER_B]
+            .into_iter()
+            .enumerate()
+        {
+            select_present_input(
+                &mut fixture,
+                PRESENT_ISSUER,
+                eid,
+                NOTIFY_WINDOW,
+                x11present::EVENT_MASK_COMPLETE_NOTIFY,
+                u16::try_from(sequence + 1).unwrap(),
+            );
+        }
     }
     select_present_input(
         &mut fixture,
@@ -1142,18 +1145,13 @@ fn run_present_notify_msc(
         })
     });
     let body = notify_msc_body(NOTIFY_WINDOW, target_msc);
-    fixture
-        .request(
-            PRESENT_ISSUER,
-            SequenceNumber(10),
-            RequestHeader {
-                opcode: 145,
-                data: x11present::NOTIFY_MSC,
-                length_units: 10,
-            },
-            &body,
-        )
-        .expect("NotifyMSC through process_request");
+    send_present_pixmap(
+        &mut fixture,
+        PRESENT_ISSUER,
+        10,
+        x11present::NOTIFY_MSC,
+        &body,
+    );
 
     if target_msc != 2 {
         assert_eq!(fixture.state.present_pending_msc.len(), 1);
@@ -1183,6 +1181,12 @@ fn run_present_notify_msc(
         );
 
         if deny_receive && !issuer_selects {
+            let first_tail_streams = drain_notify_streams(&mut fixture);
+            assert!(
+                first_tail_streams.iter().all(|(_, bytes)| bytes.is_empty()),
+                "all client streams stay empty after the first all-denied drain"
+            );
+
             let later_peer = fixture
                 .peers
                 .get_mut(&NOTIFY_SENDER.0)
@@ -1194,6 +1198,12 @@ fn run_present_notify_msc(
                 21,
             );
             assert_present_owner_tail_empty(&later_round_trip);
+
+            let later_tail_streams = drain_notify_streams(&mut fixture);
+            assert!(
+                later_tail_streams.iter().all(|(_, bytes)| bytes.is_empty()),
+                "all client streams stay empty after the later all-denied drain"
+            );
         }
     }
 
@@ -1208,9 +1218,24 @@ fn run_present_notify_msc(
     (streams, trace)
 }
 
-// Mutations: use the window owner instead of the NotifyMSC issuer as exempt, or retain an entry after every selected copy is denied so the next loop-tail drain asks again.
+// Mutations: use the window owner instead of the NotifyMSC issuer as exempt; deduplicate copies by client; send an unsolicited frame to the issuer on denial; or retain an entry after every selected copy is denied so the next loop-tail drain asks again.
 #[test]
 fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
+    let (denied, trace) = run_present_notify_msc(101, false, true, false);
+    assert!(
+        present_event_frames(stream_for(&denied, PRESENT_OBSERVER)).is_empty(),
+        "the only denied selection emits no CompleteNotify"
+    );
+    assert_eq!(
+        trace,
+        vec![expected_present_receive(
+            PRESENT_OBSERVER,
+            None,
+            present_complete_description(),
+        )],
+        "the later loop-tail drain does not ask again after denied copies retire"
+    );
+
     for (target_msc, force_after_epoch_change, request) in [
         (2, false, request_opcodes(145, x11present::NOTIFY_MSC)),
         (101, false, None),
@@ -1222,15 +1247,16 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
             run_present_notify_msc(target_msc, force_after_epoch_change, true, true);
 
         assert!(plain_trace.is_empty());
+        let plain_issuer_frames = present_event_frame_map(stream_for(&plain, PRESENT_ISSUER));
         assert_eq!(
-            present_event_frame_map(stream_for(&plain, PRESENT_ISSUER)).len(),
-            1,
-            "no-policy NotifyMSC sends the issuer's selected copy"
+            plain_issuer_frames.len(),
+            2,
+            "no-policy NotifyMSC sends both issuer-selected copies"
         );
         assert_eq!(
             present_event_frame_map(stream_for(&denied, PRESENT_ISSUER)),
-            present_event_frame_map(stream_for(&plain, PRESENT_ISSUER)),
-            "issuer copy is byte-equal under deny-all Receive"
+            plain_issuer_frames,
+            "both issuer copies are byte-equal under deny-all Receive"
         );
         assert!(
             present_event_frames(stream_for(&plain, PRESENT_OBSERVER)).len() == 1,
@@ -1252,21 +1278,6 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
         assert!(stream_for(&plain, NOTIFY_SENDER).is_empty());
         assert!(stream_for(&denied, NOTIFY_SENDER).is_empty());
     }
-
-    let (denied, trace) = run_present_notify_msc(101, false, true, false);
-    assert!(
-        present_event_frames(stream_for(&denied, PRESENT_OBSERVER)).is_empty(),
-        "the only denied selection emits no CompleteNotify"
-    );
-    assert_eq!(
-        trace,
-        vec![expected_present_receive(
-            PRESENT_OBSERVER,
-            None,
-            present_complete_description(),
-        )],
-        "the later loop-tail drain does not ask again after denied copies retire"
-    );
 }
 
 // Mutations: leave fire_present_idle_notify_now unchecked, change its Receive window/descriptor/request tuple, or route its copy to the window owner, whose round-trip must contain only its reply.
