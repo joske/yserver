@@ -33,6 +33,8 @@ lives in [`code-quality-audit-2026-07-26.md`](code-quality-audit-2026-07-26.md).
 
 ---
 
+- **2026-12-08 Access control layer, PR 4d (plans A and B):** Plan A checks selected SHAPE, XFIXES, DAMAGE, SYNC, saver/DPMS and SHM notifications; Plan B checks Present ConfigureNotify, IdleNotify and CompleteNotify copies. Present Receive checks use the selected window as subject and run independently per EID. Direct Present results to the issuing client stay exempt for Pixmap/PixmapSynced Idle and Complete and for NotifyMSC Complete; ConfigureNotify has no issuer exemption. A denied copy drops only its bytes and does not change selection cleanup, retirement, or fence/syncobj release. The shared fanout still skips gone recipients before calling Receive. No-policy literal frames cover ConfigureNotify, both Idle writers, Pixmap Complete and NotifyMSC Complete, including the existing NotifyMSC issuer-byte-order/recipient-sequence encoding. Out of scope: SetWindowShapeRegion ShapeNotify, SHAPE purge on destroy, Present `notifies` windows, NotifyMSC byte order, and two pre-existing DPMS comments. Gate: workspace xdmcp 5,281 passed/0 failed (803 ignored); workspace ignored 803/0; render acceptance ignored 210/0; fmt, build, both Linux Clippy commands, FreeBSD cross-Clippy and layout pass.
+
 - **RandR output DPI (#362):** Each output starts with a writable `DPI`
   property (`INTEGER`, format 32). Defaults to 96 (1×); `-dpi` sets the
   startup value. Edits survive topology rebuilds for existing output IDs;

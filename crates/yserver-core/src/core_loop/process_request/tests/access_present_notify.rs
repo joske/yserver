@@ -709,14 +709,18 @@ fn drain_notify_streams(fixture: &mut NotifyFixture) -> Streams {
 }
 
 fn present_event_frames(bytes: &[u8]) -> Vec<(u16, u32, Vec<u8>)> {
-    split_frames(bytes, ClientByteOrder::LittleEndian)
+    present_event_frames_in_order(bytes, ClientByteOrder::LittleEndian)
+}
+
+fn present_event_frames_in_order(bytes: &[u8], order: ClientByteOrder) -> Vec<(u16, u32, Vec<u8>)> {
+    split_frames(bytes, order)
         .into_iter()
         .map(|frame| {
             assert_eq!(frame[0] & 0x7f, 35, "Present stream has only XGE frames");
             assert_eq!(frame[1], 145, "Present stream has only Present events");
             (
-                dec16(&frame[8..10], ClientByteOrder::LittleEndian),
-                dec32(&frame[12..16], ClientByteOrder::LittleEndian),
+                dec16(&frame[8..10], order),
+                dec32(&frame[12..16], order),
                 frame.to_vec(),
             )
         })
@@ -724,8 +728,15 @@ fn present_event_frames(bytes: &[u8]) -> Vec<(u16, u32, Vec<u8>)> {
 }
 
 fn present_event_frame_map(bytes: &[u8]) -> std::collections::BTreeMap<(u16, u32), Vec<u8>> {
+    present_event_frame_map_in_order(bytes, ClientByteOrder::LittleEndian)
+}
+
+fn present_event_frame_map_in_order(
+    bytes: &[u8],
+    order: ClientByteOrder,
+) -> std::collections::BTreeMap<(u16, u32), Vec<u8>> {
     let mut frames = std::collections::BTreeMap::new();
-    for (event_type, eid, frame) in present_event_frames(bytes) {
+    for (event_type, eid, frame) in present_event_frames_in_order(bytes, order) {
         assert!(frames.insert((event_type, eid), frame).is_none());
     }
     frames
@@ -780,6 +791,7 @@ fn expected_present_receive(
 fn run_present_pixmap_completion(
     minor: u8,
     policy: Option<bool>,
+    mismatched_observer_wire: bool,
 ) -> (Streams, Vec<ExpectedReceive>) {
     let synced = minor == x11present::PIXMAP_SYNCED;
     let mut fixture = NotifyFixture::new();
@@ -803,6 +815,9 @@ fn run_present_pixmap_completion(
         }
     }
     let _ = drain_notify_streams(&mut fixture);
+    if mismatched_observer_wire {
+        set_present_observer_wire(&mut fixture);
+    }
     fixture.backend.present_ust_msc = (100, 0x1000);
     let body = notify_present_pixmap_body(minor, PRESENT_PIXMAP, u32::from(minor), 0);
     send_present_pixmap(&mut fixture, PRESENT_ISSUER, 10, minor, &body);
@@ -881,6 +896,18 @@ fn run_present_pixmap_completion(
     (streams, trace)
 }
 
+fn set_present_observer_wire(fixture: &mut NotifyFixture) {
+    let observer = fixture
+        .state
+        .clients
+        .get_mut(&PRESENT_OBSERVER.0)
+        .expect("Present observer client");
+    observer.byte_order = ClientByteOrder::BigEndian;
+    observer
+        .last_sequence
+        .store(0x2345, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn assert_present_owner_tail_empty(bytes: &[u8]) {
     assert!(
         bytes.is_empty(),
@@ -892,9 +919,9 @@ fn assert_present_owner_tail_empty(bytes: &[u8]) {
 #[test]
 fn present_pixmap_issuer_exempt_others_checked() {
     for minor in [x11present::PIXMAP, x11present::PIXMAP_SYNCED] {
-        let (plain, plain_trace) = run_present_pixmap_completion(minor, None);
-        let (allowed, allowed_trace) = run_present_pixmap_completion(minor, Some(false));
-        let (denied, trace) = run_present_pixmap_completion(minor, Some(true));
+        let (plain, plain_trace) = run_present_pixmap_completion(minor, None, false);
+        let (allowed, allowed_trace) = run_present_pixmap_completion(minor, Some(false), false);
+        let (denied, trace) = run_present_pixmap_completion(minor, Some(true), false);
         assert!(plain_trace.is_empty());
         assert_present_streams_equal_per_eid(
             &allowed,
@@ -957,7 +984,10 @@ fn present_pixmap_issuer_exempt_others_checked() {
     }
 }
 
-fn run_present_immediate_idle(policy: Option<bool>) -> (Streams, Streams, Vec<ExpectedReceive>) {
+fn run_present_immediate_idle(
+    policy: Option<bool>,
+    mismatched_observer_wire: bool,
+) -> (Streams, Streams, Vec<ExpectedReceive>) {
     const OLDER_ID: u32 = 1;
     const SUCCESSOR_ID: u32 = 2;
     const TARGET_MSC: u64 = 105;
@@ -988,6 +1018,9 @@ fn run_present_immediate_idle(policy: Option<bool>) -> (Streams, Streams, Vec<Ex
         1,
     );
     let _ = drain_notify_streams(&mut fixture);
+    if mismatched_observer_wire {
+        set_present_observer_wire(&mut fixture);
+    }
     fixture.backend.present_ust_msc = (100, 0x1000);
     fixture.backend.present_display_idle = false;
     fixture.backend.present_absolute_vblank_arm_supported = true;
@@ -1096,6 +1129,7 @@ fn run_present_notify_msc(
     force_after_epoch_change: bool,
     deny_receive: bool,
     issuer_selects: bool,
+    mismatched_observer_wire: bool,
 ) -> (Streams, Vec<ExpectedReceive>) {
     let mut fixture = NotifyFixture::new();
     create_notify_window(&mut fixture, 50, 50);
@@ -1134,6 +1168,9 @@ fn run_present_notify_msc(
         1,
     );
     let _ = drain_notify_streams(&mut fixture);
+    if mismatched_observer_wire {
+        set_present_observer_wire(&mut fixture);
+    }
 
     let calls = deny_receive.then(|| {
         fixture.install_policy(|_, call| {
@@ -1155,6 +1192,15 @@ fn run_present_notify_msc(
 
     if target_msc != 2 {
         assert_eq!(fixture.state.present_pending_msc.len(), 1);
+        // Mutation: fire a parked NotifyMSC before its clock advance or epoch change; the
+        // resulting frame makes this no-delivery assertion fail.
+        let before_clock_change = drain_notify_streams(&mut fixture);
+        assert!(
+            before_clock_change
+                .iter()
+                .all(|(_, bytes)| bytes.is_empty()),
+            "parked NotifyMSC sends no event before its clock advance or epoch change"
+        );
         if force_after_epoch_change {
             fixture
                 .backend
@@ -1221,7 +1267,7 @@ fn run_present_notify_msc(
 // Mutations: use the window owner instead of the NotifyMSC issuer as exempt; deduplicate copies by client; send an unsolicited frame to the issuer on denial; or retain an entry after every selected copy is denied so the next loop-tail drain asks again.
 #[test]
 fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
-    let (denied, trace) = run_present_notify_msc(101, false, true, false);
+    let (denied, trace) = run_present_notify_msc(101, false, true, false, false);
     assert!(
         present_event_frames(stream_for(&denied, PRESENT_OBSERVER)).is_empty(),
         "the only denied selection emits no CompleteNotify"
@@ -1242,9 +1288,9 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
         (200, true, None),
     ] {
         let (plain, plain_trace) =
-            run_present_notify_msc(target_msc, force_after_epoch_change, false, true);
+            run_present_notify_msc(target_msc, force_after_epoch_change, false, true, false);
         let (denied, trace) =
-            run_present_notify_msc(target_msc, force_after_epoch_change, true, true);
+            run_present_notify_msc(target_msc, force_after_epoch_change, true, true, false);
 
         assert!(plain_trace.is_empty());
         let plain_issuer_frames = present_event_frame_map(stream_for(&plain, PRESENT_ISSUER));
@@ -1283,10 +1329,10 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
 // Mutations: leave fire_present_idle_notify_now unchecked, change its Receive window/descriptor/request tuple, or route its copy to the window owner, whose round-trip must contain only its reply.
 #[test]
 fn present_immediate_idle_is_checked() {
-    let (plain_immediate, plain_complete, plain_trace) = run_present_immediate_idle(None);
+    let (plain_immediate, plain_complete, plain_trace) = run_present_immediate_idle(None, false);
     let (allowed_immediate, allowed_complete, allowed_trace) =
-        run_present_immediate_idle(Some(false));
-    let (denied_immediate, denied_complete, trace) = run_present_immediate_idle(Some(true));
+        run_present_immediate_idle(Some(false), false);
+    let (denied_immediate, denied_complete, trace) = run_present_immediate_idle(Some(true), false);
 
     assert!(plain_trace.is_empty());
     assert_eq!(allowed_immediate, plain_immediate);
@@ -1338,4 +1384,109 @@ fn present_immediate_idle_is_checked() {
         present_event_frame_map(stream_for(&plain_complete, PRESENT_ISSUER)),
         "issuer Skip completion remains byte-equal"
     );
+}
+
+// Mutation: source the completion sequence from the Present serial instead of the
+// recipient's last_sequence; the full IdleNotify and CompleteNotify literals must fail.
+#[test]
+fn present_no_policy_pixmap_idle_and_complete_are_literal() {
+    let (streams, trace) = run_present_pixmap_completion(x11present::PIXMAP, None, true);
+    assert!(trace.is_empty());
+    let observer_frames = present_event_frame_map_in_order(
+        stream_for(&streams, PRESENT_OBSERVER),
+        ClientByteOrder::BigEndian,
+    );
+    assert_eq!(
+        observer_frames,
+        std::collections::BTreeMap::from([
+            (
+                (1, PRESENT_EID_OBSERVER_A.0),
+                vec![
+                    35, 145, 0x23, 0x45, 0, 0, 0, 2, 0, 1, 0, 0, 0, 81, 16, 33, 0, 81, 0, 1, 0, 0,
+                    0, 1, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 101, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                (1, PRESENT_EID_OBSERVER_B.0),
+                vec![
+                    35, 145, 0x23, 0x45, 0, 0, 0, 2, 0, 1, 0, 0, 0, 81, 16, 34, 0, 81, 0, 1, 0, 0,
+                    0, 1, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 101, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                (2, PRESENT_EID_OBSERVER_A.0),
+                vec![
+                    35, 145, 0x23, 0x45, 0, 0, 0, 0, 0, 2, 0, 0, 0, 81, 16, 33, 0, 81, 0, 1, 0, 0,
+                    0, 1, 0, 81, 0, 22, 0, 81, 0, 19,
+                ],
+            ),
+            (
+                (2, PRESENT_EID_OBSERVER_B.0),
+                vec![
+                    35, 145, 0x23, 0x45, 0, 0, 0, 0, 0, 2, 0, 0, 0, 81, 16, 34, 0, 81, 0, 1, 0, 0,
+                    0, 1, 0, 81, 0, 22, 0, 81, 0, 19,
+                ],
+            ),
+        ]),
+        "no-policy Pixmap IdleNotify and CompleteNotify bytes remain literal"
+    );
+}
+
+// Mutation: encode the request-time IdleNotify in the issuer's byte order; the raw frame
+// must no longer match this recipient-order literal.
+#[test]
+fn present_no_policy_immediate_idle_is_literal() {
+    let (immediate, _, trace) = run_present_immediate_idle(None, true);
+    assert!(trace.is_empty());
+    assert_eq!(
+        stream_for(&immediate, PRESENT_OBSERVER),
+        &[
+            35, 145, 0x23, 0x45, 0, 0, 0, 0, 0, 2, 0, 0, 0, 81, 16, 50, 0, 81, 0, 1, 0, 0, 0, 1, 0,
+            81, 0, 22, 0, 81, 0, 21,
+        ],
+        "no-policy request-time IdleNotify keeps its complete wire frame"
+    );
+}
+
+// Mutation: encode NotifyMSC CompleteNotify in the recipient's byte order instead of the
+// issuer's; these raw frames pin the existing mixed-endian encoding on each completion path.
+#[test]
+fn present_no_policy_notify_msc_is_literal_on_each_completion_path() {
+    for (target_msc, force_after_epoch_change, expected) in [
+        (
+            2,
+            false,
+            vec![
+                35, 145, 0x45, 0x23, 2, 0, 0, 0, 1, 0, 1, 0, 50, 16, 81, 0, 1, 0, 81, 0, 11, 0, 0,
+                0, 0, 16, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            101,
+            false,
+            vec![
+                35, 145, 0x45, 0x23, 2, 0, 0, 0, 1, 0, 1, 0, 50, 16, 81, 0, 1, 0, 81, 0, 11, 0, 0,
+                0, 0, 32, 0, 0, 0, 0, 0, 0, 101, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            200,
+            true,
+            vec![
+                35, 145, 0x45, 0x23, 2, 0, 0, 0, 1, 0, 1, 0, 50, 16, 81, 0, 1, 0, 81, 0, 11, 0, 0,
+                0, 0, 16, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+    ] {
+        let (streams, trace) =
+            run_present_notify_msc(target_msc, force_after_epoch_change, false, true, true);
+        assert!(trace.is_empty());
+        // Keep this a raw-byte assertion: GenericEvent framing is in the recipient's order,
+        // while this pre-existing NotifyMSC writer encodes the length in the issuer's order.
+        assert_eq!(
+            stream_for(&streams, PRESENT_OBSERVER),
+            expected,
+            "no-policy NotifyMSC raw frame for target {target_msc}"
+        );
+    }
 }
