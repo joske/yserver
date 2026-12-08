@@ -2297,6 +2297,7 @@ pub(super) fn handle_present_request(
                 if satisfied {
                     fire_present_notify_msc_complete_events(
                         state,
+                        client_id,
                         byte_order,
                         PRESENT_MAJOR_OPCODE,
                         req.window,
@@ -3057,6 +3058,7 @@ fn present_copy_allowed(
 
 fn fire_present_notify_msc_complete_events(
     state: &mut ServerState,
+    issuer: ClientId,
     byte_order: yserver_protocol::x11::ClientByteOrder,
     extension_major: u8,
     window: u32,
@@ -3068,6 +3070,11 @@ fn fire_present_notify_msc_complete_events(
     const COMPLETE_NOTIFY_MASK: u32 = 0x2;
 
     let window = ResourceId(window);
+    let complete_description = EventDescription::extension(
+        35,
+        extension_major,
+        u16::from(x11present::EVENT_COMPLETE_NOTIFY),
+    );
     let mut targets: Vec<(u32, ClientId, u32)> = Vec::new();
     for (eid, sel) in &state.present_event_selections {
         if sel.window == window {
@@ -3077,6 +3084,9 @@ fn fire_present_notify_msc_complete_events(
 
     for (eid, owner, mask) in targets {
         if mask & COMPLETE_NOTIFY_MASK == 0 {
+            continue;
+        }
+        if !present_copy_allowed(state, owner, Some(issuer), window, complete_description) {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner.0) else {
@@ -3146,6 +3156,7 @@ pub(crate) fn fire_due_present_notify_msc_for_domain(
         } else if force || notify_msc_satisfied(msc, p.target_msc, p.divisor, p.remainder) {
             fire_present_notify_msc_complete_events(
                 state,
+                p.owner,
                 p.byte_order,
                 PRESENT_MAJOR_OPCODE,
                 p.window,

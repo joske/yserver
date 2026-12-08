@@ -1,11 +1,11 @@
 use super::{
     access_notify_support::*,
     access_present::{
-        PixmapArgs, PixmapSyncedArgs, pixmap_body, pixmap_synced_body, select_input_body,
-        test_output,
+        PixmapArgs, PixmapSyncedArgs, notify_msc_body, pixmap_body, pixmap_synced_body,
+        select_input_body, test_output,
     },
     extensions::ExtensionHook,
-    present_pixmap::run_core_present_wait_drain,
+    present_pixmap::{present_test_output, run_core_present_wait_drain},
     randr_crtc::{dp4_screen_resize_output, screen_resize_grow_body},
 };
 use crate::{
@@ -1089,6 +1089,184 @@ fn run_present_immediate_idle(policy: Option<bool>) -> (Streams, Streams, Vec<Ex
         "scrap keeps the release point signalled through loop-tail completion"
     );
     (immediate, completed, trace)
+}
+
+fn run_present_notify_msc(
+    target_msc: u64,
+    force_after_epoch_change: bool,
+    deny_receive: bool,
+    issuer_selects: bool,
+) -> (Streams, Vec<ExpectedReceive>) {
+    let mut fixture = NotifyFixture::new();
+    create_notify_window(&mut fixture, 50, 50);
+    fixture.state.randr = RandrState::from_outputs(
+        1,
+        vec![present_test_output(1, PRESENT_CRTC.0, 0, 0, 100, 100, true)],
+    );
+    fixture
+        .backend
+        .present_crtc_clock_epoch_by_crtc
+        .insert(PRESENT_CRTC.0, 1);
+    fixture
+        .backend
+        .present_ust_msc_by_crtc
+        .insert(PRESENT_CRTC.0, (100, 0x1000));
+
+    if issuer_selects {
+        select_present_input(
+            &mut fixture,
+            PRESENT_ISSUER,
+            PRESENT_EID_ISSUER,
+            NOTIFY_WINDOW,
+            x11present::EVENT_MASK_COMPLETE_NOTIFY,
+            1,
+        );
+    }
+    select_present_input(
+        &mut fixture,
+        PRESENT_OBSERVER,
+        PRESENT_EID_OBSERVER,
+        NOTIFY_WINDOW,
+        x11present::EVENT_MASK_COMPLETE_NOTIFY,
+        1,
+    );
+    let _ = drain_notify_streams(&mut fixture);
+
+    let calls = deny_receive.then(|| {
+        fixture.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                DENY
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let body = notify_msc_body(NOTIFY_WINDOW, target_msc);
+    fixture
+        .request(
+            PRESENT_ISSUER,
+            SequenceNumber(10),
+            RequestHeader {
+                opcode: 145,
+                data: x11present::NOTIFY_MSC,
+                length_units: 10,
+            },
+            &body,
+        )
+        .expect("NotifyMSC through process_request");
+
+    if target_msc != 2 {
+        assert_eq!(fixture.state.present_pending_msc.len(), 1);
+        if force_after_epoch_change {
+            fixture
+                .backend
+                .present_crtc_clock_epoch_by_crtc
+                .insert(PRESENT_CRTC.0, 2);
+        } else {
+            fixture
+                .backend
+                .present_ust_msc_by_crtc
+                .insert(PRESENT_CRTC.0, (target_msc, 0x2000));
+        }
+        let peer = fixture
+            .peers
+            .get_mut(&NOTIFY_SENDER.0)
+            .expect("window owner's round-trip peer");
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("bound production-tail round-trip wait");
+        let owner_round_trip =
+            run_core_present_wait_drain(&mut fixture.state, &mut fixture.backend, peer, 20);
+        assert_present_owner_tail_empty(&owner_round_trip);
+        assert!(
+            fixture.state.present_pending_msc.is_empty(),
+            "loop-tail completion retires the NotifyMSC entry"
+        );
+
+        if deny_receive && !issuer_selects {
+            let later_peer = fixture
+                .peers
+                .get_mut(&NOTIFY_SENDER.0)
+                .expect("window owner's second round-trip peer");
+            let later_round_trip = run_core_present_wait_drain(
+                &mut fixture.state,
+                &mut fixture.backend,
+                later_peer,
+                21,
+            );
+            assert_present_owner_tail_empty(&later_round_trip);
+        }
+    }
+
+    let streams = drain_notify_streams(&mut fixture);
+    let trace = calls.map_or_else(Vec::new, |calls| {
+        receive_trace(
+            "Present NotifyMSC CompleteNotify",
+            "deny-all Receive",
+            &calls.lock().unwrap(),
+        )
+    });
+    (streams, trace)
+}
+
+// Mutations: use the window owner instead of the NotifyMSC issuer as exempt, or retain an entry after every selected copy is denied so the next loop-tail drain asks again.
+#[test]
+fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
+    for (target_msc, force_after_epoch_change, request) in [
+        (2, false, request_opcodes(145, x11present::NOTIFY_MSC)),
+        (101, false, None),
+        (200, true, None),
+    ] {
+        let (plain, plain_trace) =
+            run_present_notify_msc(target_msc, force_after_epoch_change, false, true);
+        let (denied, trace) =
+            run_present_notify_msc(target_msc, force_after_epoch_change, true, true);
+
+        assert!(plain_trace.is_empty());
+        assert_eq!(
+            present_event_frame_map(stream_for(&plain, PRESENT_ISSUER)).len(),
+            1,
+            "no-policy NotifyMSC sends the issuer's selected copy"
+        );
+        assert_eq!(
+            present_event_frame_map(stream_for(&denied, PRESENT_ISSUER)),
+            present_event_frame_map(stream_for(&plain, PRESENT_ISSUER)),
+            "issuer copy is byte-equal under deny-all Receive"
+        );
+        assert!(
+            present_event_frames(stream_for(&plain, PRESENT_OBSERVER)).len() == 1,
+            "no-policy NotifyMSC sends the observer's selected copy"
+        );
+        assert!(
+            present_event_frames(stream_for(&denied, PRESENT_OBSERVER)).is_empty(),
+            "deny-all Receive suppresses the observer copy"
+        );
+        assert_eq!(
+            trace,
+            vec![expected_present_receive(
+                PRESENT_OBSERVER,
+                request,
+                present_complete_description(),
+            )],
+            "only the observer receives one exact Receive check"
+        );
+        assert!(stream_for(&plain, NOTIFY_SENDER).is_empty());
+        assert!(stream_for(&denied, NOTIFY_SENDER).is_empty());
+    }
+
+    let (denied, trace) = run_present_notify_msc(101, false, true, false);
+    assert!(
+        present_event_frames(stream_for(&denied, PRESENT_OBSERVER)).is_empty(),
+        "the only denied selection emits no CompleteNotify"
+    );
+    assert_eq!(
+        trace,
+        vec![expected_present_receive(
+            PRESENT_OBSERVER,
+            None,
+            present_complete_description(),
+        )],
+        "the later loop-tail drain does not ask again after denied copies retire"
+    );
 }
 
 // Mutations: leave fire_present_idle_notify_now unchecked, change its Receive window/descriptor/request tuple, or route its copy to the window owner, whose round-trip must contain only its reply.
