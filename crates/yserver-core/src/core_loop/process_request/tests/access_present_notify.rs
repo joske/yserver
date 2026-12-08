@@ -1,10 +1,13 @@
 use super::{
-    access_notify_support::*, access_present::select_input_body, extensions::ExtensionHook,
+    access_notify_support::*,
+    access_present::select_input_body,
+    extensions::ExtensionHook,
+    randr_crtc::{dp4_screen_resize_output, screen_resize_grow_body},
 };
 use crate::{
     access::{Decision, EventDescription, EventSubject},
     backend::WindowHandle,
-    randr::{RandrOutput, RandrState},
+    randr::RandrState,
     resources::{COMPOSITE_OVERLAY_WINDOW, ROOT_WINDOW},
 };
 use yserver_protocol::x11::{
@@ -166,42 +169,18 @@ fn present_configure_notify_on_configure_window_is_checked_per_selector() {
 
 fn run_root_cow_resize(deny_root_present: bool) -> RootCowResizeRun {
     let mut fixture = NotifyFixture::new();
-    fixture.state.randr = RandrState::from_outputs(
-        0,
-        vec![RandrOutput {
-            name: "DP-4".into(),
-            output_id: 1,
-            crtc_id: 2,
-            mode_id: 3,
-            connected: true,
-            x: 0,
-            y: 0,
-            width: 1680,
-            height: 1050,
-            vrefresh: 100,
-            timing: None,
-            mm_width: 0,
-            mm_height: 0,
-            mode_ids: vec![3],
-            num_preferred: 1,
-            pending_transform: Default::default(),
-            current_transform: Default::default(),
-            rotation: crate::randr::RR_ROTATE_0,
-        }],
-    );
+    fixture.state.randr = RandrState::from_outputs(0, vec![dp4_screen_resize_output()]);
     fixture
         .state
         .resources
         .materialize_cow_resource(WindowHandle::from_raw_for_test(COMPOSITE_OVERLAY_WINDOW.0));
 
-    for (client, window) in [
-        (NOTIFY_RECEIVER_DENIED, ROOT_WINDOW),
-        (NOTIFY_RECEIVER_ALLOWED, COMPOSITE_OVERLAY_WINDOW),
-    ] {
+    // One recipient observes both core notifications so the test pins their order.
+    for window in [ROOT_WINDOW, COMPOSITE_OVERLAY_WINDOW] {
         fixture
             .state
             .clients
-            .get_mut(&client.0)
+            .get_mut(&NOTIFY_RECEIVER_DENIED.0)
             .expect("notify receiver")
             .event_masks
             .insert(window, STRUCTURE_NOTIFY_MASK);
@@ -238,12 +217,7 @@ fn run_root_cow_resize(deny_root_present: bool) -> RootCowResizeRun {
             }
         })
     });
-    let mut body = Vec::with_capacity(16);
-    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&3440_u16.to_le_bytes());
-    body.extend_from_slice(&1440_u16.to_le_bytes());
-    body.extend_from_slice(&910_u32.to_le_bytes());
-    body.extend_from_slice(&381_u32.to_le_bytes());
+    let body = screen_resize_grow_body();
     fixture
         .request(
             NOTIFY_SENDER,
@@ -308,7 +282,8 @@ fn is_present_configure(frame: &[u8], order: ClientByteOrder) -> bool {
         && dec16(&frame[8..10], order) == u16::from(x11present::EVENT_CONFIGURE_NOTIFY)
 }
 
-// Mutation: skip the COW Present resize check and leave only the root path; the expected COW trace must be missing.
+// Mutations: skip the COW Present resize check, reverse the root/COW core ConfigureNotify order,
+// or inject an X11 error into the RRSetScreenSize sender stream; each expected trace/order/empty-stream assertion must fail.
 #[test]
 fn present_configure_notify_checks_root_and_materialized_cow_resize() {
     let (baseline, _, baseline_dimensions) = run_root_cow_resize(false);
@@ -331,7 +306,7 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
             events: vec![present_configure_description()],
         },
         ExpectedReceive {
-            client: NOTIFY_RECEIVER_ALLOWED,
+            client: NOTIFY_RECEIVER_DENIED,
             request,
             subject: EventSubject::Window(COMPOSITE_OVERLAY_WINDOW),
             events: vec![EventDescription::core(22)],
@@ -343,10 +318,13 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
             events: vec![present_configure_description()],
         },
     ];
-    assert_eq!(
-        by_client(&trace),
-        by_client(&expected_trace),
-        "full Receive trace for root and COW resize copies, ordered per client"
+    assert!(
+        stream_for(&baseline, NOTIFY_SENDER).is_empty(),
+        "RRSetScreenSize sender gets no error or reply"
+    );
+    assert!(
+        stream_for(&denied, NOTIFY_SENDER).is_empty(),
+        "RRSetScreenSize sender gets no error or reply under Receive denial"
     );
 
     let order = ClientByteOrder::LittleEndian;
@@ -356,25 +334,54 @@ fn present_configure_notify_checks_root_and_materialized_cow_resize() {
     let denied_cow = split_frames(stream_for(&denied, NOTIFY_RECEIVER_ALLOWED), order);
     assert_eq!(
         baseline_root.len(),
-        2,
-        "root core then Present ConfigureNotify"
+        3,
+        "root core, root Present, then COW core ConfigureNotify"
     );
-    assert!(is_core_configure(baseline_root[0]));
-    assert!(is_present_configure(baseline_root[1], order));
-    assert_eq!(denied_root.len(), 1, "denied root Present copy is absent");
-    assert!(is_core_configure(denied_root[0]));
+    assert!(
+        baseline_root
+            .iter()
+            .any(|frame| is_present_configure(frame, order)),
+        "baseline includes root Present ConfigureNotify"
+    );
+    let baseline_core: Vec<_> = baseline_root
+        .iter()
+        .copied()
+        .filter(|frame| is_core_configure(frame))
+        .collect();
+    let denied_core: Vec<_> = denied_root
+        .iter()
+        .copied()
+        .filter(|frame| is_core_configure(frame))
+        .collect();
+    assert_eq!(baseline_core.len(), 2, "root and COW core notifications");
     assert_eq!(
-        denied_root[0], baseline_root[0],
-        "root core frame is unchanged"
+        dec32(&baseline_core[0][8..12], order),
+        ROOT_WINDOW.0,
+        "root ConfigureNotify arrives first"
     );
+    assert_eq!(
+        dec32(&baseline_core[1][8..12], order),
+        COMPOSITE_OVERLAY_WINDOW.0,
+        "COW ConfigureNotify arrives second"
+    );
+    assert_eq!(
+        denied_core, baseline_core,
+        "denying Present preserves ordered core ConfigureNotify bytes"
+    );
+    assert_eq!(denied_root.len(), 2, "denied root Present copy is absent");
+    assert!(denied_root.iter().all(|frame| is_core_configure(frame)));
     assert_eq!(
         baseline_cow.len(),
-        2,
-        "COW core then Present ConfigureNotify"
+        1,
+        "allowed COW selector gets Present ConfigureNotify"
     );
-    assert!(is_core_configure(baseline_cow[0]));
-    assert!(is_present_configure(baseline_cow[1], order));
+    assert!(is_present_configure(baseline_cow[0], order));
     assert_eq!(denied_cow, baseline_cow, "allowed COW bytes are unchanged");
+    assert_eq!(
+        by_client(&trace),
+        by_client(&expected_trace),
+        "full Receive trace for root and COW resize copies, ordered per client"
+    );
 }
 
 fn run_destroy_window(deny_all: bool) -> DestroyWindowRun {
@@ -443,7 +450,7 @@ fn run_destroy_window(deny_all: bool) -> DestroyWindowRun {
     (streams, trace, remaining)
 }
 
-// Mutation: run the Present selection purge only if a ConfigureNotify copy was allowed; the all-denied run must leave no selection behind.
+// Mutations: purge selections only after an allowed copy, or inject an X11 error into the DestroyWindow sender stream; the purge and empty-stream assertions must fail.
 #[test]
 fn present_window_destroyed_is_checked_and_selections_are_always_purged() {
     let expected = vec![
@@ -470,6 +477,10 @@ fn present_window_destroyed_is_checked_and_selections_are_always_purged() {
     assert_eq!(
         partial_remaining, 0,
         "destroy purges selections after partial denial"
+    );
+    assert!(
+        stream_for(&partial_streams, NOTIFY_SENDER).is_empty(),
+        "DestroyWindow sender gets no error or reply under partial denial"
     );
     assert!(stream_for(&partial_streams, NOTIFY_RECEIVER_DENIED).is_empty());
     let allowed = split_frames(

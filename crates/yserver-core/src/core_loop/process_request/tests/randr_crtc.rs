@@ -5,6 +5,41 @@ use crate::{
 };
 use yserver_protocol::x11::AtomId;
 
+/// Shared DP-4 output fixture for screen-resize tests that exercise the materialized COW.
+pub(super) fn dp4_screen_resize_output() -> crate::randr::RandrOutput {
+    crate::randr::RandrOutput {
+        name: "DP-4".into(),
+        output_id: 1,
+        crtc_id: 2,
+        mode_id: 3,
+        connected: true,
+        x: 0,
+        y: 0,
+        width: 1680,
+        height: 1050,
+        vrefresh: 100,
+        timing: None,
+        mm_width: 0,
+        mm_height: 0,
+        mode_ids: vec![3],
+        num_preferred: 1,
+        pending_transform: Default::default(),
+        current_transform: Default::default(),
+        rotation: crate::randr::RR_ROTATE_0,
+    }
+}
+
+/// Shared RRSetScreenSize growth request used by both COW resize tests.
+pub(super) fn screen_resize_grow_body() -> Vec<u8> {
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&3440_u16.to_le_bytes());
+    body.extend_from_slice(&1440_u16.to_le_bytes());
+    body.extend_from_slice(&910_u32.to_le_bytes());
+    body.extend_from_slice(&381_u32.to_le_bytes());
+    body
+}
+
 #[test]
 fn active_monitors_matches_outputs_and_order() {
     let mut state = ServerState::new();
@@ -2402,9 +2437,7 @@ fn screen_shrink_warps_stranded_cursor_inside() {
 #[test]
 fn screen_resize_notifies_materialized_cow_present_subscriber() {
     use crate::{
-        backend::WindowHandle,
-        randr::{RandrOutput, RandrState},
-        resources::COMPOSITE_OVERLAY_WINDOW,
+        backend::WindowHandle, randr::RandrState, resources::COMPOSITE_OVERLAY_WINDOW,
         server::PresentEventSelection,
     };
     use yserver_protocol::x11::present as x11present;
@@ -2412,28 +2445,8 @@ fn screen_resize_notifies_materialized_cow_present_subscriber() {
     const CLIENT_ID: u32 = 1;
     const PRESENT_EID: u32 = 0x0010_0042;
 
-    let outputs = vec![RandrOutput {
-        name: "DP-4".into(),
-        output_id: 1,
-        crtc_id: 2,
-        mode_id: 3,
-        connected: true,
-        x: 0,
-        y: 0,
-        width: 1680,
-        height: 1050,
-        vrefresh: 100,
-        timing: None,
-        mm_width: 0,
-        mm_height: 0,
-        mode_ids: vec![3],
-        num_preferred: 1,
-        pending_transform: Default::default(),
-        current_transform: Default::default(),
-        rotation: crate::randr::RR_ROTATE_0,
-    }];
     let mut state = ServerState::new();
-    state.randr = RandrState::from_outputs(0, outputs);
+    state.randr = RandrState::from_outputs(0, vec![dp4_screen_resize_output()]);
     let mut peer = install_client(&mut state, CLIENT_ID);
     let mut backend = RecordingBackend::new();
 
@@ -2469,12 +2482,7 @@ fn screen_resize_notifies_materialized_cow_present_subscriber() {
         "Present Configure subscription visible before resize",
     );
 
-    let mut body = Vec::with_capacity(16);
-    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&3440u16.to_le_bytes());
-    body.extend_from_slice(&1440u16.to_le_bytes());
-    body.extend_from_slice(&910u32.to_le_bytes());
-    body.extend_from_slice(&381u32.to_le_bytes());
+    let body = screen_resize_grow_body();
 
     let header = yserver_protocol::x11::RequestHeader {
         opcode: 128,

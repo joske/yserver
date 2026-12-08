@@ -1131,8 +1131,7 @@ fn run_present_configure(
     (output, receives, position)
 }
 
-// Mutations: change any no-policy XI1/XKB/Present/XFIXES event byte or padding;
-// suppress XI1/XKB/Present/XFIXES output when Receive denies the core event.
+// Mutation: bypass Present ConfigureNotify's Receive decision; the deny-all Present/core stream must still be empty.
 #[test]
 fn receive_deny_all_keeps_later_extension_writers() {
     let (xi_baseline, _, baseline_keymap) = run_xi_mapping(false);
