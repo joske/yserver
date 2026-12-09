@@ -42,9 +42,9 @@ lives in [`code-quality-audit-2026-07-26.md`](code-quality-audit-2026-07-26.md).
   Exempt direct results: SHM `Completion` to its `ShmPutImage` issuer;
   SYNC `CounterNotify` to the unblocked `Await` client; Present
   Pixmap/PixmapSynced Idle/Complete and NotifyMSC Complete to their
-  issuer. Present ConfigureNotify copies are checked. Shared fanout
-  skips `gone` recipients. Out of scope: SetWindowShapeRegion
-  ShapeNotify, SHAPE purge on destroy, Present `notifies` windows,
+  issuer. Present ConfigureNotify copies are checked. With a policy,
+  shared fanout skips `gone` recipients. Out of scope:
+  SetWindowShapeRegion ShapeNotify, SHAPE purge on destroy, Present `notifies` windows,
   NotifyMSC byte order, and the two pre-existing DPMS comments.
 
 - **RandR output DPI (#362):** Each output starts with a writable `DPI`
