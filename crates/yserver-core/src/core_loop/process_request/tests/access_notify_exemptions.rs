@@ -1329,25 +1329,11 @@ fn receive_deny_all_keeps_later_extension_writers() {
         Vec::<u8>::new(),
         "deny-all Receive omits Present and core ConfigureNotify frames"
     );
-    let present_denied_receives = receive_calls(&deny_calls);
-    assert_eq!(present_denied_receives.len(), 2);
-    assert_eq!(present_denied_receives[0].client, NOTIFY_SENDER);
     assert_eq!(
-        present_denied_receives[0].receive,
-        Some(expected_receives[0])
+        receive_calls(&deny_calls),
+        present_allow_receives,
+        "denial preserves the exact Receive calls"
     );
-    assert_eq!(
-        present_denied_receives[0].events,
-        Some(vec![present_receive])
-    );
-    assert_eq!(present_denied_receives[0].request, configure_request);
-    assert_eq!(present_denied_receives[1].client, NOTIFY_SENDER);
-    assert_eq!(
-        present_denied_receives[1].receive,
-        Some(expected_receives[1])
-    );
-    assert_eq!(present_denied_receives[1].events, Some(vec![core_receive]));
-    assert_eq!(present_denied_receives[1].request, configure_request);
     assert_eq!(
         denied_position, baseline_position,
         "configure operation still succeeds"
@@ -1357,16 +1343,13 @@ fn receive_deny_all_keeps_later_extension_writers() {
         "Allow policy preserves fixed wire bytes"
     );
 
-    let (xfixes_baseline, xfixes_baseline_bounds) =
-        super::access_notify_selection::run_xfixes_owner_change(false);
-    let (xfixes_denied, xfixes_denied_bounds) =
-        super::access_notify_selection::run_xfixes_owner_change(true);
+    let (xfixes_baseline, _) = super::access_notify_selection::run_xfixes_owner_change(false);
+    let (xfixes_denied, _) = super::access_notify_selection::run_xfixes_owner_change(true);
     assert_eq!(
         xfixes_baseline[1].first(),
         Some(&crate::nested::XFIXES_FIRST_EVENT),
         "no-policy baseline still carries the XFIXES event"
     );
-    let _ = (xfixes_denied_bounds, xfixes_baseline_bounds);
     assert!(
         xfixes_denied[1].is_empty(),
         "deny-all Receive omits the selected XFIXES copy"

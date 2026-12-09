@@ -958,7 +958,8 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
         owner: None,
         target_owner: None,
     };
-    let calls = Arc::new(Mutex::new(vec![await_receive, alarm_receive.clone()]));
+    let receives = [await_receive, alarm_receive.clone()];
+    let calls = Arc::new(Mutex::new(Vec::new()));
     fixture
         .state
         .install_access_policy(Arc::new(RecordingExtensionPolicy::denying_resource(
@@ -980,13 +981,12 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
     let bytes = sync_access_request(&mut fixture, sync::AWAIT, &await_body);
 
     assert_sync_error(&bytes, DENY_ERROR.code, DENY_ERROR.value, sync::AWAIT, 1);
-    let recorded = calls.lock().unwrap();
     assert!(
         catch_unwind(AssertUnwindSafe(|| expected_sync_resource_checks(
-            &recorded
+            &receives
         )))
         .is_err(),
-        "resource assertions reject both synthetic Receive records"
+        "resource table rejects synthetic Receive records"
     );
     assert!(
         catch_unwind(AssertUnwindSafe(|| sync_resource_calls(

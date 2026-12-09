@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use yserver_protocol::x11::{ClientByteOrder, ClientId};
+use yserver_protocol::x11::{ClientByteOrder, ClientId, CreateWindowRequest, read_u32};
 
 pub(super) type Streams = Vec<(ClientId, Vec<u8>)>;
 
@@ -59,6 +59,28 @@ pub(super) struct NotifyFixture {
     pub peers: HashMap<u32, UnixStream>,
 }
 
+pub(super) fn create_notify_window(
+    fixture: &mut NotifyFixture,
+    owner: ClientId,
+    window: ResourceId,
+    width: u16,
+    height: u16,
+) {
+    fixture.state.resources.create_window(
+        owner,
+        CreateWindowRequest {
+            depth: 24,
+            window,
+            parent: crate::resources::ROOT_WINDOW,
+            width,
+            height,
+            class: 1,
+            visual: crate::resources::ROOT_VISUAL,
+            ..Default::default()
+        },
+    );
+}
+
 impl NotifyFixture {
     pub(super) fn new() -> Self {
         let mut state = ServerState::new();
@@ -93,6 +115,27 @@ impl NotifyFixture {
             body,
             None,
         )
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        client: ClientId,
+        sequence: u16,
+        major: u8,
+        minor: u8,
+        body: &[u8],
+    ) {
+        self.request(
+            client,
+            SequenceNumber(sequence),
+            RequestHeader {
+                opcode: major,
+                data: minor,
+                length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
+            },
+            body,
+        )
+        .expect("request through production dispatcher");
     }
 
     pub(super) fn drain(&mut self, client: ClientId) -> Vec<u8> {
@@ -227,7 +270,7 @@ pub(super) fn literal_property_notify(
     bytes
 }
 
-pub(super) fn request_opcodes(major: u8, minor: u8) -> Option<RequestOpcodes> {
+pub(super) const fn request_opcodes(major: u8, minor: u8) -> Option<RequestOpcodes> {
     Some(RequestOpcodes { major, minor })
 }
 
@@ -237,6 +280,20 @@ pub(super) struct ExpectedReceive {
     pub(super) request: Option<RequestOpcodes>,
     pub(super) subject: EventSubject,
     pub(super) events: Vec<EventDescription>,
+}
+
+pub(super) fn expected_receive(
+    client: ClientId,
+    request: Option<RequestOpcodes>,
+    subject: EventSubject,
+    event: EventDescription,
+) -> ExpectedReceive {
+    ExpectedReceive {
+        client,
+        request,
+        subject,
+        events: vec![event],
+    }
 }
 
 pub(super) fn receive_trace(
@@ -292,7 +349,7 @@ pub(super) struct Row {
     /// Receive calls the site makes; evaluated after the drive, so it may read fixture ids.
     pub(super) expect: fn(&NotifyFixture) -> Vec<ExpectedReceive>,
     pub(super) order: Order,
-    /// Description of a frame this row checks, or `None` for a frame it does not check.
+    /// Describes the frames this row checks.
     pub(super) describe: fn(&NotifyFixture, ClientByteOrder, &[u8]) -> Option<EventDescription>,
     /// `(description, byte offset, bytes)`: fields the site chooses, pinned on each checked
     /// frame of that description, in the recipient's byte order.
@@ -317,11 +374,7 @@ pub(super) fn split_frames(bytes: &[u8], order: ClientByteOrder) -> Vec<&[u8]> {
     let mut rest = bytes;
     while !rest.is_empty() {
         let size = if rest[0] == 1 || (rest[0] & 0x7f) == 35 {
-            let length: [u8; 4] = rest[4..8].try_into().unwrap();
-            let length = match order {
-                ClientByteOrder::LittleEndian => u32::from_le_bytes(length),
-                ClientByteOrder::BigEndian => u32::from_be_bytes(length),
-            };
+            let length = read_u32(order, &rest[4..8]);
             32 + 4 * usize::try_from(length).unwrap()
         } else {
             32
@@ -374,25 +427,62 @@ pub(super) fn dec32(bytes: &[u8], order: ClientByteOrder) -> u32 {
     }
 }
 
+/// Decodes the event type and GenericEvent header once for the notification
+/// rows shared by the extension and Present tests.
+pub(super) fn event_frame_matches(
+    frame: &[u8],
+    order: ClientByteOrder,
+    description: EventDescription,
+) -> bool {
+    let wire_type = frame[0] & 0x7f;
+    if wire_type != description.type_code {
+        return false;
+    }
+    if wire_type != 35 {
+        return true;
+    }
+    match (description.extension, frame.get(1), frame.get(8..10)) {
+        (Some(expected), Some(major), Some(event_type)) => {
+            *major == expected.major_opcode && dec16(event_type, order) == expected.event_type
+        }
+        _ => false,
+    }
+}
+
+/// Decode Present GenericEvents from one client stream into `(event_type, eid, bytes)`.
+pub(super) fn present_frames(bytes: &[u8], order: ClientByteOrder) -> Vec<(u16, u32, &[u8])> {
+    split_frames(bytes, order)
+        .into_iter()
+        .map(|frame| {
+            assert_eq!(
+                frame[0] & 0x7f,
+                35,
+                "Present stream frame is a GenericEvent"
+            );
+            assert_eq!(frame[1], 145, "GenericEvent belongs to Present");
+            (
+                dec16(&frame[8..10], order),
+                dec32(&frame[12..16], order),
+                frame,
+            )
+        })
+        .collect()
+}
+
 fn assert_row_trace(
-    row: &Row,
+    name: &str,
+    order: Order,
     expected: &[ExpectedReceive],
     actual: &[ExpectedReceive],
     mode: &str,
 ) {
-    match row.order {
-        Order::Total => assert_eq!(actual, expected, "{} [{mode}]: Receive calls", row.name),
-        Order::PerClient => assert_eq!(
+    match order {
+        Order::Total => assert_eq!(actual, expected, "{name} [{mode}]: Receive calls"),
+        Order::PerClient | Order::PerClientOnly(_) => assert_eq!(
             by_client(actual),
             by_client(expected),
             "{} [{mode}]: Receive calls per client",
-            row.name
-        ),
-        Order::PerClientOnly(_) => assert_eq!(
-            by_client(actual),
-            by_client(expected),
-            "{} [{mode}]: Receive calls per client",
-            row.name
+            name
         ),
     }
 }
@@ -436,7 +526,7 @@ pub(super) fn check_row(row: &Row) {
     let name = row.name;
     let (_, plain, _, plain_effects) = run_row(row, None);
     let (allow, streams, trace, allow_effects) = run_row(row, Some(|_| Decision::Allow));
-    assert_row_trace(row, &(row.expect)(&allow), &trace, "allow-all");
+    assert_row_trace(name, row.order, &(row.expect)(&allow), &trace, "allow-all");
     assert_eq!(streams, plain, "{name}: allow-all changed the bytes");
     assert_eq!(
         allow_effects, plain_effects,
@@ -511,7 +601,13 @@ pub(super) fn check_row(row: &Row) {
         }
     };
     let (denied_fixture, denied, denied_trace, denied_effects) = run_row(row, Some(deny));
-    assert_row_trace(row, &(row.expect)(&denied_fixture), &denied_trace, "denial");
+    assert_row_trace(
+        name,
+        row.order,
+        &(row.expect)(&denied_fixture),
+        &denied_trace,
+        "denial",
+    );
     assert_eq!(
         denied_effects, allow_effects,
         "{name}: denial changed state"
