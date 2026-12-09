@@ -3,7 +3,8 @@
 the probe's phases, from yserver's 1 Hz resource telemetry. Prints per-phase
 pool hits/misses and pool-sized allocations, then exits 1 unless
   - pool_idle never exceeds the 64 MiB budget,
-  - nothing is evicted during the steady phase (the working set survives),
+  - nothing is evicted during the steady phase (the working set survives)
+    beyond the surplus entries its warm misses created,
   - the pool is empty by the end of the idle phase.
 
   pixmap-pool-check.py <artifact-dir>
@@ -69,6 +70,8 @@ for name, skip in (("steady", 5.0), ("burst", 0.0), ("idle", 0.0)):
     allocs, hits, misses = (sum(r[i] for r in rows) for i in (1, 2, 3))
     peak = max((r[1] for r in within(idle, name)), default=0.0)
     rate = 100.0 * hits / (hits + misses) if hits + misses else 0.0
+    if name == "steady":
+        steady_misses = misses
     print(f"{name:7} {len(rows):3}s: pool hit={hits} miss={misses} ({rate:.2f}% hits) "
           f"pixmap_small allocs={allocs} | peak pool_idle={peak:.1f}MiB")
 end = within(idle, "idle")
@@ -80,8 +83,15 @@ if peak > BUDGET_MIB:
 steady = within(live, "steady")
 if not steady:
     fail.append("no eviction counters in the log (master build?)")
-elif steady[-1][1:] != steady[0][1:]:
-    fail.append(f"evictions during the steady phase: {steady[0][1:]} -> {steady[-1][1:]}")
+else:
+    # Entries return when their paint batch retires, so a late retire makes
+    # the next take miss. That surplus entry sits at the LIFO tail and ages
+    # out 60 s later, which can still fall inside the 90 s steady phase.
+    budget = steady[-1][1] - steady[0][1]
+    aged = steady[-1][2] - steady[0][2]
+    if budget or aged > steady_misses:
+        fail.append(f"evictions during the steady phase: {steady[0][1:]} -> {steady[-1][1:]} "
+                    f"({steady_misses} warm misses)")
 if not end or end[-1][2] != 0:
     fail.append("the pool did not drain by the end of the idle phase")
 for f in fail:
