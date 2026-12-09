@@ -541,7 +541,10 @@ server-generated output, as described below. Hit testing,
 ancestor walks, clipping, damage propagation, reset, disconnect, deferred
 completion and rootless window management run as the server and are not
 checked. The internal clipboard bridge is a real client and goes through the
-same checks; a policy decides how to treat it.
+same checks; a policy decides how to treat it. In rootless mode the server's own
+XFIXES selection-owner notification for a host-synced selection is checked as
+`SERVER_OWNER` with `EventSubject::Global`; a policy that denies it also stops
+clipboard sync with the host.
 
 Server-generated events have no sender, so the send check does not run for
 them. Their recipients do go through the receive check, except where an
