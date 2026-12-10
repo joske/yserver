@@ -103,6 +103,9 @@ windows-sys = { version = "0.61", features = [
 default = []
 tcp-transport = ["dep:socket2"]
 xdmcp = ["tcp-transport", "yserver-core/xdmcp"]
+# xorg-integration-tests: `-config`/`-logfile` and inputtest sockets with
+# `--headless`. A test harness, never in a shipped binary.
+xit = ["yserver-core/xit"]
 
 [lints]
 workspace = true

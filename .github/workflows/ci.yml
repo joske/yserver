@@ -31,6 +31,10 @@ jobs:
           # what proves tcp-transport does not drag xdmcp back in.
           - name: xdmcp
             flags: "--features xdmcp"
+          # The xorg-integration-tests harness (tools/xit/): never shipped,
+          # built here so it keeps compiling and its unit tests run.
+          - name: xit
+            flags: "--features xit"
     steps:
       - uses: actions/checkout@v7
       - name: Configure apt (mirror, retries)

@@ -308,6 +308,16 @@ fn serve(
     let (poll, sender, rx) = core_loop::channel()?;
     backend.set_input_sender(sender.clone_handle());
     crate::spawn_signal_thread(signal_source, sender.clone_handle(), opts.reset_policy)?;
+    // Before readiness, so XIT's devices exist when it looks for them.
+    #[cfg(all(unix, feature = "xit"))]
+    let _input_test = match &opts.config {
+        Some(path) if opts.headless => Some(crate::xit::start(path, &sender)?),
+        Some(_) => {
+            log::warn!("yserver: -config is read only with --headless; ignored");
+            None
+        }
+        None => None,
+    };
     if let Some(link) = link {
         link.connect(sender.clone_handle());
     }

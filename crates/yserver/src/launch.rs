@@ -173,6 +173,12 @@ pub struct LaunchOptions {
     /// ([`has_argv_overrides`]), which a restart from the Settings window
     /// does not keep.
     pub argv_overrides: bool,
+    /// `-config FILE`: xorg-integration-tests' devices (`--headless` only).
+    #[cfg(feature = "xit")]
+    pub config: Option<PathBuf>,
+    /// `-logfile FILE`: the log goes there (the binary's, with `xit`).
+    #[cfg(feature = "xit")]
+    pub logfile: Option<PathBuf>,
 }
 
 /// Command-line policy for adaptive sync on direct-scanned client windows.
@@ -385,10 +391,17 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchOption
                 it.next();
             }
         } else if matches!(arg.as_str(), "-config" | "-background" | "-logfile") {
-            // Known value-taking no-ops. Consume + ignore the value; a
-            // missing value is tolerated (these don't affect us).
-            if it.next().is_none() {
+            // Value-taking no-ops, except `-config` and `-logfile` with
+            // `xit`. A missing value is tolerated.
+            let value = it.next();
+            if value.is_none() {
                 log::warn!("yserver: {arg} given without a value; ignoring");
+            }
+            #[cfg(feature = "xit")]
+            match arg.as_str() {
+                "-config" => o.config = value.map(PathBuf::from),
+                "-logfile" => o.logfile = value.map(PathBuf::from),
+                _ => {}
             }
         } else if matches!(arg.as_str(), "-noreset" | "-reset" | "-terminate") {
             // Server-reset policy. Xorg mutates one
@@ -1241,6 +1254,15 @@ mod tests {
         assert_eq!(o.display, Some(4));
         assert_eq!(parse(&["-verbose", "0x3", "5"]).unwrap().display, Some(5));
         assert_eq!(parse(&["-verbose"]).unwrap().display, None);
+    }
+
+    #[cfg(feature = "xit")]
+    #[test]
+    fn xit_keeps_the_config_and_log_files() {
+        let o = parse(&[":133", "-config", "a.conf", "-logfile", "a.log"]).unwrap();
+        assert_eq!(o.config, Some(PathBuf::from("a.conf")));
+        assert_eq!(o.logfile, Some(PathBuf::from("a.log")));
+        assert_eq!(o.display, Some(133));
     }
 
     #[test]
