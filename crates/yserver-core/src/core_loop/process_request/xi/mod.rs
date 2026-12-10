@@ -123,6 +123,42 @@ fn xi1_event_class_device(class: u32) -> u16 {
     u16::try_from((class >> 8) & 0xff).unwrap_or(u16::MAX)
 }
 
+/// The mask bits Xorg's `CreateMaskFromList` gives one XI 1.x event class,
+/// in the layout of `ServerState::xi1_window_input_events`; an event is
+/// delivered through bit `xi1_event_mask_bit(type)`. Unknown classes add
+/// nothing.
+fn xi1_class_mask(class: u32) -> u32 {
+    let event_code = class & 0xff;
+    if event_code <= 6 {
+        // Xorg registers these non-delivering classes with the
+        // motion-hint/button-motion masks (Xi/extinit.c:1091-1097).
+        // Keep yserver's snapshot qualifier bits outside XI1 event
+        // offsets 0..=16 and the reserved bits 17/18.
+        1 << (19 + event_code)
+    } else if u8::try_from(event_code).is_ok_and(crate::xinput::xi1_class_is_button_grab) {
+        // DeviceButtonGrabMask is shared by classes 7 and 8
+        // (Xorg 21.1.24 Xi/extinit.c:144-145,1105-1106).
+        1 << 17
+    } else {
+        event_code
+            .checked_sub(u32::from(crate::server::XI_FIRST_EVENT))
+            .filter(|offset| *offset < 17)
+            .map_or(0, |offset| 1 << offset)
+    }
+}
+
+/// The grab mask of `device` from a request's class list at `body[start..]`:
+/// its classes only (Xorg `tmp[deviceid].mask`).
+fn xi1_grab_class_mask(body: &[u8], start: usize, count: usize, device: u16) -> u32 {
+    body.get(start..)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .take(count)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .filter(|class| xi1_event_class_device(*class) == device)
+        .fold(0, |mask, class| mask | xi1_class_mask(class))
+}
+
 /// Standard 32-byte all-zero XI1 reply (status/count fields read as
 /// Success / empty in every minor's reply layout).
 fn xi1_zero_reply(

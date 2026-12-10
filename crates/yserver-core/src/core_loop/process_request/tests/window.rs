@@ -3876,6 +3876,7 @@ fn destroy_window_drops_passive_grabs_and_a_recycled_id_does_not_match_them() {
         this_mode: 1,
         other_mode: 1,
         is_key: false,
+        event_mask: 0,
     });
     let master = Some(crate::xinput::DEVICEID_MASTER_POINTER);
     let pointer = crate::xinput::DEVICEID_MASTER_POINTER;

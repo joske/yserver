@@ -8,9 +8,10 @@ use crate::{
             emit_x11_error_with_minor,
             xi::{
                 XI1_ERROR_BAD_CLASS, XI1_ERROR_BAD_DEVICE, XI1_ERROR_BAD_MODE,
-                dispatch::xi_write_reply, emit_xi2_device_changed_bootstrap, xi1_device_valid,
-                xi1_error, xi1_event_class_device, xi1_send_extension_event_resolve_targets,
-                xi1_window_exists, xi2_first_invalid_mask_bit,
+                dispatch::xi_write_reply, emit_xi2_device_changed_bootstrap, xi1_class_mask,
+                xi1_device_valid, xi1_error, xi1_event_class_device,
+                xi1_send_extension_event_resolve_targets, xi1_window_exists,
+                xi2_first_invalid_mask_bit,
             },
         },
     },
@@ -685,22 +686,7 @@ pub(super) fn handle_xi1_select_extension_event(
         if !device_classes.is_empty() {
             let mut aggregate = 0u64;
             for class in &device_classes {
-                let event_code = class & 0xff;
-                if event_code <= 6 {
-                    // Xorg registers these non-delivering classes with the
-                    // motion-hint/button-motion masks (Xi/extinit.c:1091-1097).
-                    // Keep yserver's snapshot qualifier bits outside XI1 event
-                    // offsets 0..=16 and the reserved bits 17/18.
-                    aggregate |= 1u64 << (19 + event_code);
-                } else if u8::try_from(event_code)
-                    .is_ok_and(crate::xinput::xi1_class_is_button_grab)
-                {
-                    // DeviceButtonGrabMask is shared by classes 7 and 8
-                    // (Xorg 21.1.24 Xi/extinit.c:144-145,1105-1106).
-                    aggregate |= 1 << 17;
-                } else if let Some(offset) = event_code.checked_sub(u32::from(XI_FIRST_EVENT)) {
-                    aggregate |= 1u64 << offset;
-                }
+                aggregate |= u64::from(xi1_class_mask(*class));
             }
             if aggregate != 0 {
                 *state

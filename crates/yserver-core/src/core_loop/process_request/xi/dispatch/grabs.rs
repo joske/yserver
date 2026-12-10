@@ -15,8 +15,8 @@ use crate::{
             xi::{
                 XI1_ERROR_BAD_CLASS, XI1_ERROR_BAD_DEVICE, XI1_KEY_MIN, XI1_USE_X_KEYBOARD,
                 dispatch::xi_write_reply, xi1_device_has_buttons, xi1_device_has_keys,
-                xi1_device_valid, xi1_error, xi1_event_class_device, xi1_modifiers_valid,
-                xi1_window_exists,
+                xi1_device_valid, xi1_error, xi1_event_class_device, xi1_grab_class_mask,
+                xi1_modifiers_valid, xi1_window_exists,
             },
         },
     },
@@ -1283,7 +1283,7 @@ pub(super) fn handle_xi1_grab_device(
                     this_mode,
                     other_mode,
                     implicit: false,
-                    device_mask: 0,
+                    device_mask: xi1_grab_class_mask(body, 16, count, dev),
                     passive_detail: None,
                 },
             );
@@ -1516,6 +1516,7 @@ pub(super) fn handle_xi1_grab_device_key(
             this_mode,
             other_mode,
             is_key: true,
+            event_mask: xi1_grab_class_mask(body, 16, count, dev),
         });
         debug!(
             "client {} #{} XI1 GrabDeviceKey device={dev}",
@@ -1772,6 +1773,7 @@ pub(super) fn handle_xi1_grab_device_button(
             this_mode,
             other_mode,
             is_key: false,
+            event_mask: xi1_grab_class_mask(body, 16, event_count, dev),
         });
         debug!(
             "client {} #{} XI1 GrabDeviceButton device={dev}",

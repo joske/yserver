@@ -537,7 +537,9 @@ pub(super) fn grab_xi1_device(
     send_xi1_grab_device(f, owner, window, device, false, u8::from(!synchronous), 1);
 }
 
-/// XI1 `GrabDevice` with explicit owner-events and device/keyboard modes.
+/// XI1 `GrabDevice` with explicit owner-events and device/keyboard modes,
+/// selecting the device's key, button and motion events: the grab delivers
+/// only its classes (Xorg `grab->eventMask`).
 pub(super) fn send_xi1_grab_device(
     f: &mut NotifyFixture,
     owner: u32,
@@ -548,10 +550,18 @@ pub(super) fn send_xi1_grab_device(
     keyboard_mode: u8,
 ) {
     const XI1_GRAB_DEVICE: u8 = 13;
-    let mut body = Vec::with_capacity(16);
+    let classes = [
+        crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
+        crate::xinput::XI_DEVICE_KEY_RELEASE_OFFSET,
+        crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+        crate::xinput::XI_DEVICE_BUTTON_RELEASE_OFFSET,
+        crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET,
+    ]
+    .map(|offset| u32::from(device) << 8 | u32::from(crate::server::XI_FIRST_EVENT + offset));
+    let mut body = Vec::with_capacity(16 + 4 * classes.len());
     body.extend_from_slice(&window.to_le_bytes());
     body.extend_from_slice(&0_u32.to_le_bytes()); // CurrentTime
-    body.extend_from_slice(&0_u16.to_le_bytes()); // no event classes
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
     body.extend_from_slice(&[
         pointer_mode,
         keyboard_mode,
@@ -559,6 +569,9 @@ pub(super) fn send_xi1_grab_device(
         device as u8,
     ]);
     body.extend_from_slice(&[0, 0]); // pad
+    for class in classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
     let bytes = send_with_reply(f, owner, XI_MAJOR, XI1_GRAB_DEVICE, &body);
     let reply = &bytes[bytes.len() - 32..];
     assert_eq!(

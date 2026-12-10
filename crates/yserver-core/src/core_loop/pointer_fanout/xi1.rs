@@ -140,19 +140,27 @@ pub(crate) fn xi1_route_device_event(
             event_window.0,
             q.detail,
         );
-        let deliver = copy_allowed
-            && (!grab.implicit || grab.device_mask & xi1_event_mask_bit(q.evcode) != 0);
+        // A natural delivery goes through the window's selection; only the
+        // grab-window copy is filtered by the grab's mask.
+        let in_mask = grab.device_mask & xi1_event_mask_bit(q.evcode) != 0;
+        let deliver = natural_window.is_some() || (copy_allowed && in_mask);
+        // What Xorg counts as delivered: a policy denial at the grab window
+        // pretends delivery (`dix/events.c:4390`), a copy outside the grab's
+        // classes does not; an XKB-suppressed repeat release counted already.
+        let denied =
+            natural_window.is_none() && !copy_allowed && !xi1_gets_no_copy(state, &q, grab.owner);
+        let counted = natural_window.is_some() || denied || in_mask;
         let dropped = if deliver {
             xi1_fan_device_event(state, &targets, event_window, &q)
         } else {
             Vec::new()
         };
         // Sync-state transition on a delivered key/button event (Xorg
-        // FreezeThisEventIfNeededForSyncGrab) — the FreezeNextEvent /
-        // FreezeBothNextEvent armed states trip to FrozenWithEvent
-        // here. A plain sync grab does NOT re-freeze on every press:
-        // CheckGrabForSyncs froze it once at activation.
-        if allow_freeze && (is_press || is_release) {
+        // FreezeThisEventIfNeededForSyncGrab, only after a delivery) — the
+        // FreezeNextEvent / FreezeBothNextEvent armed states trip to
+        // FrozenWithEvent here. A plain sync grab does NOT re-freeze on
+        // every press: CheckGrabForSyncs froze it once at activation.
+        if allow_freeze && counted && (is_press || is_release) {
             xi1_freeze_this_event_if_needed(state, q.deviceid, grab.owner, &q);
         }
         let implicit_grab_ended = grab.implicit
@@ -183,7 +191,7 @@ pub(crate) fn xi1_route_device_event(
                     this_mode: g.this_mode,
                     other_mode: g.other_mode,
                     implicit: false,
-                    device_mask: 0,
+                    device_mask: g.event_mask,
                     passive_detail: Some(q.detail),
                 },
             );

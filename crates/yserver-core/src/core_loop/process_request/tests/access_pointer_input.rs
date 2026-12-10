@@ -223,6 +223,7 @@ fn xi1_passive_grab(f: &mut NotifyFixture, owner: u32, window: u32, sync: bool) 
             this_mode: u8::from(!sync),
             other_mode: 1,
             is_key: false,
+            event_mask: 0,
         });
 }
 
