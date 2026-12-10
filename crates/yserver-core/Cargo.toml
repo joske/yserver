@@ -21,6 +21,8 @@ proptest = "1"
 [features]
 default = []
 xdmcp = ["yserver-protocol/xdmcp"]
+# The inputtest sources of xorg-integration-tests (`yserver/xit`).
+xit = []
 
 [lints]
 workspace = true

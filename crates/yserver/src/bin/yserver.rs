@@ -4,7 +4,26 @@ fn main() -> ExitCode {
     // First, before any thread: it may set the Vulkan driver variable.
     #[cfg(target_os = "macos")]
     let startup = yserver::app_bundle::prepare();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    // xorg-integration-tests checks that `-logfile` is writable and reads it;
+    // Xorg cannot start without its log either (`LogInit`).
+    #[cfg(feature = "xit")]
+    if let Some(path) = yserver::launch::parse_args(env::args().skip(1))
+        .ok()
+        .and_then(|o| o.logfile)
+    {
+        match std::fs::File::create(&path) {
+            Ok(file) => {
+                logger.target(env_logger::Target::Pipe(Box::new(file)));
+            }
+            Err(err) => {
+                eprintln!("yserver: cannot open log file {}: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    logger.init();
     #[cfg(target_os = "macos")]
     startup.log();
 

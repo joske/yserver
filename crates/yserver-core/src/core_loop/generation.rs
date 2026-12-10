@@ -83,6 +83,8 @@ pub(crate) fn is_session_scoped(message: &Message) -> bool {
         | Message::PlatformEvent
         | Message::Rootless(_) => false,
         Message::InternalClient(_) => false,
+        #[cfg(feature = "xit")]
+        Message::InputTest(_) => false,
     }
 }
 

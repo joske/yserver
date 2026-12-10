@@ -274,6 +274,16 @@ fn serve(
 
     let auth = crate::build_auth_state(opts);
     crate::validate_tcp_startup(opts, &auth)?;
+    // Before the display socket, which an early return would leave behind.
+    #[cfg(all(unix, feature = "xit"))]
+    let input_test_config = match &opts.config {
+        Some(path) if opts.headless => Some(crate::xit::load(path)?),
+        Some(_) => {
+            log::warn!("yserver: -config is read only with --headless; ignored");
+            None
+        }
+        None => None,
+    };
     let sigusr1_was_ignored = launch::sigusr1_is_ignored();
     let parent_pid = launch::startup_parent_pid();
     // Linux masks per thread, so this must precede every other thread; the
@@ -308,6 +318,11 @@ fn serve(
     let (poll, sender, rx) = core_loop::channel()?;
     backend.set_input_sender(sender.clone_handle());
     crate::spawn_signal_thread(signal_source, sender.clone_handle(), opts.reset_policy)?;
+    // Before readiness, so XIT's devices exist when it looks for them.
+    #[cfg(all(unix, feature = "xit"))]
+    let _input_test = input_test_config
+        .map(|config| crate::xit::start(config, &sender))
+        .transpose()?;
     if let Some(link) = link {
         link.connect(sender.clone_handle());
     }

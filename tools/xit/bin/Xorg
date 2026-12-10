@@ -1,0 +1,3 @@
+#!/bin/sh
+# XIT execs "Xorg" from PATH; run headless yserver instead.
+exec "${YSERVER_BIN:?YSERVER_BIN is not set}" --headless "$@"

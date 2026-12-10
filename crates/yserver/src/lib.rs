@@ -33,6 +33,8 @@ mod windows;
 
 #[cfg(kms)]
 pub mod vrr_exclusions;
+#[cfg(all(unix, feature = "xit"))]
+pub mod xit;
 
 // `crate::vk_count!` call sites outside the render crate resolve through this.
 pub use yserver_render::vk_count;

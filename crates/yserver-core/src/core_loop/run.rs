@@ -2240,6 +2240,8 @@ fn run_core_with_inventory(
     let mut server_grab_waiters: VecDeque<DeferredRequest> = VecDeque::new();
     let mut pending_backend_requests = PendingBackendRequests::default();
     let mut xi_config_lane = XiConfigLane::default();
+    #[cfg(feature = "xit")]
+    let mut input_test_syncs = crate::core_loop::input_test::PendingSyncs::default();
     // Process-lifetime, not per-generation — see `input_inventory`'s
     // module docs. Populated below on every `HostInput` device event;
     // nothing consumes it yet (step 1 of the server-reset plan).
@@ -2869,6 +2871,15 @@ fn run_core_with_inventory(
                             Message::Rootless(r) => {
                                 crate::rootless::host_request(state, backend, r)
                             }
+                            #[cfg(feature = "xit")]
+                            Message::InputTest(request) => match request {
+                                crate::core_loop::input_test::InputTestRequest::Sync { reply } => {
+                                    input_test_syncs.push(reply)
+                                }
+                                crate::core_loop::input_test::InputTestRequest::Float {
+                                    source_id,
+                                } => crate::core_loop::input_test::float_source(state, source_id),
+                            },
                         }
                         if state.server_grab_owner.is_none() {
                             release_server_grab_waiters(
@@ -3022,6 +3033,8 @@ fn run_core_with_inventory(
             &mut xi_config_lane,
             &mut reset_trigger,
         );
+        #[cfg(feature = "xit")]
+        input_test_syncs.answer(state);
 
         // Diagnostic: per-iteration accounting + per-second telemetry
         // emit. Both are no-ops when `YSERVER_LOOP_TELEMETRY` is unset.
