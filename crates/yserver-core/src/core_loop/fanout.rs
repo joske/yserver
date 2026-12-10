@@ -339,6 +339,27 @@ pub(crate) fn receive_allows(
     )
 }
 
+/// Whether one selected event copy may be written to its recipient.
+pub(crate) fn selected_copy_allowed(
+    state: &ServerState,
+    owner: ClientId,
+    subject: EventSubject,
+    description: EventDescription,
+) -> bool {
+    if !state.policies_installed() {
+        return true;
+    }
+    let Some(client) = state.clients.get(&owner.0) else {
+        return false;
+    };
+    if client.gone {
+        return false;
+    }
+
+    let events = [description];
+    receive_allows(state, owner, subject, &EventBatch::new(&events))
+}
+
 /// The Receive results of one input dispatch, one per (client, subject,
 /// batch). A routing decision and the write that follows it share the result,
 /// so a client is asked once per attempt. With no policy installed nothing is

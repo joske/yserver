@@ -2542,6 +2542,140 @@ fn ready_crtc_completion_replies_unblocks_and_returns_reader_credit() {
     assert!(!state.clients.contains_key(&client_id.0));
 }
 
+#[test]
+fn deferred_crtc_completion_checks_with_request_opcodes() {
+    use crate::{
+        access::{AccessContext, AccessPolicy, Decision, EventBatch, EventSubject, RequestOpcodes},
+        backend::recording::RecordingBackend,
+        core_loop::process_request::{RequestOutcome, process_request},
+        resources::ROOT_WINDOW,
+    };
+    use std::{
+        io::Read,
+        os::unix::net::UnixStream,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use yserver_protocol::x11::{ClientId, RequestHeader, SequenceNumber, randr as rr};
+
+    struct DenyReceive {
+        request: RequestOpcodes,
+        calls: Arc<AtomicUsize>,
+    }
+    impl AccessPolicy for DenyReceive {
+        fn receive(
+            &self,
+            ctx: &AccessContext<'_>,
+            _: ClientId,
+            subject: EventSubject,
+            _: &EventBatch<'_>,
+        ) -> Decision {
+            assert_eq!(ctx.request(), Some(self.request));
+            assert_eq!(subject, EventSubject::Window(ROOT_WINDOW));
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Decision::Deny(crate::access::ACCESS)
+        }
+    }
+
+    // Mutations: omit topology checks or request scope, hard-code minor 21, fail to restore scope,
+    // or let deny-all Receive abort the config reply.
+    for minor in [rr::RR_SET_CRTC_CONFIG, rr::RR_SET_SCREEN_CONFIG] {
+        let (client, receiver) = (ClientId(57), ClientId(58));
+        let (writer, mut peer) = UnixStream::pair().unwrap();
+        let (receiver_writer, _receiver_peer) = UnixStream::pair().unwrap();
+        let mut state = ServerState::new();
+        for (id, stream) in [(client, writer), (receiver, receiver_writer)] {
+            state.clients.insert(id.0, unix_client(stream, id.0, 0));
+        }
+        state.randr_select_masks.insert(
+            (receiver.0, ROOT_WINDOW),
+            rr::NOTIFY_MASK_SCREEN_CHANGE
+                | rr::NOTIFY_MASK_CRTC_CHANGE
+                | rr::NOTIFY_MASK_OUTPUT_CHANGE,
+        );
+        let request = RequestOpcodes { major: 128, minor };
+        let calls = Arc::new(AtomicUsize::new(0));
+        state.install_access_policy(Arc::new(DenyReceive {
+            request,
+            calls: Arc::clone(&calls),
+        }));
+        let output = state.randr.outputs[0].clone();
+        let body = if minor == rr::RR_SET_CRTC_CONFIG {
+            let mut body = Vec::new();
+            body.extend_from_slice(&output.crtc_id.to_le_bytes());
+            body.extend_from_slice(&0_u32.to_le_bytes());
+            body.extend_from_slice(&state.randr.config_timestamp.to_le_bytes());
+            body.extend_from_slice(&output.x.to_le_bytes());
+            body.extend_from_slice(&output.y.to_le_bytes());
+            body.extend_from_slice(&output.mode_id.to_le_bytes());
+            body.extend_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
+            body.extend_from_slice(&[0; 2]);
+            body.extend_from_slice(&output.output_id.to_le_bytes());
+            body
+        } else {
+            let mut body = ROOT_WINDOW.0.to_le_bytes().to_vec();
+            body.extend_from_slice(&state.randr.timestamp.saturating_add(1).to_le_bytes());
+            body.extend_from_slice(&state.randr.config_timestamp.to_le_bytes());
+            body.extend_from_slice(&state.randr_view().rr10_current_size_id().to_le_bytes());
+            body.extend_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
+            body
+        };
+        let sequence = SequenceNumber(9);
+        let header = RequestHeader {
+            opcode: 128,
+            data: minor,
+            length_units: 1 + u32::try_from(body.len() / 4).unwrap(),
+        };
+        let token = CrtcConfigToken(u64::from(minor) + 900);
+        let mut backend = RecordingBackend::new();
+        backend.pending_crtc_config = Some(token);
+        let outcome = process_request(
+            &mut state,
+            &mut backend,
+            client,
+            sequence,
+            header,
+            &body,
+            None,
+        )
+        .unwrap();
+        let RequestOutcome::PendingCrtcConfig(continuation) = outcome else {
+            panic!("minor {minor} request did not park: {outcome:?}");
+        };
+        let mut pending = PendingBackendRequests::default();
+        pending
+            .park_crtc(ParkedCrtcConfig {
+                client_id: client,
+                sequence,
+                continuation,
+                request_wire_bytes: 4 + body.len(),
+            })
+            .unwrap();
+        backend.ready_crtc_configs.push(token);
+        backend.crtc_config_results.insert(token, Ok(true));
+        drain_ready_crtc_configs(
+            &mut state,
+            &mut backend,
+            &mut pending,
+            &mut XiConfigLane::default(),
+            &mut ResetTrigger::new(ResetPolicy::NoReset),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state.randr.outputs[0].rotation, crate::randr::RR_ROTATE_180);
+        assert_eq!(state.receive_request, None);
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut reply = [0; 32];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(
+            reply[0], 1,
+            "deny-all Receive leaves the deferred request reply intact"
+        );
+    }
+}
+
 /// A deferred DRI3 export parks its client like a CRTC configuration:
 /// later requests from that client wait, the ready token answers with one
 /// reply, returns the reader credit and releases the token; a disconnect

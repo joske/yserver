@@ -54,9 +54,9 @@ use super::{
         token_to_client, token_to_listener_index,
     },
     process_request::{
-        PendingCrtcConfig, PendingDri3Export, PropertyDispatchError, RequestOutcome,
-        ValidatedXiChange, complete_crtc_config, fire_present_configure_notify_for_window,
-        process_request,
+        CrtcConfigReply, PendingCrtcConfig, PendingDri3Export, PropertyDispatchError,
+        RequestOutcome, ValidatedXiChange, complete_crtc_config,
+        fire_present_configure_notify_for_window, process_request,
     },
     reset::{GenerationLocals, ResetAction, ResetPolicy, ResetTrigger, reset_generation},
     sender::{CoreReceiver, CoreSender},
@@ -2039,14 +2039,25 @@ pub(crate) fn drain_ready_crtc_configs(
         }
 
         let result = backend.finish_crtc_config(token);
-        let outcome = match complete_crtc_config(
+        let minor = match parked.continuation.completion.reply {
+            CrtcConfigReply::CrtcConfig => yserver_protocol::x11::randr::RR_SET_CRTC_CONFIG,
+            CrtcConfigReply::ScreenConfig => yserver_protocol::x11::randr::RR_SET_SCREEN_CONFIG,
+        };
+        let previous_receive_request = state.receive_request;
+        state.receive_request = Some(crate::access::RequestOpcodes {
+            major: crate::nested::RANDR_MAJOR_OPCODE,
+            minor,
+        });
+        let completion = complete_crtc_config(
             state,
             backend,
             parked.client_id,
             parked.sequence,
             parked.continuation.completion,
             result,
-        ) {
+        );
+        state.receive_request = previous_receive_request;
+        let outcome = match completion {
             Ok(outcome) => outcome,
             Err(err) => {
                 log::warn!(

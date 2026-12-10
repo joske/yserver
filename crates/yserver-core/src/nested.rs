@@ -32,7 +32,7 @@ use crate::{region::Region, server::ServerState};
 //   SHAPE/Composite/Present/DPMS/screensaver: 0.
 // Do NOT pack these 1 apart — a multi-error extension (RENDER=5, GLX=13)
 // would then overlap its neighbours.
-const RANDR_MAJOR_OPCODE: u8 = 128;
+pub(crate) const RANDR_MAJOR_OPCODE: u8 = 128;
 const RANDR_FIRST_EVENT: u8 = 89;
 const RANDR_FIRST_ERROR: u8 = 147;
 

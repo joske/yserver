@@ -22,6 +22,7 @@ mod access_present;
 mod access_present_notify;
 mod access_properties;
 mod access_randr;
+mod access_randr_notify;
 mod access_record;
 mod access_render;
 mod access_replay_input;

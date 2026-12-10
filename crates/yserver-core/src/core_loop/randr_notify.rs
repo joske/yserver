@@ -1,7 +1,48 @@
 //! RANDR notification emission.
 
 use super::client_io;
-use crate::server::ServerState;
+use crate::{
+    access::{EventDescription, EventSubject},
+    core_loop::fanout::selected_copy_allowed,
+    server::ServerState,
+};
+
+const RANDR_FIRST_EVENT: u8 = 89;
+const SCREEN_CHANGE: EventDescription =
+    EventDescription::extension(RANDR_FIRST_EVENT, crate::nested::RANDR_MAJOR_OPCODE, 0);
+const RR_NOTIFY: EventDescription =
+    EventDescription::extension(RANDR_FIRST_EVENT + 1, crate::nested::RANDR_MAJOR_OPCODE, 1);
+
+fn selected_copy_checks(
+    state: &ServerState,
+    owner: yserver_protocol::x11::ClientId,
+    request_window: yserver_protocol::x11::ResourceId,
+    mask: u16,
+    screen_mask: u16,
+    crtc_count: usize,
+    output_count: usize,
+) -> Option<Vec<bool>> {
+    if !state.policies_installed() {
+        return None;
+    }
+    let descriptions = [(mask & screen_mask != 0).then_some(SCREEN_CHANGE)]
+        .into_iter()
+        .flatten()
+        .chain(std::iter::repeat_n(RR_NOTIFY, crtc_count))
+        .chain(std::iter::repeat_n(RR_NOTIFY, output_count));
+    Some(
+        descriptions
+            .map(|description| {
+                selected_copy_allowed(
+                    state,
+                    owner,
+                    EventSubject::Window(request_window),
+                    description,
+                )
+            })
+            .collect(),
+    )
+}
 
 /// Tell RANDR subscribers the layout changed without the screen resizing.
 ///
@@ -18,8 +59,6 @@ use crate::server::ServerState;
 pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outputs: &[u32]) {
     use std::sync::atomic::Ordering;
     use yserver_protocol::x11::{SequenceNumber, randr as x11randr};
-
-    const RANDR_FIRST_EVENT: u8 = 89;
 
     let timestamp = state.randr.timestamp;
     let config_timestamp = state.randr.config_timestamp;
@@ -61,11 +100,25 @@ pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outpu
         .map(|((owner, window), mask)| (*owner, *window, *mask))
         .collect();
     for (owner, request_window, mask) in subscribers {
+        let checks = selected_copy_checks(
+            state,
+            yserver_protocol::x11::ClientId(owner),
+            request_window,
+            mask,
+            x11randr::NOTIFY_MASK_SCREEN_CHANGE,
+            0,
+            if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
+                changed.len()
+            } else {
+                0
+            },
+        );
         let Some(client) = state.clients.get_mut(&owner) else {
             continue;
         };
         let sequence = SequenceNumber(client.last_sequence.load(Ordering::Relaxed));
-        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 {
+        let mut checks = checks.into_iter().flatten();
+        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 && checks.next().unwrap_or(true) {
             let event = x11randr::encode_screen_change_notify_event(
                 client.byte_order,
                 RANDR_FIRST_EVENT,
@@ -92,6 +145,9 @@ pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outpu
         }
         if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
             for &(output, crtc, mode, connection, rotation) in &changed {
+                if !checks.next().unwrap_or(true) {
+                    continue;
+                }
                 let event = x11randr::encode_output_change_notify_event(
                     client.byte_order,
                     RANDR_FIRST_EVENT,
@@ -126,8 +182,6 @@ pub(crate) fn notify_randr_provider_changed(state: &mut ServerState, provider: u
     use std::sync::atomic::Ordering;
     use yserver_protocol::x11::{SequenceNumber, randr as x11randr};
 
-    const RANDR_FIRST_EVENT: u8 = 89;
-
     let subscribers: Vec<(u32, yserver_protocol::x11::ResourceId, u16)> = state
         .randr_select_masks
         .iter()
@@ -135,6 +189,16 @@ pub(crate) fn notify_randr_provider_changed(state: &mut ServerState, provider: u
         .collect();
     for (owner, request_window, mask) in subscribers {
         if mask & x11randr::NOTIFY_MASK_PROVIDER_CHANGE == 0 {
+            continue;
+        }
+        if state.policies_installed()
+            && !selected_copy_allowed(
+                state,
+                yserver_protocol::x11::ClientId(owner),
+                EventSubject::Window(request_window),
+                RR_NOTIFY,
+            )
+        {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner) else {
@@ -175,8 +239,6 @@ pub(crate) fn notify_randr_output_property_changed(
     use std::sync::atomic::Ordering;
     use yserver_protocol::x11::{SequenceNumber, randr as x11randr};
 
-    const RANDR_FIRST_EVENT: u8 = 89;
-
     // Xorg stamps property notifies with the current time and leaves
     // lastSetTime alone (`rrproperty.c:75`): mutter/muffin compare
     // lastSetTime with their own SetCrtcConfig reply to tell their
@@ -189,6 +251,16 @@ pub(crate) fn notify_randr_output_property_changed(
         .collect();
     for (owner, request_window, mask) in subscribers {
         if mask & x11randr::NOTIFY_MASK_OUTPUT_PROPERTY == 0 {
+            continue;
+        }
+        if state.policies_installed()
+            && !selected_copy_allowed(
+                state,
+                yserver_protocol::x11::ClientId(owner),
+                EventSubject::Window(request_window),
+                RR_NOTIFY,
+            )
+        {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner) else {
@@ -241,8 +313,6 @@ fn emit_randr_change_notifications_split(
 ) {
     use std::sync::atomic::Ordering;
     use yserver_protocol::x11::{SequenceNumber, randr as x11randr};
-
-    const RANDR_FIRST_EVENT: u8 = 89;
 
     // Mode ids as clients see them (`RandrView`).
     let view = state.randr_view();
@@ -303,11 +373,29 @@ fn emit_randr_change_notifications_split(
         .map(|((owner, window), mask)| (*owner, *window, *mask))
         .collect();
     for (owner, request_window, mask) in subscribers {
+        let checks = selected_copy_checks(
+            state,
+            yserver_protocol::x11::ClientId(owner),
+            request_window,
+            mask,
+            x11randr::NOTIFY_MASK_SCREEN_CHANGE,
+            if mask & x11randr::NOTIFY_MASK_CRTC_CHANGE != 0 {
+                crtc_changed.len()
+            } else {
+                0
+            },
+            if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
+                output_changed.len()
+            } else {
+                0
+            },
+        );
         let Some(client) = state.clients.get_mut(&owner) else {
             continue;
         };
         let sequence = SequenceNumber(client.last_sequence.load(Ordering::Relaxed));
-        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 {
+        let mut checks = checks.into_iter().flatten();
+        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 && checks.next().unwrap_or(true) {
             let event = x11randr::encode_screen_change_notify_event(
                 client.byte_order,
                 RANDR_FIRST_EVENT,
@@ -336,6 +424,9 @@ fn emit_randr_change_notifications_split(
         // subscriber; do not interleave the two event classes per output.
         if mask & x11randr::NOTIFY_MASK_CRTC_CHANGE != 0 {
             for &(_output, crtc, mode) in crtc_changed {
+                if !checks.next().unwrap_or(true) {
+                    continue;
+                }
                 let (x, y, crtc_w, crtc_h, rotation) = crtc_geom.get(&crtc).copied().unwrap_or((
                     0,
                     0,
@@ -369,6 +460,9 @@ fn emit_randr_change_notifications_split(
         }
         if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
             for &(output, projected_crtc, projected_mode) in output_changed {
+                if !checks.next().unwrap_or(true) {
+                    continue;
+                }
                 let (connection, current_crtc, rotation) =
                     output_states.get(&output).copied().unwrap_or((
                         x11randr::CONNECTION_CONNECTED,

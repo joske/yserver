@@ -492,7 +492,15 @@ fn configure_describe(
     _: ClientByteOrder,
     frame: &[u8],
 ) -> Option<EventDescription> {
-    (frame[0] == 22).then(|| EventDescription::core(22))
+    match frame[0] & 0x7f {
+        22 => Some(EventDescription::core(22)),
+        89 => Some(EventDescription::extension(
+            89,
+            crate::nested::RANDR_MAJOR_OPCODE,
+            0,
+        )),
+        _ => None,
+    }
 }
 
 /// Core Enter (7) and Leave (8); motion and the rest are unchecked.
@@ -778,6 +786,13 @@ const R234_SCREEN_RESIZE: Row = row!(
             call(DENIED, request, ROOT_WINDOW, root),
             call(DENIED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(DENIED, request, ROOT_WINDOW, root),
+            // Mutation: skip the ScreenChangeNotify check when topology lists are empty.
+            call(
+                DENIED,
+                request,
+                COMPOSITE_OVERLAY_WINDOW,
+                EventDescription::extension(89, crate::nested::RANDR_MAJOR_OPCODE, 0),
+            ),
             call(ALLOWED, request, ROOT_WINDOW, root),
             call(ALLOWED, request, COMPOSITE_OVERLAY_WINDOW, root),
             call(ALLOWED, request, ROOT_WINDOW, root),
