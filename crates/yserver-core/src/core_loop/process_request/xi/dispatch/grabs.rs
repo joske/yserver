@@ -164,12 +164,15 @@ pub(super) fn handle_xi_grab_device(
         // ButtonRelease was delivered to muffin and Steam's click
         // never completed (cinnamon.xtrace conn 026 vs 105). The
         // pointer slot covers implicit / passive-activated / explicit
-        // grabs alike — exactly Xorg's single `deviceGrab.grab`.
+        // grabs alike — exactly Xorg's single `deviceGrab.grab`. A grab
+        // of another type (core or XI1), even this client's own, is
+        // AlreadyGrabbed as well (`grab->grabtype != grabtype`,
+        // dix/events.c:5289).
         let grab_status: u8 = if is_keyboard && is_master {
             u8::from(
                 state
                     .active_keyboard_grab
-                    .is_some_and(|g| g.owner != client_id),
+                    .is_some_and(|g| g.owner != client_id || !g.via_xi2),
             )
         } else if is_keyboard {
             u8::from(
@@ -182,7 +185,7 @@ pub(super) fn handle_xi_grab_device(
             u8::from(
                 state
                     .active_pointer_grab
-                    .is_some_and(|grab| grab.owner != client_id),
+                    .is_some_and(|grab| grab.owner != client_id || !grab.via_xi2),
             )
         } else {
             u8::from(

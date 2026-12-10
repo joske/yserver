@@ -416,3 +416,96 @@ fn xi_grab_chain_mods_and_focus_follow_the_paired_keyboard() {
         "master Leave(Grab) and Enter(Ungrab) carry the locked NumLock and focus"
     );
 }
+
+/// Xorg `GrabDevice` answers AlreadyGrabbed when the device is grabbed with
+/// another grab type, even by the same client (`grab->grabtype !=
+/// grabtype`, `dix/events.c:5289`): a core grab can't be replaced by the
+/// client's own XI2 grab, nor the reverse, for the pointer and the
+/// keyboard. xorg-integration-tests checks this on Xorg
+/// (`PointerGrabTypeTest.DifferentGrabTypesProhibited`, `grab.cpp:731`).
+#[test]
+fn a_grab_of_another_type_is_already_grabbed_even_for_its_own_client() {
+    const C: u32 = 1;
+    const ALREADY_GRABBED: u8 = 1;
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, C);
+    let mut backend = RecordingBackend::new();
+    crossing_windows(&mut state);
+    // GrabPointer/GrabKeyboard replies carry the status in byte 1,
+    // XIGrabDevice's at byte 8.
+    let mut status_at = |state: &mut ServerState, at: usize| {
+        let wire = read_all_or_buffered(state, C, &mut peer);
+        let mut i = 0;
+        while i + 32 <= wire.len() {
+            let len = u32::from_le_bytes([wire[i + 4], wire[i + 5], wire[i + 6], wire[i + 7]]);
+            if wire[i] == 1 {
+                return wire[i + at];
+            }
+            i += if wire[i] == 35 {
+                32 + 4 * len as usize
+            } else {
+                32
+            };
+        }
+        panic!("no reply");
+    };
+    let core_keyboard_grab = |state: &mut ServerState, backend: &mut RecordingBackend| {
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(&G1.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // time
+        body.extend_from_slice(&[1, 1, 0, 0]); // async, async
+        request(state, backend, C, 31, 0, &body);
+    };
+
+    core_grab(&mut state, &mut backend, C, G1, 0);
+    assert_eq!(status_at(&mut state, 1), 0);
+    xi_grab(&mut state, &mut backend, C, G2, 2, 0);
+    assert_eq!(
+        status_at(&mut state, 8),
+        ALREADY_GRABBED,
+        "XI2 over own core pointer grab"
+    );
+    assert!(
+        state
+            .active_pointer_grab
+            .is_some_and(|g| !g.via_xi2 && g.grab_window == ResourceId(G1))
+    );
+    core_grab(&mut state, &mut backend, C, G2, 0);
+    assert_eq!(status_at(&mut state, 1), 0, "same type replaces");
+    request(&mut state, &mut backend, C, 27, 0, &0u32.to_le_bytes()); // UngrabPointer
+
+    xi_grab(&mut state, &mut backend, C, G1, 2, 0);
+    assert_eq!(status_at(&mut state, 8), 0);
+    core_grab(&mut state, &mut backend, C, G2, 0);
+    assert_eq!(
+        status_at(&mut state, 1),
+        ALREADY_GRABBED,
+        "core over own XI2 pointer grab"
+    );
+    assert!(
+        state
+            .active_pointer_grab
+            .is_some_and(|g| g.via_xi2 && g.grab_window == ResourceId(G1))
+    );
+    xi_ungrab(&mut state, &mut backend, C, 2);
+
+    core_keyboard_grab(&mut state, &mut backend);
+    assert_eq!(status_at(&mut state, 1), 0);
+    xi_grab(&mut state, &mut backend, C, G2, 3, 0);
+    assert_eq!(
+        status_at(&mut state, 8),
+        ALREADY_GRABBED,
+        "XI2 over own core keyboard grab"
+    );
+    request(&mut state, &mut backend, C, 32, 0, &0u32.to_le_bytes()); // UngrabKeyboard
+
+    xi_grab(&mut state, &mut backend, C, G1, 3, 0);
+    assert_eq!(status_at(&mut state, 8), 0);
+    core_keyboard_grab(&mut state, &mut backend);
+    assert_eq!(
+        status_at(&mut state, 1),
+        ALREADY_GRABBED,
+        "core over own XI2 keyboard grab"
+    );
+    assert!(state.active_keyboard_grab.is_some_and(|g| g.via_xi2));
+}
