@@ -5162,7 +5162,6 @@ fn source_wait_resolution_reclassifies_and_stays_parked_until_due() {
 
 #[test]
 fn present_pixmap_update_region_emits_damage_on_destination_window() {
-    use crate::server::DamageObject;
     use yserver_protocol::x11::{CreatePixmapRequest, CreateWindowRequest, xfixes::RegionRect};
 
     const CLIENT: u32 = 14;
@@ -5211,19 +5210,9 @@ fn present_pixmap_update_region_emits_damage_on_destination_window() {
         crate::backend::PixmapHandle::from_raw(0x400104).expect("valid host pixmap"),
     );
 
-    state.damage_objects.insert(
-        DAMAGE_XID,
-        DamageObject {
-            owner: ClientId(CLIENT),
-            drawable: ResourceId(WINDOW_XID),
-            level: 3,
-            rects: Vec::new(),
-            pending_notify_fired: false,
-            last_reported_geometry: None,
-            list_pos: 0,
-            created: 0,
-        },
-    );
+    state
+        .damage_objects
+        .insert(DAMAGE_XID, non_empty_damage(CLIENT, WINDOW_XID));
     state.xfixes_regions.insert(
         UPDATE_REGION_XID,
         crate::server::XFixesRegion {
@@ -5283,7 +5272,6 @@ fn present_pixmap_synced_update_region_emits_damage_on_destination_window() {
     // unlike the v1.0 Pixmap path. Under an external compositor
     // (fastcompmgr) the missing DamageNotify meant the window never
     // recomposited — vkcube froze until a drag forced a repaint.
-    use crate::server::DamageObject;
     use yserver_protocol::x11::{CreatePixmapRequest, CreateWindowRequest, xfixes::RegionRect};
 
     const CLIENT: u32 = 17;
@@ -5344,19 +5332,9 @@ fn present_pixmap_synced_update_region_emits_damage_on_destination_window() {
         crate::backend::PixmapHandle::from_raw(0x400404).expect("valid host pixmap"),
     );
 
-    state.damage_objects.insert(
-        DAMAGE_XID,
-        DamageObject {
-            owner: ClientId(CLIENT),
-            drawable: ResourceId(WINDOW_XID),
-            level: 3,
-            rects: Vec::new(),
-            pending_notify_fired: false,
-            last_reported_geometry: None,
-            list_pos: 0,
-            created: 0,
-        },
-    );
+    state
+        .damage_objects
+        .insert(DAMAGE_XID, non_empty_damage(CLIENT, WINDOW_XID));
     state.xfixes_regions.insert(
         UPDATE_REGION_XID,
         crate::server::XFixesRegion {
@@ -5723,7 +5701,7 @@ fn present_pixmap_copy_to_redirected_window_preserves_window_destination() {
 /// plus CompleteModeCopy are still sent (present_execute.c:137-156).
 #[test]
 fn present_to_unviewable_window_skips_copy_and_damage_but_completes() {
-    use crate::{backend::recording::RecordedCall, resources::MapState, server::DamageObject};
+    use crate::{backend::recording::RecordedCall, resources::MapState};
 
     const PARENT: u32 = 0x0002_0021;
     const WINDOW: u32 = 0x0002_0022;
@@ -5762,19 +5740,9 @@ fn present_to_unviewable_window_skips_copy_and_damage_but_completes() {
                 .expect("window")
                 .map_state = map_state;
         }
-        state.damage_objects.insert(
-            DAMAGE_XID,
-            DamageObject {
-                owner: ClientId(1),
-                drawable: ResourceId(WINDOW),
-                level: 3,
-                rects: Vec::new(),
-                pending_notify_fired: false,
-                last_reported_geometry: None,
-                list_pos: 0,
-                created: 0,
-            },
-        );
+        state
+            .damage_objects
+            .insert(DAMAGE_XID, non_empty_damage(1, WINDOW));
         let pending = SupersessionFixture::new(PRESENT_ID, WINDOW)
             .eff(Some(TARGET_MSC))
             .geometry(0, 0, 100, 100)
@@ -5998,3 +5966,18 @@ fn present_async_may_tear_bit_is_0x10() {
 
 #[path = "present_async_target.rs"]
 mod async_target;
+
+/// A NonEmpty damage object on `drawable`, owned by `owner`.
+fn non_empty_damage(owner: u32, drawable: u32) -> crate::server::DamageObject {
+    crate::server::DamageObject {
+        owner: ClientId(owner),
+        drawable: ResourceId(drawable),
+        level: 3,
+        rects: Vec::new(),
+        extents: None,
+        pending_notify_fired: false,
+        last_reported_geometry: None,
+        list_pos: 0,
+        created: 0,
+    }
+}

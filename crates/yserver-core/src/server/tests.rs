@@ -3196,6 +3196,7 @@ fn xid_occupied_covers_every_namespace() {
             drawable: ROOT_WINDOW,
             level: 0,
             rects: vec![],
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,

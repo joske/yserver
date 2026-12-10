@@ -111,6 +111,7 @@ fn damage_object(
         drawable,
         level,
         rects,
+        extents: None,
         pending_notify_fired,
         last_reported_geometry: None,
         list_pos,

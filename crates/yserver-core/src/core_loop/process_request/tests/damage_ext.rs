@@ -296,6 +296,7 @@ fn activate_redirect_on_mapped_window_emits_initial_damage() {
             drawable: ResourceId(WINDOW_XID),
             level: 3,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -598,6 +599,7 @@ fn map_window_emits_damage_on_window_extent() {
             drawable: ResourceId(WINDOW_XID),
             level: 0,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -707,6 +709,7 @@ fn map_window_seeds_damage_for_newly_viewable_descendant() {
             drawable: ResourceId(CHILD_XID),
             level: 0,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -826,6 +829,7 @@ fn map_window_does_not_rereport_held_nonempty_damage_for_newly_viewable_descenda
                 width: 200,
                 height: 80,
             }],
+            extents: None,
             pending_notify_fired: true,
             last_reported_geometry: Some(x11damage::Rectangle {
                 x: 20,
@@ -890,6 +894,7 @@ fn damage_subtract_flushes_coalesced_paint_before_consuming_damage() {
             drawable: ROOT_WINDOW,
             level: damage::report_level::NON_EMPTY,
             rects: rects.clone(),
+            extents: None,
             pending_notify_fired: true,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1082,8 +1087,9 @@ fn damage_subtract_with_no_repair_returns_old_damage_in_parts_and_clears() {
         DamageObject {
             owner: ClientId(1),
             drawable: ResourceId(0x100),
-            level: 0,
+            level: yserver_protocol::x11::damage::report_level::BOUNDING_BOX,
             rects: vec![damaged_rect],
+            extents: Some(damaged_rect),
             pending_notify_fired: true,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1121,6 +1127,10 @@ fn damage_subtract_with_no_repair_returns_old_damage_in_parts_and_clears() {
     assert!(
         !damage.pending_notify_fired,
         "Subtract is the cycle boundary — pending_notify_fired must reset"
+    );
+    assert_eq!(
+        damage.extents, None,
+        "Subtract drops the cached BoundingBox extents"
     );
 }
 
@@ -1177,6 +1187,7 @@ fn damage_subtract_parts_keeps_existing_region_owner() {
             drawable: ROOT_WINDOW,
             level: x11damage::report_level::RAW_RECTANGLES,
             rects: vec![damaged_rect],
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1265,6 +1276,7 @@ fn damage_subtract_with_no_repair_canonicalizes_parts_region() {
                     height: 10,
                 },
             ],
+            extents: None,
             pending_notify_fired: true,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1316,6 +1328,7 @@ fn damage_subtract_with_repair_returns_intersection_and_subtracts_from_damage() 
                 width: 100,
                 height: 100,
             }],
+            extents: None,
             pending_notify_fired: true,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1433,6 +1446,7 @@ fn damage_subtract_with_remaining_nonempty_damage_rereports_immediately() {
                 width: 100,
                 height: 100,
             }],
+            extents: None,
             pending_notify_fired: true,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1555,6 +1569,7 @@ fn configure_window_on_redirected_window_emits_damage_to_subscriber() {
             drawable: ResourceId(FRAME_XID),
             level: 3,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1705,6 +1720,7 @@ fn configure_window_on_inherited_redirect_emits_damage_to_subscriber() {
             drawable: ResourceId(CHILD_XID),
             level: 3,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1817,6 +1833,7 @@ fn configure_window_move_on_unmapped_redirected_window_emits_no_damage() {
             drawable: ResourceId(FLOATINGCON_XID),
             level: 3,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -1930,6 +1947,7 @@ fn configure_window_stack_only_on_redirected_window_does_not_emit_damage() {
             drawable: ResourceId(FRAME_XID),
             level: 3,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
@@ -2021,6 +2039,7 @@ fn a_bordered_childs_damage_reaches_the_parent_at_its_content_origin() {
             drawable: ResourceId(W),
             level: 0,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 0,
