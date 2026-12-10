@@ -1613,6 +1613,24 @@ rendercheck-yserver-hw timeout="900" tests="fill,dcoords,scoords,mcoords,tscoord
         kill -TERM $yserver_pid 2>/dev/null; wait $yserver_pid 2>/dev/null;\
         cat rendercheck-hw.log; exit $rc'
 
+# ============================== XIT ==============================
+
+# Build XIT first with tools/xit/build.sh. The filter is positional:
+# `just xit-yserver '*Grab*'`. Without a GPU, set
+# VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json.
+# Run xorg-integration-tests against headless yserver.
+xit-yserver filter="*":
+    cargo build --release --features xit --bin yserver --target-dir target/xit/cargo
+    YSERVER_BIN={{justfile_directory()}}/target/xit/cargo/release/yserver tools/xit/run.sh yserver '{{filter}}'
+
+# The same tests against the real Xorg (dummy + inputtest drivers): the oracle.
+xit-xorg filter="*":
+    tools/xit/run.sh xorg '{{filter}}'
+
+# Classify the newest yserver run against the newest Xorg run.
+xit-compare:
+    python3 tools/xit/compare.py
+
 # ============================== XTS ==============================
 
 # Run an xts5 scenario against yserver (KMS) inside virtme-ng.
