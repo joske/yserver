@@ -2545,64 +2545,44 @@ fn ready_crtc_completion_replies_unblocks_and_returns_reader_credit() {
 #[test]
 fn deferred_crtc_completion_checks_with_request_opcodes() {
     use crate::{
-        access::{AccessContext, AccessPolicy, Decision, EventBatch, EventSubject, RequestOpcodes},
-        backend::recording::RecordingBackend,
-        core_loop::process_request::{
-            RequestOutcome, process_request,
-            tests::{randr_crtc_config_body, screen_config_body},
+        access::{Decision, EventDescription, EventSubject, RequestOpcodes},
+        core_loop::process_request::tests::{
+            access_notify_support::{
+                NOTIFY_RECEIVER_DENIED as DENIED, NotifyFixture, expected_receive, receive_trace,
+            },
+            access_randr_notify::select_randr,
+            extensions::ExtensionHook,
+            randr_crtc_config_body, screen_config_body,
         },
         resources::ROOT_WINDOW,
     };
-    use std::{
-        io::Read,
-        os::unix::net::UnixStream,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
-    use yserver_protocol::x11::{ClientId, RequestHeader, SequenceNumber, randr as rr};
+    use yserver_protocol::x11::{RequestHeader, SequenceNumber, randr as rr};
 
-    struct DenyReceive {
-        request: RequestOpcodes,
-        calls: Arc<AtomicUsize>,
-    }
-    impl AccessPolicy for DenyReceive {
-        fn receive(
-            &self,
-            ctx: &AccessContext<'_>,
-            _: ClientId,
-            subject: EventSubject,
-            _: &EventBatch<'_>,
-        ) -> Decision {
-            assert_eq!(ctx.request(), Some(self.request));
-            assert_eq!(subject, EventSubject::Window(ROOT_WINDOW));
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Decision::Deny(crate::access::ACCESS)
-        }
-    }
-
-    // Mutations: omit checks or request scope, hard-code minor 21, fail restoration, or fail/skip the denied request reply.
+    // Mutations: omit scope, hard-code minor 21, skip restoration, allow a denied CRTC/Output copy, or omit/fail the reply.
+    let events = [
+        EventDescription::extension(89, crate::nested::RANDR_MAJOR_OPCODE, 0),
+        EventDescription::extension(90, crate::nested::RANDR_MAJOR_OPCODE, 1),
+    ];
     for minor in [rr::RR_SET_CRTC_CONFIG, rr::RR_SET_SCREEN_CONFIG] {
-        let client = ClientId(57);
-        let (writer, mut peer) = UnixStream::pair().unwrap();
-        let mut state = ServerState::new();
-        state
-            .clients
-            .insert(client.0, unix_client(writer, client.0, 0));
-        state.randr_select_masks.insert(
-            (client.0, ROOT_WINDOW),
+        let mut f = NotifyFixture::new();
+        let client = DENIED;
+        select_randr(
+            &mut f,
+            client,
+            ROOT_WINDOW,
             rr::NOTIFY_MASK_SCREEN_CHANGE
                 | rr::NOTIFY_MASK_CRTC_CHANGE
                 | rr::NOTIFY_MASK_OUTPUT_CHANGE,
         );
+        let calls = f.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(crate::access::ACCESS)
+            } else {
+                Decision::Allow
+            }
+        });
         let request = RequestOpcodes { major: 128, minor };
-        let calls = Arc::new(AtomicUsize::new(0));
-        state.install_access_policy(Arc::new(DenyReceive {
-            request,
-            calls: Arc::clone(&calls),
-        }));
-        let output = state.randr.outputs[0].clone();
+        let output = f.state.randr.outputs[0].clone();
         let body = if minor == rr::RR_SET_CRTC_CONFIG {
             let mut body = randr_crtc_config_body(
                 output.crtc_id,
@@ -2611,14 +2591,14 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
                 output.mode_id,
                 &[output.output_id],
             );
-            body[8..12].copy_from_slice(&state.randr.config_timestamp.to_le_bytes());
+            body[8..12].copy_from_slice(&f.state.randr.config_timestamp.to_le_bytes());
             body[20..22].copy_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
             body
         } else {
             screen_config_body(
-                state.randr.config_timestamp,
-                state.randr.timestamp.saturating_add(1),
-                state.randr_view().rr10_current_size_id(),
+                f.state.randr.config_timestamp,
+                f.state.randr.timestamp.saturating_add(1),
+                f.state.randr_view().rr10_current_size_id(),
                 crate::randr::RR_ROTATE_180,
                 None,
             )
@@ -2630,19 +2610,11 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
             length_units: 1 + u32::try_from(body.len() / 4).unwrap(),
         };
         let token = CrtcConfigToken(u64::from(minor) + 900);
-        let mut backend = RecordingBackend::new();
-        backend.pending_crtc_config = Some(token);
-        let outcome = process_request(
-            &mut state,
-            &mut backend,
-            client,
-            sequence,
-            header,
-            &body,
-            None,
-        )
-        .unwrap();
-        let RequestOutcome::PendingCrtcConfig(continuation) = outcome else {
+        f.backend.pending_crtc_config = Some(token);
+        let outcome = f.request(client, sequence, header, &body).unwrap();
+        let crate::core_loop::process_request::RequestOutcome::PendingCrtcConfig(continuation) =
+            outcome
+        else {
             panic!("minor {minor} request did not park: {outcome:?}");
         };
         let mut pending = PendingBackendRequests::default();
@@ -2654,26 +2626,37 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
                 request_wire_bytes: 4 + body.len(),
             })
             .unwrap();
-        backend.ready_crtc_configs.push(token);
-        backend.crtc_config_results.insert(token, Ok(true));
+        f.backend.ready_crtc_configs.push(token);
+        f.backend.crtc_config_results.insert(token, Ok(true));
         drain_ready_crtc_configs(
-            &mut state,
-            &mut backend,
+            &mut f.state,
+            &mut f.backend,
             &mut pending,
             &mut XiConfigLane::default(),
             &mut ResetTrigger::new(ResetPolicy::NoReset),
         );
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-        assert_eq!(state.randr.outputs[0].rotation, crate::randr::RR_ROTATE_180);
-        assert_eq!(state.receive_request, None);
-        let mut reply = [0; 32];
-        peer.read_exact(&mut reply).unwrap();
-        assert_eq!((reply[0], reply[1]), (1, 0), "successful config reply");
-        peer.set_nonblocking(true).unwrap();
         assert_eq!(
-            peer.read(&mut [0]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "Mutation: topology writes must honor denied Receive copies"
+            f.state.randr.outputs[0].rotation,
+            crate::randr::RR_ROTATE_180
+        );
+        assert_eq!(f.state.receive_request, None);
+        let stream = f.drain(client);
+        assert_eq!(
+            stream.len(),
+            32,
+            "denied topology copies leave only the completion reply"
+        );
+        assert_eq!((stream[0], stream[1]), (1, 0), "successful config reply");
+        assert_eq!(
+            receive_trace("deferred topology", "policy", &calls.lock().unwrap()),
+            [events[0], events[1], events[1]].map(|event| {
+                expected_receive(
+                    client,
+                    Some(request),
+                    EventSubject::Window(ROOT_WINDOW),
+                    event,
+                )
+            })
         );
     }
 }

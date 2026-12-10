@@ -32,7 +32,7 @@ fn dispatch(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, b
     f.dispatch(client, sequence, 128, minor, body);
 }
 
-fn select_randr(f: &mut NotifyFixture, client: ClientId, window: ResourceId, mask: u16) {
+pub(crate) fn select_randr(f: &mut NotifyFixture, client: ClientId, window: ResourceId, mask: u16) {
     let body = words(&[window.0, u32::from(mask)]);
     dispatch(f, client, 1, rr::RR_SELECT_INPUT, &body);
 }
@@ -222,9 +222,5 @@ fn topology_checks_each_dirty_crtc_and_output() {
     assert_eq!(
         receive_trace("dirty entries", "policy", &calls.lock().unwrap()),
         [SCREEN, NOTIFY, NOTIFY, NOTIFY, NOTIFY].map(hotplug_receive)
-    );
-    assert!(
-        f.drain(DENIED).is_empty(),
-        "denied dirty CRTC and Output copies are not written"
     );
 }
