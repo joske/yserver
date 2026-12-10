@@ -2,7 +2,7 @@
 //! inputtest sockets, driven like XIT's `DriverConnection`, observed by a
 //! raw X client. `SYNC_FINISHED` must mean the events are already on the
 //! client's socket, also under a frozen grab, where it must not wait for
-//! the thaw.
+//! the thaw. A config it cannot read fails before the display socket.
 //!
 //! Marked `#[ignore]` because `--headless` needs a Vulkan ICD (lavapipe
 //! suffices): `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json cargo test
@@ -379,4 +379,38 @@ fn inputtest_events_reach_clients_before_sync_finished() {
         ),
         "{log}"
     );
+}
+
+#[test]
+#[ignore = "needs live Vulkan ICD"]
+fn unreadable_config_fails_before_the_display_socket() {
+    const DISPLAY: u32 = 196;
+    let socket = PathBuf::from(format!("/tmp/.X11-unix/X{DISPLAY}"));
+    assert!(!socket.exists(), "{} already exists", socket.display());
+    let dir = PathBuf::from(format!("/tmp/yxit-missing-{}", std::process::id()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yserver"))
+        .args(["--headless", &format!(":{DISPLAY}"), "-config"])
+        .arg(dir.join("missing.conf"))
+        .args(["-noreset"])
+        .spawn()
+        .expect("start yserver");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("yserver kept running without its config");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let left_behind = socket.exists();
+    if left_behind {
+        // Ours: it did not exist before this server started.
+        let _ = std::fs::remove_file(&socket);
+    }
+    assert!(!status.success(), "{status}");
+    assert!(!left_behind, "{} left behind", socket.display());
 }

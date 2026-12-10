@@ -30,13 +30,13 @@ impl Drop for InputTestSources {
     }
 }
 
-/// Read `config_path`, announce each supported device to the core and
-/// serve its socket on a thread of its own.
+/// Read `config_path` and log each device it refuses. Called before the
+/// display socket is bound, so a bad `-config` leaves nothing behind.
 ///
 /// # Errors
 ///
 /// The config cannot be read.
-pub fn start(config_path: &std::path::Path, sender: &CoreSender) -> io::Result<InputTestSources> {
+pub fn load(config_path: &std::path::Path) -> io::Result<config::Config> {
     let text = fs::read_to_string(config_path).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -51,6 +51,16 @@ pub fn start(config_path: &std::path::Path, sender: &CoreSender) -> io::Result<I
             refused.reason
         );
     }
+    Ok(config)
+}
+
+/// Announce each supported device of `config` to the core and serve its
+/// socket on a thread of its own.
+///
+/// # Errors
+///
+/// The core channel is gone, or a thread cannot be spawned.
+pub fn start(config: config::Config, sender: &CoreSender) -> io::Result<InputTestSources> {
     let mut sources = InputTestSources::default();
     for (index, spec) in (FIRST_SOURCE..).zip(config.devices) {
         let source_id = InputSourceId(index);
