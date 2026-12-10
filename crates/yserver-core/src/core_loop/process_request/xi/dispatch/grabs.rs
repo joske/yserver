@@ -201,19 +201,16 @@ pub(super) fn handle_xi_grab_device(
             // window first, then re-grab the visible popup — without
             // the Leave on the shadow window GTK3's menu-tracking
             // never engages on the visible popup.
-            let prev_pointer_grab_window: Option<ResourceId> = if is_keyboard {
+            let prev_pointer_grab: Option<crate::server::ActivePointerGrab> = if is_keyboard {
                 None
             } else if is_master {
-                state
-                    .active_pointer_grab
-                    .filter(|g| g.owner == client_id)
-                    .map(|g| g.grab_window)
+                state.active_pointer_grab.filter(|g| g.owner == client_id)
             } else {
                 state
                     .xi2_pointer_grabs
                     .get(&deviceid)
                     .filter(|g| g.owner == client_id)
-                    .map(|g| g.grab_window)
+                    .copied()
             };
             let prev_keyboard_grab_window: Option<ResourceId> = if is_keyboard && is_master {
                 state
@@ -300,9 +297,10 @@ pub(super) fn handle_xi_grab_device(
                 client_id.0, sequence.0, grab_window, deviceid, cursor
             );
             // Master-pointer grabs send their NotifyGrab chain to window
-            // selectors (core + XI2), as Xorg does. Slave-pointer and
-            // keyboard grabs still synthesize their XI2 notifications
-            // directly to the grab owner; Xorg's keyboard-grab FocusIn
+            // selectors (core + XI2), as Xorg does; slave-pointer grabs
+            // send theirs in XI2 form only. Keyboard grabs still
+            // synthesize their XI2 notifications directly to the grab
+            // owner; Xorg's keyboard-grab FocusIn
             // goes through the selected window path
             // (`dix/enterleave.c:817`). Without these GTK3 popup state
             // machines never engage their hover/click tracking — the
@@ -313,11 +311,20 @@ pub(super) fn handle_xi_grab_device(
             // detail=Nonlinear)` on the new grab window; keyboard
             // grabs additionally get `XI_FocusIn(mode=Grab,
             // detail=Nonlinear)`. NotifyGrab = 1, NotifyNonlinear = 3.
-            let pointer_xy = backend
-                .query_pointer(origin)
-                .ok()
-                .map(|p| (p.win_x, p.win_y))
-                .unwrap_or((0, 0));
+            // A slave's chain starts at its own sprite (`oldWin`,
+            // `dix/events.c:1617-1618`): an already-floating slave's saved
+            // position. A slave attached until now was just floated at the
+            // master's position, which is where Xorg's `oldWin` (taken
+            // before `DetachFromMaster`) sits too.
+            let pointer_xy = (!is_keyboard && !is_master)
+                .then(|| floating_sprite_root(state, deviceid))
+                .flatten()
+                .unwrap_or_else(|| {
+                    backend
+                        .query_pointer(origin)
+                        .ok()
+                        .map_or((0, 0), |p| (p.win_x, p.win_y))
+                });
             let (root_x, root_y) = pointer_xy;
             let server_time = state.timestamp_now();
             // Emit one XI2 crossing (Enter/Leave/FocusIn/FocusOut) on a
@@ -400,34 +407,47 @@ pub(super) fn handle_xi_grab_device(
                 // window, which desynced cinnamon's XEmbed-systray
                 // click-forward whenever muffin grabbed its own
                 // full-screen stage (pamac tray unclickable, 2026-06-22).
-                let from = prev_pointer_grab_window.unwrap_or_else(|| {
-                    state
-                        .root_pointer_target_at(root_x, root_y)
-                        .map_or(ResourceId(grab_window), |h| h.0)
-                });
+                let from = prev_pointer_grab.map_or_else(
+                    || {
+                        state
+                            .root_pointer_target_at(root_x, root_y)
+                            .map_or(ResourceId(grab_window), |h| h.0)
+                    },
+                    |g| g.grab_window,
+                );
+                // Xorg runs this before installing the grab, so a fresh
+                // grab's chain goes to window selectors and a re-grab's
+                // through the replaced grab. A slave (floated first,
+                // `dix/events.c:1621-1624`) gets XI2 events only, as itself.
                 if is_master {
-                    // Xorg runs this before installing the grab, so the
-                    // chain goes to window selectors (core + XI2), not
-                    // to the grab owner.
-                    crate::core_loop::process_request::emit_core_pointer_grab_chain(
+                    crate::core_loop::process_request::emit_pointer_grab_chain_under(
                         state,
                         from,
                         ResourceId(grab_window),
                         1, // NotifyGrab
+                        prev_pointer_grab,
                     );
                 } else {
-                    let chain = crate::crossings::implicit_grab_crossings(
+                    let chain = crate::crossings::normal_mode_crossings(
                         state,
                         from,
                         ResourceId(grab_window),
                     );
-                    for e in chain {
-                        let evtype: u16 = match e.kind {
-                            crate::crossings::CrossingKind::Enter => 7,
-                            crate::crossings::CrossingKind::Leave => 8,
-                        };
-                        emit_xi_crossing(state, evtype, e.window, e.detail);
-                    }
+                    // The slave floats by now (Xorg `DetachFromMaster` before
+                    // `DoEnterLeaveEvents`), so it has no paired keyboard.
+                    let paired_keyboard = state
+                        .xi_devices
+                        .device(deviceid)
+                        .is_some_and(|d| d.attached_master.is_some());
+                    crate::core_loop::process_request::emit_xi2_pointer_grab_chain(
+                        state,
+                        &chain,
+                        deviceid,
+                        1, // NotifyGrab
+                        prev_pointer_grab,
+                        (root_x, root_y),
+                        paired_keyboard,
+                    );
                 }
             }
         } // end: mutate grab state + emit crossings only when granted
@@ -496,9 +516,9 @@ pub(super) fn handle_xi_ungrab_device(
 }
 
 /// Deactivate `owner`'s XI2 grab on `deviceid`, if it holds one, and send the
-/// `NotifyUngrab` events: the master pointer's chain to window selectors,
-/// slave-pointer and keyboard events to the owner. XIUngrabDevice and
-/// window destroy.
+/// `NotifyUngrab` events: a pointer's chain to window selectors (XI2 only
+/// for a slave), keyboard events to the owner. XIUngrabDevice and window
+/// destroy.
 pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
     state: &mut ServerState,
     backend: &mut dyn Backend,
@@ -509,8 +529,8 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
     is_master: bool,
 ) {
     // Capture grab_window BEFORE clearing: the `NotifyUngrab` events below
-    // need it. The master pointer's chain goes to window selectors; slave
-    // and keyboard grabs still send theirs directly to the owner. Xorg's
+    // need it. Pointer chains go to window selectors; keyboard grabs
+    // still send theirs directly to the owner. Xorg's
     // keyboard focus events go through window selections
     // (`dix/enterleave.c:817`).
     let grab_window_for_event: Option<ResourceId> = if is_keyboard && is_master {
@@ -541,6 +561,12 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
             .xi_devices
             .device(deviceid)
             .is_some_and(|d| d.attached_master.is_none());
+    // Xorg ends a slave's ungrab chain at its own sprite
+    // (`dix/events.c:1712-1713`), still floating there; read it before the
+    // reattach below drops it.
+    let slave_sprite_root = (!is_keyboard && !is_master)
+        .then(|| floating_sprite_root(state, deviceid))
+        .flatten();
     let implicit_slave_pointer_grab = !is_keyboard
         && !is_master
         && state
@@ -575,11 +601,12 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
         }
     }
     if let Some(grab_window) = grab_window_for_event {
-        let pointer_xy = backend
-            .query_pointer(origin)
-            .ok()
-            .map(|p| (p.win_x, p.win_y))
-            .unwrap_or((0, 0));
+        let pointer_xy = slave_sprite_root.unwrap_or_else(|| {
+            backend
+                .query_pointer(origin)
+                .ok()
+                .map_or((0, 0), |p| (p.win_x, p.win_y))
+        });
         let (root_x, root_y) = pointer_xy;
         let server_time = state.timestamp_now();
         let emit_xi_crossing =
@@ -640,9 +667,10 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
             let to = state
                 .root_pointer_target_at(root_x, root_y)
                 .map_or(grab_window, |h| h.0);
+            // The grab is already cleared, as in Xorg: the chain goes to
+            // window selectors. Implicit slave grabs too: XIUngrabDevice
+            // runs the same `DeactivatePointerGrab`.
             if is_master {
-                // The grab is already cleared, as in Xorg: the chain goes
-                // to window selectors (core + XI2).
                 crate::core_loop::process_request::emit_core_pointer_grab_chain(
                     state,
                     grab_window,
@@ -650,17 +678,28 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
                     2, // NotifyUngrab
                 );
             } else {
-                let chain = crate::crossings::implicit_grab_crossings(state, grab_window, to);
-                for e in chain {
-                    let evtype: u16 = match e.kind {
-                        crate::crossings::CrossingKind::Enter => 7,
-                        crate::crossings::CrossingKind::Leave => 8,
-                    };
-                    emit_xi_crossing(state, evtype, e.window, e.detail);
-                }
+                let chain = crate::crossings::normal_mode_crossings(state, grab_window, to);
+                crate::core_loop::process_request::emit_xi2_pointer_grab_chain(
+                    state,
+                    &chain,
+                    deviceid,
+                    2, // NotifyUngrab
+                    None,
+                    (root_x, root_y),
+                    !pointer_was_floating,
+                );
             }
         }
     }
+}
+
+/// A floating slave pointer's own sprite position, rounded to root
+/// coordinates. `None` for an attached device, which shares the master's.
+fn floating_sprite_root(state: &ServerState, deviceid: u16) -> Option<(i16, i16)> {
+    state
+        .floating_pointer_positions
+        .get(&deviceid)
+        .map(|&(x, y)| (x.round() as i16, y.round() as i16))
 }
 
 #[allow(clippy::needless_return)]

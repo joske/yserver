@@ -4,7 +4,7 @@ use crate::{
     },
     backend::Backend,
     core_loop::{
-        fanout::{emit_window_event_to_state_with_receive, fanout_event_to_clients_with_receive},
+        fanout::fanout_event_to_clients_with_receive,
         key_fanout::replay_frozen_key_to_focus,
         pointer_fanout::{PointerReplay, replay_frozen_pointer_event_to_state},
         process_request::{
@@ -907,10 +907,7 @@ pub(super) fn handle_grab_pointer(
         } else if frozen_by_other {
             status = 4; // GrabFrozen
         } else {
-            let prev_grab_window = state
-                .active_pointer_grab
-                .filter(|g| g.owner == client_id)
-                .map(|g| g.grab_window);
+            let prev_grab = state.active_pointer_grab.filter(|g| g.owner == client_id);
             state.set_pointer_grab(crate::server::ActivePointerGrab {
                 owner: client_id,
                 grab_window,
@@ -939,10 +936,13 @@ pub(super) fn handle_grab_pointer(
             // Xorg ActivatePointerGrab: DoEnterLeaveEvents(oldWin →
             // grab window, NotifyGrab), where oldWin is the prior
             // grab's window when re-grabbing, else the pointer window.
-            // marco's title-bar popup and GTK3 menus key off these.
-            let from_win = prev_grab_window
-                .unwrap_or_else(|| crate::core_loop::key_fanout::deepest_window_at_pointer(state));
-            emit_core_pointer_grab_chain(state, from_win, grab_window, 1);
+            // marco's title-bar popup and GTK3 menus key off these. A
+            // re-grab's chain goes through the replaced grab.
+            let from_win = prev_grab.map_or_else(
+                || crate::core_loop::key_fanout::deepest_window_at_pointer(state),
+                |g| g.grab_window,
+            );
+            emit_pointer_grab_chain_under(state, from_win, grab_window, 1, prev_grab);
             // ConfineCursorToWindow: record the confinement and pull
             // the pointer inside the confine window if it is outside.
             state.pointer_confine_to = confine_to;
@@ -1124,16 +1124,29 @@ pub(crate) fn confine_pointer_now(state: &mut ServerState, backend: &mut dyn Bac
 
 /// Full Enter/Leave chain for pointer-grab activation/deactivation —
 /// Xorg `ActivatePointerGrab`/`DeactivatePointerGrab` →
-/// `DoEnterLeaveEvents(sprite.win ↔ grab window, NotifyGrab/Ungrab)`.
-/// Events flow through yserver's per-window subscriber fanout (EnterWindow
-/// 0x10 / LeaveWindow 0x20), then the same chain in XI2 form
-/// (`DeviceEnterLeaveEvents`), from the master pointer. Xorg can retain the
-/// old grab and write directly to its client during this transition.
+/// `DoEnterLeaveEvents(sprite.win ↔ grab window, NotifyGrab/Ungrab)`, with
+/// no grab installed: core events to the window's selectors, then the same
+/// chain in XI2 form (`DeviceEnterLeaveEvents`) from the master pointer.
 pub(crate) fn emit_core_pointer_grab_chain(
     state: &mut ServerState,
     from_win: ResourceId,
     to_win: ResourceId,
     mode: u8,
+) {
+    emit_pointer_grab_chain_under(state, from_win, to_win, mode, None);
+}
+
+/// [`emit_core_pointer_grab_chain`] while `old_grab` is still installed.
+/// A re-grab runs `DoEnterLeaveEvents` before replacing the grab
+/// (`dix/events.c:1634-1640`), so `CoreEnterLeaveEvent` and
+/// `DeviceEnterLeaveEvent` (`dix/events.c:4748-4753,4866-4877`) deliver
+/// only to the old grab's client, through the old grab's masks.
+pub(crate) fn emit_pointer_grab_chain_under(
+    state: &mut ServerState,
+    from_win: ResourceId,
+    to_win: ResourceId,
+    mode: u8,
+    old_grab: Option<crate::server::ActivePointerGrab>,
 ) {
     if from_win == to_win {
         return;
@@ -1146,6 +1159,12 @@ pub(crate) fn emit_core_pointer_grab_chain(
             crate::crossings::CrossingKind::Enter => (0x10u32, true),
             crate::crossings::CrossingKind::Leave => (0x20u32, false),
         };
+        let targets = crate::core_loop::pointer_fanout::core_crossing_targets_under(
+            state, e.window, mask, old_grab,
+        );
+        if targets.is_empty() {
+            continue;
+        }
         let event_type = if enter { 7 } else { 8 };
         let description = EventDescription::core(event_type);
         let events = EventBatch::new(std::slice::from_ref(&description));
@@ -1153,10 +1172,10 @@ pub(crate) fn emit_core_pointer_grab_chain(
         let event_x = i16::try_from(i32::from(root_x) - ox).unwrap_or(i16::MAX);
         let event_y = i16::try_from(i32::from(root_y) - oy).unwrap_or(i16::MAX);
         let focus = state.crossing_has_focus(e.window);
-        let _dropped = emit_window_event_to_state_with_receive(
+        let _dropped = fanout_event_to_clients_with_receive(
             state,
-            e.window,
-            mask,
+            &targets,
+            crate::access::EventSubject::Window(e.window),
             &events,
             |buf, seq, order| {
                 let crossing = yserver_protocol::x11::CrossingEvent {
@@ -1182,22 +1201,57 @@ pub(crate) fn emit_core_pointer_grab_chain(
             },
         );
     }
+    emit_xi2_pointer_grab_chain(
+        state,
+        &chain,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        mode,
+        old_grab,
+        (root_x, root_y),
+        true, // the master pointer pairs with the master keyboard
+    );
+}
+
+/// The XI2 half of a pointer-grab chain for `deviceid` — Xorg
+/// `DeviceEnterLeaveEvents` (`dix/enterleave.c:556-593`), deviceid and
+/// sourceid both the grabbed device. `old_grab` is that device's grab still
+/// installed while the chain runs (a re-grab), else `None`. A slave gets no
+/// core events: `CoreEnterLeaveEvents` returns for non-masters
+/// (`dix/enterleave.c:540-541`).
+pub(crate) fn emit_xi2_pointer_grab_chain(
+    state: &mut ServerState,
+    chain: &[crate::crossings::CrossingEvent],
+    deviceid: u16,
+    mode: u8,
+    old_grab: Option<crate::server::ActivePointerGrab>,
+    (root_x, root_y): (i16, i16),
+    paired_keyboard: bool,
+) {
+    let server_time = state.timestamp_now();
     for e in chain {
         let evtype: u16 = match e.kind {
             crate::crossings::CrossingKind::Enter => 7,
             crate::crossings::CrossingKind::Leave => 8,
         };
-        // yserver fans this chain out to each window's selectors.
-        let targets =
-            crate::core_loop::pointer_fanout::xi2_master_selectors(state, e.window, evtype);
+        let targets = crate::core_loop::pointer_fanout::xi2_grab_chain_targets(
+            state, e.window, evtype, deviceid, old_grab,
+        );
         if targets.is_empty() {
             continue;
         }
         let (ox, oy) = state.resources.window_absolute_position(e.window);
         let event_x = i16::try_from(i32::from(root_x) - ox).unwrap_or(i16::MAX);
         let event_y = i16::try_from(i32::from(root_y) - oy).unwrap_or(i16::MAX);
-        let focus = state.crossing_has_focus(e.window);
-        let mods = crate::core_loop::xkb_layout::xi2_mods_now(state);
+        // A floating device has no paired keyboard: zero mods and no focus
+        // (Xorg `DeviceEnterLeaveEvent`, `dix/events.c:4846-4859`).
+        let (mods, focus) = if paired_keyboard {
+            (
+                crate::core_loop::xkb_layout::xi2_mods_now(state),
+                state.crossing_has_focus(e.window),
+            )
+        } else {
+            (x11::Xi2Mods::default(), false)
+        };
         let description = crate::xinput::xi2_event_description(evtype);
         let events = EventBatch::new(std::slice::from_ref(&description));
         let _dropped = fanout_event_to_clients_with_receive(
@@ -1212,7 +1266,7 @@ pub(crate) fn emit_core_pointer_grab_chain(
                     seq,
                     XI2_MAJOR_OPCODE,
                     evtype,
-                    2,
+                    deviceid,
                     server_time,
                     ROOT_WINDOW,
                     e.window,
@@ -1223,7 +1277,7 @@ pub(crate) fn emit_core_pointer_grab_chain(
                     mods,
                     mode,
                     e.detail,
-                    2,
+                    deviceid,
                     focus,
                 );
             },
