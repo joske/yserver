@@ -11,6 +11,11 @@ fi
 branch=$(git -C "$src" rev-parse --abbrev-ref HEAD)
 [ "$branch" = yserver ] || echo "xit: warning: $src is on $branch, not yserver" >&2
 mkdir -p "$out/log"
+configured=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["directories"]["source"])' "$out/build/meson-info/meson-info.json" 2>/dev/null || true)
+if [ -f "$out/build/build.ninja" ] && [ -n "$configured" ] && [ "$(realpath "$configured")" != "$(realpath "$src")" ]; then
+    echo "xit: $out/build was configured for $configured, not $src; remove it to switch" >&2
+    exit 1
+fi
 if [ -f "$out/build/build.ninja" ]; then
     meson configure "$out/build" -Dlogpath="$out/log"
 else

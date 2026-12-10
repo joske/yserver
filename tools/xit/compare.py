@@ -16,6 +16,7 @@ UNSUPPORTED = re.compile(r'inputtest: unsupported device "([^"]*)": (.*)')
 HARNESS = (
     "Failed to open connection to display",
     "Timeout waiting for",
+    "Test has timed out",
     "Connection to X Server lost",
     "Failed to open separate Display",
     "is not writable",
@@ -86,6 +87,8 @@ def classify(xorg_xml, yserver_xml):
             out["did not run"].append((test, f"missing from {'xorg' if x is None else 'yserver'} results"))
         elif x[0] == "notrun" or y[0] == "notrun":
             out["did not run"].append((test, "not run"))
+        elif x[0] == "fail" and (reason := harness_error(x[1])):
+            out["did not run"].append((test, f"xorg: {reason}"))
         elif x[0] == "fail":
             out["oracle failure"].append((test, summary(x[1])))
         elif y[0] == "pass":

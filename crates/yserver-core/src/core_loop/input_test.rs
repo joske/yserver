@@ -40,7 +40,11 @@ impl PendingSyncs {
     }
 
     /// Write out buffered client output, then answer every sync. Called
-    /// after the iteration's output has settled.
+    /// after the iteration's output has settled. When a client's socket is
+    /// full, the answer goes out while some of its events are still
+    /// buffered: XIT's test process waits for the answer before it reads,
+    /// so waiting for the buffer to drain would deadlock. That client
+    /// already has bytes to read, and the rest follow on the writable path.
     pub fn answer(&mut self, state: &mut ServerState) {
         if self.0.is_empty() {
             return;
