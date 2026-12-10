@@ -283,12 +283,38 @@ fn grab_reply_status(bytes: &[u8]) -> u8 {
 }
 
 fn grab_xi1_device(f: &mut Fixture, client: u32, window: u32, device: u8) -> u8 {
-    let mut body = Vec::with_capacity(16);
+    grab_xi1_device_for(f, client, window, device, 0, false, false)
+}
+
+/// XI1 `GrabDevice` asking for the button and motion classes in `mask`;
+/// `sync` makes this device's mode synchronous.
+fn grab_xi1_device_for(
+    f: &mut Fixture,
+    client: u32,
+    window: u32,
+    device: u8,
+    mask: u32,
+    owner_events: bool,
+    sync: bool,
+) -> u8 {
+    let classes: Vec<u32> = [
+        crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+        crate::xinput::XI_DEVICE_BUTTON_RELEASE_OFFSET,
+        crate::xinput::XI_DEVICE_MOTION_NOTIFY_OFFSET,
+    ]
+    .into_iter()
+    .filter(|offset| mask & (1 << offset) != 0)
+    .map(|offset| (u32::from(device) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset))
+    .collect();
+    let mut body = Vec::with_capacity(16 + classes.len() * 4);
     body.extend_from_slice(&window.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
-    body.extend_from_slice(&0u16.to_le_bytes()); // no event classes
-    body.extend_from_slice(&[1, 1, 0, device]); // async modes, owner_events=false
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[u8::from(!sync), 1, u8::from(owner_events), device]);
     body.extend_from_slice(&[0; 2]);
+    for class in &classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
     dispatch(f, client, XI2_OPCODE, XI1_GRAB_DEVICE, &body);
     let peer = if client == CLIENT_A {
         &mut f.client_a
@@ -1875,6 +1901,98 @@ fn xi1_grab_device_over_xi2_implicit_is_already_grabbed() {
     );
     assert!(read_packets(&mut f.client_b).is_empty());
     assert_end_state(&f);
+}
+
+/// An XI1 grab delivers only the event classes it asked for, and a re-grab
+/// replaces them (Xorg `grab->eventMask`, `dix/events.c:4368-4372`):
+/// xorg-integration-tests `PointerSingleGrabTypeTest.OverwriteGrab/1`.
+#[test]
+fn xi1_grab_delivers_only_its_classes() {
+    let mut f = fixture();
+    let origin = InputOrigin::XTest(XI_XTEST);
+    let device = XI_XTEST as u8;
+
+    assert_eq!(
+        grab_xi1_device_for(&mut f, CLIENT_A, W, device, XI1_MOTION, false, false),
+        0
+    );
+    move_to_out(&mut f, origin);
+    assert_eq!(read_packets(&mut f.client_a), vec![xi1(6, XI_XTEST, W)]);
+
+    assert_eq!(
+        grab_xi1_device_for(&mut f, CLIENT_A, W, device, 0, false, false),
+        0
+    );
+    final_motion(&mut f, origin);
+    assert!(
+        read_packets(&mut f.client_a).is_empty(),
+        "the re-grab selects nothing"
+    );
+}
+
+/// With owner_events, an event the owner selected on its natural window is
+/// delivered there whatever the grab's classes; only the grab-window copy
+/// goes through them (Xorg `DeliverGrabbedEvent`).
+#[test]
+fn xi1_owner_events_natural_delivery_ignores_the_grab_classes() {
+    let mut f = fixture();
+    let origin = InputOrigin::XTest(XI_XTEST);
+    let device = XI_XTEST as u8;
+    select_xi1(&mut f, CLIENT_A, OUT, device, XI1_MOTION);
+
+    assert_eq!(
+        grab_xi1_device_for(&mut f, CLIENT_A, W, device, 0, true, false),
+        0
+    );
+    move_to_out(&mut f, origin);
+    assert_eq!(read_packets(&mut f.client_a), vec![xi1(6, XI_XTEST, OUT)]);
+}
+
+/// Xorg re-freezes a `SyncThisDevice` grab only after a delivery
+/// (`dix/events.c:4467`): a press outside the grab's classes is not
+/// delivered and leaves the device armed, the next selected one freezes it.
+#[test]
+fn xi1_freeze_next_event_waits_for_a_delivered_event() {
+    const XI1_ALLOW_DEVICE_EVENTS: u8 = 19;
+    const SYNC_THIS_DEVICE: u8 = 1;
+    let mut f = fixture();
+    let origin = InputOrigin::XTest(XI_XTEST);
+    let device = XI_XTEST as u8;
+    let sync_state = |f: &Fixture| f.state.xi1_frozen.get(&XI_XTEST).map(|s| s.state);
+    let allow_sync = |f: &mut Fixture| {
+        let mut body = vec![0; 4]; // CurrentTime
+        body.extend_from_slice(&[SYNC_THIS_DEVICE, device, 0, 0]);
+        dispatch(f, CLIENT_A, XI2_OPCODE, XI1_ALLOW_DEVICE_EVENTS, &body);
+    };
+
+    assert_eq!(
+        grab_xi1_device_for(&mut f, CLIENT_A, W, device, XI1_MOTION, false, true),
+        0
+    );
+    allow_sync(&mut f);
+    assert_eq!(
+        sync_state(&f),
+        Some(crate::server::Xi1SyncState::FreezeNextEvent)
+    );
+    press_over_d(&mut f, origin, 1);
+    assert!(read_packets(&mut f.client_a).is_empty());
+    assert_eq!(
+        sync_state(&f),
+        Some(crate::server::Xi1SyncState::FreezeNextEvent),
+        "an undelivered press keeps the device armed"
+    );
+
+    assert_eq!(
+        grab_xi1_device_for(&mut f, CLIENT_A, W, device, XI1_RELEASE, false, true),
+        0
+    );
+    allow_sync(&mut f);
+    release(&mut f, origin, 1);
+    assert_eq!(read_packets(&mut f.client_a), vec![xi1(5, XI_XTEST, W)]);
+    assert_eq!(
+        sync_state(&f),
+        Some(crate::server::Xi1SyncState::FrozenWithEvent)
+    );
 }
 
 #[test]

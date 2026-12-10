@@ -409,6 +409,9 @@ pub struct Xi1PassiveGrab {
     pub other_mode: u8,
     /// true: key grab; false: button grab
     pub is_key: bool,
+    /// The mask of the grabbed device's event classes in the request
+    /// (Xorg `CreateMaskFromList`, `tmp[grabbed_device]`).
+    pub event_mask: u32,
 }
 
 /// XI 1.x active device grab (GrabDevice, or an activated passive
@@ -423,7 +426,10 @@ pub struct Xi1ActiveGrab {
     pub other_mode: u8,
     /// True when a DeviceButtonPress selection created the grab implicitly.
     pub implicit: bool,
-    /// Union of the grab window's XI1 event classes at implicit activation.
+    /// The mask the grab-window copy of an event is filtered through: the
+    /// grab window's XI1 classes at implicit activation (Xorg `deviceMask`),
+    /// otherwise the grab request's classes (`eventMask`,
+    /// `dix/events.c:4368-4372`).
     pub device_mask: u32,
     /// Some(detail) when activated from a passive key/button grab —
     /// auto-released when that detail is released.

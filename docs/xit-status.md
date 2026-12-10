@@ -7,8 +7,8 @@ with `--features xit` on lavapipe.
 
 | Selection | Cases | Pass on both | Diverge | Unsupported on yserver | Oracle failure | Did not run |
 |---|---:|---:|---:|---:|---:|---:|
-| [CI filter](../tools/xit/ci-filter) | 27 | 25 | 2 | 0 | 0 | 0 |
-| Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 25 | 2 | 33 | 0 | 0 |
+| [CI filter](../tools/xit/ci-filter) | 27 | 26 | 1 | 0 | 0 | 0 |
+| Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 26 | 1 | 33 | 0 | 0 |
 
 Xorg passed every case in both selections. The exploratory run adds 32
 `BarrierNotify` cases that request `AccelerationProfile` and one
@@ -20,11 +20,11 @@ creates a touch device. Both capabilities are outside the current adapter's scop
 | Test | yserver result |
 |---|---|
 | `GrabModeTest.PointerSyncKeyboardAsync/1` | Receives XI2 FocusIn where the test expects ButtonPress. |
-| `PointerSingleGrabTypeTest.OverwriteGrab/1` | Delivers one extra event. |
 
-The same two cases diverge in both runs. `PointerGrabTypeTest.DifferentGrabTypesProhibited/2`
-and `/6` diverged in the first baseline and pass since a grab of another type answers
-`AlreadyGrabbed`. CI checks the results against
+The same case diverges in both runs. Fixed since the first baseline:
+`PointerGrabTypeTest.DifferentGrabTypesProhibited/2` and `/6` (a grab of another
+type answers `AlreadyGrabbed`) and `PointerSingleGrabTypeTest.OverwriteGrab/1` (an
+XI1 grab delivers only the event classes it asked for). CI checks the results against
 [`tools/xit/known-divergences`](../tools/xit/known-divergences). Remove a case
 from that list and update this baseline when its fix lands.
 
