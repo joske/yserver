@@ -87,20 +87,22 @@ def classify(xorg, ys, yserver_xml):
     out = {c: [] for c in CLASSES}
     for test in sorted(set(xorg) | set(ys)):
         x, y = xorg.get(test), ys.get(test)
-        if y and y[0] == "fail":
-            refused = dict.fromkeys(
-                f'"{d}": {r}' if what == "device" else f'input on "{d}": {r}'
-                for what, d, r in UNSUPPORTED.findall(log_of(yserver_xml, test))
-            )
-            if refused:
-                out["unsupported"].append((test, "; ".join(refused)))
-                continue
         if x is None or y is None:
             out["did not run"].append((test, f"missing from {'xorg' if x is None else 'yserver'} results"))
-        elif x[0] == "notrun" or y[0] == "notrun":
+            continue
+        if x[0] == "notrun" or y[0] == "notrun":
             out["did not run"].append((test, "not run"))
-        elif x[0] == "fail" and (reason := harness_error(x[1])):
+            continue
+        if x[0] == "fail" and (reason := harness_error(x[1])):
             out["did not run"].append((test, f"xorg: {reason}"))
+            continue
+        # Dropped input makes any yserver outcome meaningless, a pass included.
+        refused = dict.fromkeys(
+            f'"{d}": {r}' if what == "device" else f'input on "{d}": {r}'
+            for what, d, r in UNSUPPORTED.findall(log_of(yserver_xml, test))
+        )
+        if refused:
+            out["unsupported"].append((test, "; ".join(refused)))
         elif x[0] == "fail":
             out["oracle failure"].append((test, summary(x[1])))
         elif y[0] == "pass":

@@ -235,6 +235,7 @@ jobs:
             rustup update stable
             cargo clippy --all-targets -- -D warnings
             cargo clippy --all-targets --features xdmcp -- -D warnings
+            cargo clippy --all-targets --features xit -- -D warnings
             cargo test --all-targets --features xdmcp --locked
   openbsd:
     runs-on: ubuntu-latest
@@ -272,6 +273,7 @@ jobs:
             export CARGO_PROFILE_DEV_DEBUG=0
             cargo clippy --all-targets -- -D warnings
             cargo clippy --all-targets --features xdmcp -- -D warnings
+            cargo clippy --all-targets --features xit -- -D warnings
             cargo nextest run --all-targets --features xdmcp --locked --profile openbsd
   macos:
     # KosmicKrisp (Mesa Vulkan on Metal) needs macOS 26+; Apple Silicon only.
@@ -317,6 +319,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy with the xit harness
+        run: cargo clippy -p yserver --all-targets --features xit -- -D warnings
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
       - name: Run Vulkan tests on KosmicKrisp

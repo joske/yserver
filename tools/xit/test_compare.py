@@ -106,6 +106,27 @@ class Check(unittest.TestCase):
             out["unsupported"], [("A.scroll", 'input on "--device--": valuators past x/y have no mapping')]
         )
 
+    def test_a_refusal_does_not_hide_a_missing_oracle_result(self):
+        refusal = 'inputtest: unsupported input on "--device--": valuators past x/y have no mapping\n'
+        out, failures = self.run_check(
+            {"A.ok": None},
+            {"A.ok": None, "A.scroll": "Expected equality"},
+            logs={"A.scroll": refusal},
+        )
+        self.assertEqual(out["unsupported"], [])
+        self.assertEqual(failures, ["did not run: A.scroll  -- missing from xorg results"])
+
+    def test_a_pass_that_dropped_input_is_unsupported(self):
+        refusal = 'inputtest: unsupported input on "--device--": valuators past x/y have no mapping\n'
+        out, failures = self.run_check(
+            {"A.ok": None, "A.scroll": None},
+            {"A.ok": None, "A.scroll": None},
+            logs={"A.scroll": refusal},
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual([t for t, _ in out["passes both"]], ["A.ok"])
+        self.assertEqual([t for t, _ in out["unsupported"]], ["A.scroll"])
+
 
 if __name__ == "__main__":
     unittest.main()
