@@ -466,43 +466,11 @@ impl KmsBackend {
     /// failure; subsequent outputs still attempted.
     pub fn disable_output(&mut self) -> io::Result<()> {
         self.exit_tearing("shutdown");
-        // Stage 5 Task 6.1: explicitly flush open render batches
-        // before drain_all walks the submitted queue. drain_all only
-        // waits on already-submitted CBs; an open pending batch
-        // wouldn't be there yet.
-        self.drain_engine_present_batches();
-        if let Err(e) = self.engine.flush_render_batch(
-            &mut self.store,
-            &mut self.platform.gpu,
-            crate::kms::render::engine::RenderFlushReason::Other,
-        ) {
-            log::warn!("render disable_output: flush_render_batch failed: {e:?}");
-        }
-
         // Drain in-flight paint + compose submits before the
         // platform's `device_wait_idle` + pool destruction so
         // each subsystem's book-keeping reclaims its handles
         // against the still-live pool.
-        self.engine
-            .shutdown(&mut self.store, &mut self.platform.gpu);
-        // Phase B.1 Task 21: drain close events emitted by shutdown.
-        self.drain_frame_builder_telemetry();
-        self.sync_descriptor_pool_telemetry();
-        self.scene.drain_all(&mut self.platform);
-
-        // Stage 5 Task 6.1: drain the pending PRESENT batch queue
-        // unconditionally. After drain_all every submitted paint
-        // ticket is signaled or the renderer failed; first pop ready
-        // batches via drain_completed_present_events_impl (which
-        // closes sync_file FDs + fires Arc wake signals), then
-        // force-fire any remaining unsignaled batches. All accumulated
-        // events go to `pending_completed_events_on_shutdown` for the
-        // caller (lib.rs::run) to fan out to clients before the socket
-        // is torn down.
-        let completed = self.drain_completed_present_events_impl();
-        self.pending_completed_events_on_shutdown.extend(completed);
-        let completed = self.force_drain_all_present_batches();
-        self.pending_completed_events_on_shutdown.extend(completed);
+        self.shutdown_render();
 
         // Flush the submit trace after the drains record their
         // final events, before platform teardown — a VkDevice

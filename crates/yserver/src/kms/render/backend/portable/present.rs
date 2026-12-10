@@ -84,6 +84,32 @@ impl<P: Platform> XBackend<P> {
         }
     }
 
+    /// Finish all render work before teardown: flush the open render batch,
+    /// close the open frame and drain every submitted paint and compose
+    /// (`RenderEngine::shutdown`), drain the scene, and collect the Present
+    /// completions for the caller to fan out. Images are destroyed only
+    /// after this, so none is still referenced by a running command buffer
+    /// (VUID-vkDestroyImage-image-01000).
+    pub fn shutdown_render(&mut self) {
+        self.drain_engine_present_batches();
+        if let Err(e) = self.engine.flush_render_batch(
+            &mut self.store,
+            self.platform.gpu_mut(),
+            crate::kms::render::engine::RenderFlushReason::Other,
+        ) {
+            log::warn!("render shutdown: flush_render_batch failed: {e:?}");
+        }
+        self.engine
+            .shutdown(&mut self.store, self.platform.gpu_mut());
+        self.drain_frame_builder_telemetry();
+        self.sync_descriptor_pool_telemetry();
+        self.scene.drain_all(&mut self.platform);
+        let completed = self.drain_completed_present_events_impl();
+        self.pending_completed_events_on_shutdown.extend(completed);
+        let completed = self.force_drain_all_present_batches();
+        self.pending_completed_events_on_shutdown.extend(completed);
+    }
+
     pub(in crate::kms::render::backend) fn drain_engine_present_batches(&mut self) {
         for batch in self.engine.drain_present_batches() {
             self.register_pending_present_batch(batch);
