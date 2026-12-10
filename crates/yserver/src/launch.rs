@@ -294,6 +294,25 @@ fn next_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
     it.next().ok_or_else(|| format!("{flag} requires a value"))
 }
 
+/// Whether C `strtol(s, &end, 0)` would consume all of `s` (`*end == '\0'`):
+/// optional leading whitespace and sign, then decimal, `0x` hex or `0` octal
+/// digits. An empty string counts, as it does for `strtol`.
+fn is_strtol_integer(s: &str) -> bool {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    if t.is_empty() {
+        return s.is_empty();
+    }
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (digits, radix) = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (hex, 16)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (&t[1..], 8)
+    } else {
+        (t, 10)
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))
+}
+
 /// Parse X-server-style argv. Tolerates unknown flags (warn + skip);
 /// hard-errors only on malformed *explicit* requests and missing values
 /// for known value-taking flags.
@@ -357,7 +376,15 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchOption
             } else {
                 log::warn!("yserver: ignoring {arg} for unsupported transport {transport}");
             }
-        } else if matches!(arg.as_str(), "-config" | "-background") {
+        } else if matches!(arg.as_str(), "-verbose" | "-logverbose") {
+            // Known no-ops whose level is optional: Xorg consumes the next
+            // argument only if all of it parses as an integer
+            // (`strtol(.., 0)` with `*end == '\0'`, `hw/xfree86/common/
+            // xf86Init.c:975-1000`). `-logverbose :133` keeps the display.
+            if it.peek().is_some_and(|next| is_strtol_integer(next)) {
+                it.next();
+            }
+        } else if matches!(arg.as_str(), "-config" | "-background" | "-logfile") {
             // Known value-taking no-ops. Consume + ignore the value; a
             // missing value is tolerated (these don't affect us).
             if it.next().is_none() {
@@ -1187,6 +1214,43 @@ mod tests {
         .unwrap();
         assert_eq!(o.reset_policy, ResetPolicy::Reset);
         assert_eq!(o.display, Some(2));
+    }
+
+    #[test]
+    fn verbosity_level_is_consumed_only_when_it_is_an_integer() {
+        // XIT launches `Xorg :133 -config f -logfile f -logverbose 12 -noreset`;
+        // `12` used to fall through to the bare-number display rule.
+        let o = parse(&[
+            ":133",
+            "-config",
+            "xorg.conf",
+            "-logfile",
+            "x.log",
+            "-logverbose",
+            "12",
+            "-noreset",
+        ])
+        .unwrap();
+        assert_eq!(o.display, Some(133));
+        assert_eq!(o.reset_policy, ResetPolicy::NoReset);
+
+        // The level is optional: a non-integer next argument stays an argument.
+        assert_eq!(parse(&["-verbose", ":133"]).unwrap().display, Some(133));
+        let o = parse(&["-logverbose", "-reset", ":4"]).unwrap();
+        assert_eq!(o.reset_policy, ResetPolicy::Reset);
+        assert_eq!(o.display, Some(4));
+        assert_eq!(parse(&["-verbose", "0x3", "5"]).unwrap().display, Some(5));
+        assert_eq!(parse(&["-verbose"]).unwrap().display, None);
+    }
+
+    #[test]
+    fn strtol_integer_matches_c() {
+        for yes in ["12", "-1", "+7", "0x1f", "0X1F", "017", "0", " 3", ""] {
+            assert!(is_strtol_integer(yes), "{yes:?}");
+        }
+        for no in [":133", "-reset", "0x", "08", "1a", "3 ", " "] {
+            assert!(!is_strtol_integer(no), "{no:?}");
+        }
     }
 
     #[test]
