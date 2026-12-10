@@ -787,9 +787,13 @@ yserver's handlers in the plan, with these rules:
   id: XI1 `ChangeDeviceKeyMapping` validates its wire id and then writes the
   shared keyboard map, so it checks keyboard 3. Every XI1 request that reads or
   writes a shared store checks the master that owns it: keyboard 3 for the
-  keymap, modifier state and keyboard feedback, pointer 2 for pointer feedback
-  and motion history. A request that selects per-device state checks that
-  concrete device. Pointer barriers
+  keymap and keyboard feedback, pointer 2 for pointer feedback and motion
+  history. A request that selects per-device state checks that concrete device.
+  XI1 `GetDeviceModifierMapping` (`GET_ATTR`, `Xi/getmmap.c:96`) and
+  `SetDeviceModifierMapping` (`MANAGE`, `Xi/setmmap.c:108`) check the device
+  whose map they use: the concrete device when they read or write its
+  per-device map (the nested backend's fallback), keyboard 3 when they use the
+  shared map. Pointer barriers
   have one state, routed through pointer 2: `XFixesCreatePointerBarrier` asks
   `READ` on pointer 2 when its device list is nonempty (an empty list asks
   nothing, as in Xorg, `Xi/xibarriers.c:594`), and `XIBarrierReleasePointer`
@@ -830,7 +834,7 @@ yserver's handlers in the plan, with these rules:
   before the first modifier is replaced or stored (XI2 has no conflict pass and
   starts each modifier with a removal, so its check runs before the first
   removal), as Xorg's insertion check does
-  (`dix/grabs.c:529-546`): `GRAB`, plus `FREEZE` when a stored mode is
+  (`dix/grabs.c:529-547`): `GRAB`, plus `FREEZE` when a stored mode is
   synchronous, and no `FORCE`. yserver discards the cursor of both passive
   button forms, so Xorg's earlier cursor-bearing stages
   (`dix/events.c:5805`; `Xi/xipassivegrab.c:213`, which adds `FORCE` at
@@ -842,14 +846,15 @@ yserver's handlers in the plan, with these rules:
   selector 0 and can match any device, so it is checked once on
   `XIAllDevices` itself. A denial fails the whole request with the policy's
   error; Xorg checks per modifier at its lower stage and can fail earlier at
-  its concrete lookup (`Xi/xipassivegrab.c:203`). The single check, the
+  its concrete lookup (`Xi/xipassivegrab.c:107`). The single check, the
   collapsed stages and the whole-request denial are yserver rules. XI2 passive
   types yserver does not support, and the XI1 modifier device, which yserver
   validates and then discards (Xorg asks `USE` on it, `Xi/grabdevk.c:117`,
   `Xi/grabdevb.c:119`), get no check. An XI1 grab, active or passive, whose
-  event-class list is nonempty also asks `USE` on the grabbed device, which
-  every class must name, as Xorg does when it builds the class mask
-  (`Xi/grabdev.c:185`). Existing resource checks keep their order.
+  event-class list contributes a class of the grabbed device to the stored
+  mask also asks `USE` on that device, as Xorg does when it builds the class
+  mask (`Xi/grabdev.c:185`); classes the existing handlers drop ask nothing.
+  Existing resource checks keep their order.
 - *Removing grabs.* Active ungrab and allow requests ask `GET_ATTR` on their
   device: XI1 `UngrabDevice` and `AllowDeviceEvents` (`Xi/ungrdev.c:97`,
   `Xi/allowev.c:98`), `XIUngrabDevice` and `XIAllowEvents`
