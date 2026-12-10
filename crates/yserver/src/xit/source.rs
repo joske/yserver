@@ -46,19 +46,11 @@ pub(super) fn device_info(spec: &DeviceSpec, source_id: InputSourceId) -> Device
     }
 }
 
-/// Create and listen on `path` with a backlog of 1, as the driver does. An
-/// existing path is an error: it is never unlinked here.
+/// Create and listen on `path`. An existing path is an error: it is never
+/// unlinked here. The driver's backlog of 1 is not reproduced: only the
+/// first connection is ever accepted either way.
 pub(super) fn listen(path: &Path) -> io::Result<UnixListener> {
-    use nix::sys::socket::{AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, socket};
-    let fd = socket(
-        AddressFamily::Unix,
-        SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
-        None,
-    )?;
-    bind(std::os::fd::AsRawFd::as_raw_fd(&fd), &UnixAddr::new(path)?)?;
-    nix::sys::socket::listen(&fd, Backlog::new(1)?)?;
-    Ok(UnixListener::from(fd))
+    UnixListener::bind(path)
 }
 
 /// X button → the Linux code the backend maps back (inverse of
