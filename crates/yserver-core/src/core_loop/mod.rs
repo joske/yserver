@@ -16,6 +16,8 @@ pub mod fanout;
 pub mod generation;
 pub mod host_access;
 pub mod input_inventory;
+#[cfg(feature = "xit")]
+pub mod input_test;
 pub mod key_fanout;
 pub mod message;
 pub mod pointer_fanout;

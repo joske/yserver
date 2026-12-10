@@ -414,7 +414,7 @@ pub(crate) fn saturate_for_test(client: &mut ClientState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::server::ClientState;
     use std::{
@@ -425,7 +425,7 @@ mod tests {
     };
     use yserver_protocol::x11::{ClientByteOrder, ResourceId};
 
-    fn make_client(writer: UnixStream) -> ClientState {
+    pub(crate) fn make_client(writer: UnixStream) -> ClientState {
         ClientState {
             admission: crate::access::Admission::Internal,
             writer: Arc::new(Mutex::new(crate::transport::Transport::Unix(writer))),
@@ -454,7 +454,7 @@ mod tests {
     }
 
     /// Small kernel send buffer makes it cheap to provoke EAGAIN.
-    fn pair_with_small_sndbuf() -> (UnixStream, UnixStream) {
+    pub(crate) fn pair_with_small_sndbuf() -> (UnixStream, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
         // Shrink the write side so a few KiB exhausts the kernel buffer.

@@ -331,6 +331,9 @@ pub enum Message {
     PlatformEvent,
     /// A rootless host's WM-side request (spec §4.4).
     Rootless(crate::rootless::HostRequest),
+    /// An xorg-integration-tests inputtest source's request.
+    #[cfg(feature = "xit")]
+    InputTest(crate::core_loop::input_test::InputTestRequest),
 }
 
 #[derive(Debug)]
