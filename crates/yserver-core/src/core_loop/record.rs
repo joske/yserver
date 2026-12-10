@@ -22,9 +22,10 @@ use yserver_protocol::x11::{
 };
 
 use crate::{
-    access::{AccessMode, RequestOpcodes, ResourceKind},
+    access::{AccessMode, EventDescription, EventSubject, RequestOpcodes, ResourceKind},
     core_loop::{
         client_io::{self, WriteOutcome},
+        fanout::selected_copy_allowed,
         process_request::{
             RequestOutcome, emit_x11_error_with_minor, validate_arbitrary_resource_if_present,
             write_to_client,
@@ -924,6 +925,24 @@ pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) 
         }
     }
     for (recorder, element_header) in targets {
+        if state.policies_installed() {
+            if state.record.failed.contains(&recorder.client) {
+                continue;
+            }
+            let subject = EventSubject::Device(match event.event_type {
+                2 | 3 => 3,
+                4..=6 => 2,
+                _ => continue,
+            });
+            if !selected_copy_allowed(
+                state,
+                recorder.client,
+                subject,
+                EventDescription::core(event.event_type),
+            ) {
+                continue;
+            }
+        }
         let Some(order) = recorder_order(state, recorder) else {
             continue;
         };

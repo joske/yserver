@@ -205,7 +205,7 @@ fn screen_denial_keeps_output_copies_for_each_selection() {
 
 #[test]
 fn topology_checks_each_dirty_crtc_and_output() {
-    // Mutations: hoist either dirty-loop check; ignore a denial at either dirty-entry write.
+    // The five-call trace pins hotplug decision multiplicity and request scope; ignored denials are caught by the deferred test's exact stream in `run/tests.rs`.
     let mut f = NotifyFixture::new();
     select_randr(&mut f, DENIED, ROOT_WINDOW, TOPOLOGY_MASK);
     let calls = f.install_policy(|_, _| DENY);

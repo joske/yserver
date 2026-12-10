@@ -33,6 +33,9 @@ lives in [`code-quality-audit-2026-07-26.md`](code-quality-audit-2026-07-26.md).
 
 ---
 
+- **2026-12-10 Access control layer, PR 4e:** Receive checks each RANDR notification copy for its selected window and each RECORD device-event copy for the client that enabled its context. RECORD subjects follow the master device code (keyboard 3 for events 2–3; pointer 2 for 4–6), and matching RCAP copies remain independent. A denial drops only that record copy; StartOfData, ClientStarted, ClientDied and EndOfData stay unchecked, and denial does not mark the recorder failed. No-policy RECORD bytes remain unchanged. The RANDR notification work is in `core_loop/randr_notify.rs`; the focused RECORD test compares no-policy and policy streams and pins lifecycle framing and Receive multiplicity.
+  Gate: workspace `xdmcp` 5,280 passed / 0 failed / 803 ignored; lavapipe `--ignored` 803 passed / 0 failed; both Clippy gates, FreeBSD cross-check, fmt and layout pass.
+
 - **2026-12-08 Access control layer, PR 4d (plans A and B):** Plan A
   checks SHAPE (`Window(changed)`), XFIXES (`Window(subscriber)`;
   rootless owner bridge `Global`), DAMAGE (`Drawable(event)`), SYNC

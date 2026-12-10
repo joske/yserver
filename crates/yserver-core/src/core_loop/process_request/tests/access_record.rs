@@ -1,9 +1,11 @@
 use super::{
+    access_notify_support::expected_receive,
     extensions::{ExtensionHook, RecordedExtensionCheck, RecordingExtensionPolicy},
     *,
 };
 use crate::access::{
-    AccessMode, Creation, Decision, DenyError, RequestOpcodes, ResourceKind, ResourceTarget,
+    AccessMode, Creation, Decision, DenyError, EventDescription, EventSubject, RequestOpcodes,
+    ResourceKind, ResourceTarget,
 };
 use yserver_protocol::x11::{ResourceId, record as x11rec};
 
@@ -15,6 +17,8 @@ const NEW_CONTEXT: ResourceId = ResourceId(0x0010_8002);
 const CLIENT_BASE: u32 = 0x0100_0000;
 const CLIENT_TWO_BASE: u32 = 0x0200_0000;
 const CLIENT_THREE_BASE: u32 = 0x0300_0000;
+const CLIENT_FOUR: ClientId = ClientId(4);
+const CLIENT_FOUR_BASE: u32 = 0x0400_0000;
 const DENY_ERROR: DenyError = DenyError {
     code: x11::error::BAD_ACCESS,
     value: 0xA55A_1234,
@@ -931,5 +935,146 @@ fn enable_context_denied_before_bad_match() {
         x11rec::ENABLE_CONTEXT,
         Some(CLIENT),
         Some(CLIENT),
+    );
+}
+
+fn context_request(
+    f: &mut RecordAccessFixture,
+    client: ClientId,
+    sequence: u16,
+    minor: u8,
+    context: ResourceId,
+) -> Vec<u8> {
+    run_record_request(f, client, sequence, minor, &context_request_body(context))
+}
+
+fn record_access_event(f: &mut RecordAccessFixture, event_type: u8) {
+    crate::core_loop::record::record_device_event(
+        &mut f.state,
+        crate::core_loop::record::RecordedDeviceEvent {
+            event_type,
+            detail: 8,
+            repeat: false,
+            time: 7,
+            root_x: 11,
+            root_y: 13,
+            state: 0,
+        },
+    );
+}
+
+fn drain_record_stream(f: &mut RecordAccessFixture, client: ClientId) -> Vec<u8> {
+    read_all_available(
+        f.peers
+            .iter_mut()
+            .find_map(|(id, peer)| (*id == client).then_some(peer))
+            .unwrap(),
+    )
+}
+
+fn create_device_context(f: &mut RecordAccessFixture, context: ResourceId) {
+    let range = x11rec::Range {
+        device_events: (2, 6),
+        ..Default::default()
+    };
+    create_context(f, CLIENT, context, &[CLIENT_BASE], &[range]);
+    run_record_request(
+        f,
+        CLIENT,
+        2,
+        x11rec::REGISTER_CLIENTS,
+        &register_body(context, &[CLIENT_TWO_BASE], &[range]),
+    );
+}
+
+fn record_device_stream(f: &mut RecordAccessFixture, context: ResourceId) -> Vec<u8> {
+    let mut stream = context_request(f, CLIENT_THREE, 10, x11rec::ENABLE_CONTEXT, context);
+    for event_type in [2, 4] {
+        record_access_event(f, event_type);
+    }
+    context_request(f, CLIENT, 3, x11rec::DISABLE_CONTEXT, context);
+    stream.extend(drain_record_stream(f, CLIENT_THREE));
+    stream
+}
+
+#[test]
+fn record_device_copies_checked_per_recorder() {
+    use super::access_notify_support::{receive_trace, split_frames};
+    use crate::core_loop::{
+        process_disconnect::process_disconnect,
+        record::{client_started, take_failed_recorders},
+    };
+
+    let mut f = record_access_fixture();
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    set_client_range(&mut f, CLIENT, CLIENT_BASE);
+    add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(&mut f, CLIENT_THREE, CLIENT_THREE_BASE);
+    add_client(&mut f, CLIENT_FOUR, CLIENT_FOUR_BASE);
+    let a = ResourceId(CLIENT_BASE | 0x8001);
+    let b = ResourceId(CLIENT_BASE | 0x8002);
+    let receive = |client, device, event| {
+        expected_receive(
+            client,
+            None,
+            EventSubject::Device(device),
+            EventDescription::core(event),
+        )
+    };
+    create_device_context(&mut f, b);
+    let plain = record_device_stream(&mut f, b);
+    let range = x11rec::Range {
+        device_events: (2, 6),
+        client_started: 1,
+        client_died: 1,
+        ..Default::default()
+    };
+    create_context(&mut f, CLIENT, a, &[x11rec::FUTURE_CLIENTS], &[range]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    f.state
+        .install_access_policy(Arc::new(RecordingExtensionPolicy::custom(
+            Arc::clone(&calls),
+            "",
+            |_, c| {
+                (c.hook == ExtensionHook::Receive && c.client == CLIENT_TWO)
+                    .then_some(DENY_ERROR)
+                    .map_or(Decision::Allow, Decision::Deny)
+            },
+        )));
+    let mut denied = context_request(&mut f, CLIENT_TWO, 10, x11rec::ENABLE_CONTEXT, a);
+    let allowed = record_device_stream(&mut f, b);
+    client_started(&mut f.state, CLIENT_FOUR, &[]);
+    process_disconnect(&mut f.state, &mut f.backend, CLIENT_FOUR);
+    context_request(&mut f, CLIENT, 7, x11rec::DISABLE_CONTEXT, a);
+    denied.extend(drain_record_stream(&mut f, CLIENT_TWO));
+
+    // Mutations: ask the owner, use Global/a fixed device, deduplicate RCAPs, gate all contexts, gate lifecycle writes, or mark denial as failed; the trace/stream/failure checks catch them.
+    assert!(take_failed_recorders(&mut f.state).is_empty());
+    let expected = [
+        (CLIENT_TWO, 3, 2),
+        (CLIENT_THREE, 3, 2),
+        (CLIENT_THREE, 3, 2),
+        (CLIENT_TWO, 2, 4),
+        (CLIENT_THREE, 2, 4),
+        (CLIENT_THREE, 2, 4),
+    ]
+    .map(|(client, device, event)| receive(client, device, event));
+    assert_eq!(
+        receive_trace("record copies", "policy", &calls.lock().unwrap()),
+        expected
+    );
+    assert_eq!(allowed, plain);
+    let categories: Vec<_> = split_frames(&denied, ClientByteOrder::LittleEndian)
+        .iter()
+        .map(|frame| frame[1])
+        .collect();
+    assert_eq!(
+        categories,
+        [
+            x11rec::START_OF_DATA,
+            x11rec::CLIENT_STARTED,
+            x11rec::CLIENT_DIED,
+            x11rec::END_OF_DATA
+        ]
     );
 }
