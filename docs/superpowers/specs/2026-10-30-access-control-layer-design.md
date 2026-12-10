@@ -754,8 +754,76 @@ and access is in `QueryExtension` and `ListExtensions`.
 exactly as before; with a policy installed, a remote attempt reaches it. Other
 server sites follow XLibre's call sites.
 
-**Client, device.** Follow XLibre's call sites, mapped to yserver's handlers in
-the plan.
+**Device.** Follow Xorg's call sites (XLibre's where Xorg has none), mapped to
+yserver's handlers in the plan, with these rules:
+
+- *The checked device is the one yserver acts on.* yserver has one fixed master
+  pair (pointer 2, keyboard 3), the XTEST slaves 4 and 5, and the physical
+  slaves; several stores are shared by a master and its slaves (keymap and
+  modifier state, keyboard and pointer feedback, motion history, the XKB
+  description). Where a request names a device yserver ignores or replaces
+  (core requests, `XIQueryPointer`, `XIChangeCursor`, `XIWarpPointer`, an XI2
+  passive grab on `XIAllMasterDevices`), the check names the device whose state
+  is read or changed, never the wire id. Checking an allowed wire id while the
+  server reads or changes a denied master would authorize what it does not do.
+- *What PR 5 does not promise.* Isolation of a slave from its master where they
+  share a store, several masters, a per-client client pointer, and hierarchy
+  changes. These need yserver's device model to match Xorg's first (per-master
+  sprites, dynamic master pairs, per-device XKB); that is separate no-policy
+  work, done only if a client needs it. The two consumers this layer serves need
+  neither: SECURITY restricts only the core keyboard (`Xext/security.c:695-716`)
+  and Xnamespace decides by request (XLibre `Xext/namespace/hook-device.c`).
+- *Enumeration and wildcards.* `XIQueryDevice` and `ListInputDevices` check each
+  candidate and leave denied devices out; device state in a reply is redacted
+  separately, as Xorg does (`Xi/xiquerydevice.c:83-95,181`). `XISelectEvents`
+  checks every concrete device in one preflight before any mask changes, as
+  Xorg validates all masks before applying any (`Xi/xiselectev.c:178-314`); a
+  mask on `XIAllDevices` or `XIAllMasterDevices` is stored without a device
+  check, and delivery stays under Receive.
+- *Grabs* are authorized at establishment, for core, XI1 and XI2, with the mode
+  Xorg asks (`GRAB`, plus `FREEZE` for a synchronous mode); an XI2 passive grab
+  on a wildcard checks the master yserver stores it on. Activation, implicit
+  grabs, release, replay and thaw ask no device hook. yserver does not report
+  XI2 passive-grab failures per modifier, so a device denial fails the whole
+  request with the policy's error.
+- *XTEST.* As in Xorg, only the XI form of `XTestFakeInput` names a device and
+  is checked; the core form relies on extension dispatch.
+- *Hierarchy.* `XIChangeHierarchy` rejects every mutation today; the device a
+  `Remove`, `Attach` or `Detach` entry resolves is checked before that
+  rejection, so a policy sees the attempt.
+- *XKB.* Every XKB device operand resolves to the keyboard yserver uses: the
+  core keyboard alias and master keyboard 3 are one device. Each request is
+  checked once on it, with Xorg's mode (`xkb/xkb.c`); `GetKbdByName` asks both
+  read and write modes. There are no secondary checks on slaves, because yserver
+  keeps one XKB description. In nested mode the check runs on the local device
+  before the request is forwarded.
+- *Denial.* A whole-request device check returns the policy's `DenyError`,
+  except where Xorg's site answers otherwise: a denied final focus change in
+  `SetInputFocus`, `XISetFocus` and `SetDeviceFocus` succeeds and leaves focus
+  unchanged (`dix/events.c:4935-5020`); `QueryPointer` and `XIQueryPointer`
+  return the reply with the pointer fields zeroed; `GetModifierMapping` returns
+  an empty map. Device properties ask `READ` to read, `WRITE` to change, and
+  both for a read with delete, as RANDR output properties do.
+
+**Client.** `KillClient`, `XISetClientPointer`, `XIGetClientPointer`, SYNC
+`SetPriority`/`GetPriority`, X-Resource and RECORD ask the client hook for the
+client that owns the operand, live or retained, after the operand's own
+resource check and with Xorg's mode (`DESTROY` for `KillClient`, `MANAGE` and
+`GET_ATTR` for the client pointer, `SET_ATTR` and `GET_ATTR` for priority). An
+explicit operand that is denied returns the policy's error; a policy that wants
+to hide the client returns `BadValue` itself, as Xnamespace does. X-Resource
+lists leave denied clients out (see the table above). RECORD asks `READ` for
+each client a context records: an explicit client specifier that is denied fails
+`CreateContext` or `RegisterClients`; `CurrentClients` and `AllClients` leave
+denied clients out; `FutureClients` asks at each client's admission, with the
+client that created the context as the actor, and a denied client is not added.
+Server-owned ids keep today's behaviour and ask nothing.
+
+**Remaining server sites.** `GrabServer` asks `GRAB`; `ListFonts`,
+`ListFontsWithInfo` and `GetFontPath` ask `GET_ATTR`; `SetFontPath` asks
+`MANAGE`. The host sites from #321 are unchanged. XKB `SetDebuggingFlags` and
+XFixes `SetClientDisconnectMode` have no yserver handler, so no site; yserver
+has no `-ac` switch, so there is no bypass.
 
 **Client state.** The policy is told three things, in this order of a client's
 life:
