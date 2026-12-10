@@ -886,9 +886,11 @@ pub(super) fn handle_grab_pointer(
                 .resources
                 .window(confine_to)
                 .is_some_and(|w| w.map_state == crate::resources::MapState::Viewable);
+        // Xorg `GrabDevice` (dix/events.c:5289): a grab of another type
+        // (here XI2), even the client's own, is AlreadyGrabbed too.
         let grabbed_by_other = state
             .active_pointer_grab
-            .is_some_and(|grab| grab.owner != client_id);
+            .is_some_and(|grab| grab.owner != client_id || grab.via_xi2);
         // Frozen on behalf of another client's grab on the paired
         // device (Xorg: sync.frozen && sync.other && !SameClient).
         let frozen_by_other = state
@@ -1692,9 +1694,11 @@ pub(super) fn handle_grab_keyboard(
             .resources
             .window(grab_window)
             .is_some_and(|w| w.map_state == crate::resources::MapState::Viewable);
+        // Xorg `GrabDevice` (dix/events.c:5289): a grab of another type
+        // (here XI2), even the client's own, is AlreadyGrabbed too.
         let grabbed_by_other = state
             .active_keyboard_grab
-            .is_some_and(|g| g.owner != client_id);
+            .is_some_and(|g| g.owner != client_id || g.via_xi2);
         let frozen_by_other = state
             .xi1_frozen
             .get(&crate::xinput::DEVICEID_MASTER_KEYBOARD)
