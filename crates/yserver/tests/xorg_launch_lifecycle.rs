@@ -12,11 +12,15 @@ use std::process::Command;
 
 /// The shell traps SIGUSR1 and starts the server in a subshell that ignores
 /// it, so the server inherits SIG_IGN across exec with the shell as its parent.
+/// The trap only records readiness; the loop polls it, so a signal that lands
+/// before the shell would block cannot be missed.
 const HARNESS: &str = r#"
-trap 'echo READY' USR1
+ready=0
+trap 'ready=1' USR1
 ( trap '' USR1; exec "$@" ) &
 pid=$!
-wait $pid
+while [ "$ready" = 0 ] && kill -0 $pid 2>/dev/null; do sleep 0.05; done
+[ "$ready" = 1 ] && echo READY
 [ -S "/tmp/.X11-unix/X$DISPLAY_NUMBER" ] && echo LISTENING
 kill -TERM $pid
 wait $pid
