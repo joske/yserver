@@ -214,27 +214,19 @@ pub(super) fn handle_xi_query_pointer(
         reply.push(same_screen); // byte 32: same_screen (BOOL)
         reply.push(0); // byte 33: pad
         x11::write_u16(byte_order, &mut reply, 1); // bytes 34-35: buttons_len (1 unit)
-        // ModifierInfo: 4× CARD32 = base / latched / locked /
-        // effective. `mask` carries the X11 KeyButMask snapshot
-        // from the backend: MODIFIERS in the low byte (Shift=0x1 …
-        // Mod5=0x80), buttons at 0x100+. Xorg fills `rep.mods`
-        // from the paired MASTER_KEYBOARD's XKB state
-        // (Xi/xiquerypointer.c:120,139) — base_mods must carry the
-        // modifier bits WITHOUT the button bits. Pre-fix base was
-        // hardcoded 0: cinnamon's alt-tab switcher polls
-        // `global.get_pointer()` (GDK → XIQueryPointer) right
-        // after pushModal to check Alt is still held; reading 0 it
-        // took the modifier-already-released branch
-        // (_activateSelected + destroy) and the switcher popup
-        // never appeared. `effective` keeps the full KeyButMask
-        // (mods + button bits) — GDK reads effective and the
-        // button bits are harmlessly idempotent with the XI2
-        // buttons array below.
-        let mod_bits = u32::from(mask & 0x00ff);
-        x11::write_u32(byte_order, &mut reply, mod_bits); // base_mods
-        x11::write_u32(byte_order, &mut reply, 0); // latched_mods
-        x11::write_u32(byte_order, &mut reply, 0); // locked_mods
-        x11::write_u32(byte_order, &mut reply, u32::from(mask)); // effective_mods
+        // ModifierInfo: Xorg copies base/latched/locked from the paired
+        // master keyboard's XKB state and leaves effective 0
+        // (Xi/xiquerypointer.c:138-146). GDK ORs base|latched|locked, and
+        // cinnamon's alt-tab switcher reads a held Alt from it.
+        let mods = crate::core_loop::xkb_layout::xi2_mods_for(
+            state,
+            pointer.map_or(0, |p| p.mask),
+            crate::core_loop::xkb_layout::Xi2ModsSource::Master,
+        );
+        x11::write_u32(byte_order, &mut reply, u32::from(mods.base));
+        x11::write_u32(byte_order, &mut reply, u32::from(mods.latched));
+        x11::write_u32(byte_order, &mut reply, u32::from(mods.locked));
+        x11::write_u32(byte_order, &mut reply, 0); // effective_mods
         reply.extend_from_slice(&[0u8; 4]); // group info
         // XI2 button mask is a raw byte array indexed by
         // `XIMaskIsSet(ptr, btn) = ptr[btn>>3] & (1 << (btn & 7))`

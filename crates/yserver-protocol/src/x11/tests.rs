@@ -139,9 +139,10 @@ fn xi2_device_event_encodes_group_from_state() {
         0,
         0,
         0x2000, // state with group 1
-        29,     // detail keycode
-        3,      // sourceid
-        0,      // flags
+        Xi2Mods::default(),
+        29, // detail keycode
+        3,  // sourceid
+        0,  // flags
         None,
     );
     // group quartet: base=0, latched=0, locked=1, effective=1
@@ -169,6 +170,7 @@ fn xi2_device_event_encodes_group_from_state() {
         0,
         0,
         0x0000, // state, group 0
+        Xi2Mods::default(),
         29,
         3,
         0,
@@ -1288,6 +1290,7 @@ fn xi2_motion_event_carries_axes() {
         3,
         4,
         5,
+        Xi2Mods::default(),
         0, // detail = 0 for motion
         2,
         0, // flags
@@ -1334,6 +1337,7 @@ fn xi2_button_event_has_no_axes() {
         3,
         4,
         5,
+        Xi2Mods::default(),
         1,
         2,
         0, // flags
@@ -1426,7 +1430,7 @@ fn xi2_crossing_event_has_expected_wire_size() {
         2,
         3,
         4,
-        5,
+        Xi2Mods::default(),
         0,
         0,
         2,
@@ -1436,6 +1440,48 @@ fn xi2_crossing_event_has_expected_wire_size() {
     assert_eq!(out.len(), 76);
     assert_eq!(&out[0..4], &[35, 137, 8, 0]);
     assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 11);
+}
+
+/// xXIEnterEvent mods (offset 52): FocusIn/Out carry all four XKB
+/// components (dix/enterleave.c:803-806), Enter/Leave leave effective 0
+/// (dix/events.c:4849-4851).
+#[test]
+fn xi2_crossing_mods_follow_xorg_per_evtype() {
+    let mods = Xi2Mods {
+        base: 0x04,
+        latched: 0,
+        locked: 0x10,
+        effective: 0x14,
+    };
+    for (evtype, effective) in [(7u16, 0u32), (8, 0), (9, 0x14), (10, 0x14)] {
+        let mut out = Vec::new();
+        encode_xi2_crossing_event(
+            &mut out,
+            ClientByteOrder::LittleEndian,
+            SequenceNumber(8),
+            137,
+            evtype,
+            2,
+            123,
+            ResourceId(0x100),
+            ResourceId(0x200),
+            1,
+            2,
+            3,
+            4,
+            mods,
+            0,
+            0,
+            2,
+            false,
+        );
+        let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [word(52), word(56), word(60), word(64)],
+            [0x04, 0, 0x10, effective],
+            "evtype {evtype}"
+        );
+    }
 }
 
 mod change_property_tests {

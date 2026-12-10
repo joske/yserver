@@ -2026,6 +2026,38 @@ pub fn write_list_properties_reply(
     writer.write_all(&list)
 }
 
+/// XI2 `xXIModifierInfo`: the master keyboard's XKB modifier components
+/// (Xorg `XkbStateRec` `base_mods`/`latched_mods`/`locked_mods`/`mods`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Xi2Mods {
+    pub base: u8,
+    pub latched: u8,
+    pub locked: u8,
+    pub effective: u8,
+}
+
+impl Xi2Mods {
+    /// Components when only the cooked effective byte is known: report it
+    /// as `base` so a keybinding matcher reading `mods.base` (mutter/muffin
+    /// Ctrl-Alt-arrow) still sees held modifiers.
+    #[must_use]
+    pub const fn from_effective(effective: u8) -> Self {
+        Self {
+            base: effective,
+            latched: 0,
+            locked: 0,
+            effective,
+        }
+    }
+
+    fn write(self, byte_order: ClientByteOrder, out: &mut Vec<u8>) {
+        write_u32(byte_order, out, u32::from(self.base));
+        write_u32(byte_order, out, u32::from(self.latched));
+        write_u32(byte_order, out, u32::from(self.locked));
+        write_u32(byte_order, out, u32::from(self.effective));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// XI2 device-event flags. Bit 16 (`XIPointerEmulated`) marks a button
 /// or key event that's a legacy emulation of an already-delivered
@@ -2056,6 +2088,7 @@ pub fn encode_xi2_device_event(
     event_x: i16,
     event_y: i16,
     state: u16,
+    mods: Xi2Mods,
     detail: u32,
     sourceid: u16,
     flags: u32,
@@ -2147,29 +2180,11 @@ pub fn encode_xi2_device_event(
     write_u16(byte_order, out, 0); // pad
     write_u32(byte_order, out, flags);
 
-    // mods: base, latched, locked, effective. Per XI2 / XKB spec these
-    // are KEYBOARD modifier bits only (Shift/Lock/Control/Mod1..Mod5 in
-    // bits 0..=7). The X11 KeyButMask `state` value passed in carries
-    // pointer-button bits in 8..=12 alongside modifier bits in 0..=7;
-    // mask down to the modifier byte so GDK doesn't see button bits
-    // leaking into mods.effective (which it ORs with the separate
-    // `buttons` mask to reconstruct GdkEvent.state — double-counting
-    // is harmless but writing button bits into modifier fields is
-    // spec-incorrect).
-    //
-    // base / latched / locked / effective: Xorg (dix/eventconvert.c:720-723)
-    // fills `base_mods` from the modifiers of keys logically down, not only
-    // `effective`. yserver tracks only the cooked `state` (= effective), so
-    // mirror it into `base` too (latched/locked unmodelled → 0). With base
-    // left at 0, a WM whose keybinding matcher reads `mods.base`
-    // (mutter/muffin) sees a grabbed Ctrl-Alt-<key> carrying NO modifiers
-    // and never fires the binding — dead Ctrl-Alt-arrow workspace switching
-    // while plain typing (modifier-independent) still works.
-    let modifier_bits = u32::from(state & 0x00FF);
-    write_u32(byte_order, out, modifier_bits); // base
-    write_u32(byte_order, out, 0); // latched
-    write_u32(byte_order, out, 0); // locked
-    write_u32(byte_order, out, modifier_bits); // effective
+    // xXIModifierInfo, copied from the master keyboard's XKB state as
+    // Xorg does (dix/eventconvert.c:720-723 from `event_set_state`,
+    // dix/inpututils.c:780). Pointer-button bits never go here; they are
+    // in the separate `buttons` mask below.
+    mods.write(byte_order, out);
 
     // xXIGroupInfo: base, latched, locked, effective (4×CARD8). The
     // active group is carried in `state` bits 13-14 (XkbGroupForCoreState).
@@ -2243,6 +2258,7 @@ pub fn encode_xi2_motion_with_scroll(
     event_x: i16,
     event_y: i16,
     state: u16,
+    mods: Xi2Mods,
     sourceid: u16,
     scroll_axis: u8,
     scroll_value: i32,
@@ -2278,15 +2294,7 @@ pub fn encode_xi2_motion_with_scroll(
     write_u16(byte_order, out, 0); // pad
     write_u32(byte_order, out, 0); // flags
 
-    // mods: base, latched, locked, effective — KEYBOARD modifier bits
-    // only (0x00FF mask); button bits in state[8..=12] go into the
-    // separate `buttons` mask below, not mods. `base` mirrors `effective`
-    // (Xorg fills base from held-key modifiers; see encode_xi2_device_event).
-    let modifier_bits = u32::from(state & 0x00FF);
-    write_u32(byte_order, out, modifier_bits); // base
-    write_u32(byte_order, out, 0); // latched
-    write_u32(byte_order, out, 0); // locked
-    write_u32(byte_order, out, modifier_bits); // effective
+    mods.write(byte_order, out); // see encode_xi2_device_event
 
     out.extend_from_slice(&[0; 4]); // group
 
@@ -2687,7 +2695,7 @@ pub fn encode_xi2_crossing_event(
     root_y: i16,
     event_x: i16,
     event_y: i16,
-    state: u16,
+    mods: Xi2Mods,
     mode: u8,
     detail: u8,
     sourceid: u16,
@@ -2717,15 +2725,18 @@ pub fn encode_xi2_crossing_event(
     out.push(u8::from(focus));
     write_u16(byte_order, out, 1); // buttons_len
 
-    // mods: base, latched, locked, effective — KEYBOARD modifier bits
-    // only (0x00FF mask); button bits in state[8..=12] go into the
-    // separate `buttons` mask below, not mods. `base` mirrors `effective`
-    // (Xorg fills base from held-key modifiers; see encode_xi2_device_event).
-    let modifier_bits = u32::from(state & 0x00FF);
-    write_u32(byte_order, out, modifier_bits); // base
-    write_u32(byte_order, out, 0); // latched
-    write_u32(byte_order, out, 0); // locked
-    write_u32(byte_order, out, modifier_bits); // effective
+    // Xorg's FocusIn/Out copy all four components (dix/enterleave.c:803-806);
+    // its Enter/Leave copy base/latched/locked and leave effective 0
+    // (dix/events.c:4849-4851, `DeviceEnterLeaveEvent`).
+    let mods = if matches!(evtype, 7 | 8) {
+        Xi2Mods {
+            effective: 0,
+            ..mods
+        }
+    } else {
+        mods
+    };
+    mods.write(byte_order, out);
 
     out.extend_from_slice(&[0; 4]); // group base/latched/locked/effective
     write_u32(byte_order, out, 0); // button mask
@@ -2747,6 +2758,7 @@ pub fn encode_xi2_focus_event(
     root_y: i16,
     event_x: i16,
     event_y: i16,
+    mods: Xi2Mods,
     mode: u8,
     detail: u8,
 ) {
@@ -2764,7 +2776,7 @@ pub fn encode_xi2_focus_event(
         root_y,
         event_x,
         event_y,
-        0,
+        mods,
         mode,
         detail,
         deviceid,
