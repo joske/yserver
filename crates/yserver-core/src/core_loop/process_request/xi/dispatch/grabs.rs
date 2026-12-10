@@ -496,10 +496,11 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
     is_keyboard: bool,
     is_master: bool,
 ) {
-    // Capture grab_window BEFORE clearing — yserver synthesizes the
-    // matching `NotifyUngrab` events directly to the owner so its grab state
-    // machine pairs cleanly with its earlier NotifyGrab. Xorg's keyboard
-    // focus events go through window selections (`dix/enterleave.c:817`).
+    // Capture grab_window BEFORE clearing: the `NotifyUngrab` events below
+    // need it. The master pointer's chain goes to window selectors; slave
+    // and keyboard grabs still send theirs directly to the owner. Xorg's
+    // keyboard focus events go through window selections
+    // (`dix/enterleave.c:817`).
     let grab_window_for_event: Option<ResourceId> = if is_keyboard && is_master {
         state
             .active_keyboard_grab
