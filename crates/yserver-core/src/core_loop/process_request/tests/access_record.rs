@@ -17,8 +17,6 @@ const NEW_CONTEXT: ResourceId = ResourceId(0x0010_8002);
 const CLIENT_BASE: u32 = 0x0100_0000;
 const CLIENT_TWO_BASE: u32 = 0x0200_0000;
 const CLIENT_THREE_BASE: u32 = 0x0300_0000;
-const CLIENT_FOUR: ClientId = ClientId(4);
-const CLIENT_FOUR_BASE: u32 = 0x0400_0000;
 const DENY_ERROR: DenyError = DenyError {
     code: x11::error::BAD_ACCESS,
     value: 0xA55A_1234,
@@ -938,71 +936,24 @@ fn enable_context_denied_before_bad_match() {
     );
 }
 
-fn context_request(
-    f: &mut RecordAccessFixture,
-    client: ClientId,
-    sequence: u16,
-    minor: u8,
-    context: ResourceId,
-) -> Vec<u8> {
-    run_record_request(f, client, sequence, minor, &context_request_body(context))
-}
-
-fn record_access_event(f: &mut RecordAccessFixture, event_type: u8) {
-    crate::core_loop::record::record_device_event(
-        &mut f.state,
-        crate::core_loop::record::RecordedDeviceEvent {
-            event_type,
-            detail: 8,
-            repeat: false,
-            time: 7,
-            root_x: 11,
-            root_y: 13,
-            state: 0,
-        },
-    );
-}
-
-fn drain_record_stream(f: &mut RecordAccessFixture, client: ClientId) -> Vec<u8> {
-    read_all_available(
-        f.peers
-            .iter_mut()
-            .find_map(|(id, peer)| (*id == client).then_some(peer))
-            .unwrap(),
-    )
-}
-
-fn create_device_context(f: &mut RecordAccessFixture, context: ResourceId) {
-    let range = x11rec::Range {
-        device_events: (2, 6),
-        ..Default::default()
-    };
-    create_context(f, CLIENT, context, &[CLIENT_BASE], &[range]);
-    run_record_request(
-        f,
-        CLIENT,
-        2,
-        x11rec::REGISTER_CLIENTS,
-        &register_body(context, &[CLIENT_TWO_BASE], &[range]),
-    );
-}
-
-fn record_device_stream(f: &mut RecordAccessFixture, context: ResourceId) -> Vec<u8> {
-    let mut stream = context_request(f, CLIENT_THREE, 10, x11rec::ENABLE_CONTEXT, context);
-    for event_type in [2, 4] {
-        record_access_event(f, event_type);
-    }
-    context_request(f, CLIENT, 3, x11rec::DISABLE_CONTEXT, context);
-    stream.extend(drain_record_stream(f, CLIENT_THREE));
-    stream
-}
-
 #[test]
 fn record_device_copies_checked_per_recorder() {
     use super::access_notify_support::{receive_trace, split_frames};
     use crate::core_loop::{
         process_disconnect::process_disconnect,
-        record::{client_started, take_failed_recorders},
+        record::{RecordedDeviceEvent, client_started, record_device_event, take_failed_recorders},
+    };
+
+    let context_request = |f: &mut RecordAccessFixture, client, sequence, minor, context| {
+        run_record_request(f, client, sequence, minor, &context_request_body(context))
+    };
+    let drain = |f: &mut RecordAccessFixture, client| {
+        read_all_available(
+            f.peers
+                .iter_mut()
+                .find_map(|(id, peer)| (*id == client).then_some(peer))
+                .expect("client peer"),
+        )
     };
 
     let mut f = record_access_fixture();
@@ -1010,25 +961,38 @@ fn record_device_copies_checked_per_recorder() {
     set_client_range(&mut f, CLIENT, CLIENT_BASE);
     add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
     add_client(&mut f, CLIENT_THREE, CLIENT_THREE_BASE);
-    add_client(&mut f, CLIENT_FOUR, CLIENT_FOUR_BASE);
     let a = ResourceId(CLIENT_BASE | 0x8001);
     let b = ResourceId(CLIENT_BASE | 0x8002);
-    let receive = |client, device, event| {
-        expected_receive(
-            client,
-            None,
-            EventSubject::Device(device),
-            EventDescription::core(event),
-        )
-    };
-    create_device_context(&mut f, b);
-    let plain = record_device_stream(&mut f, b);
     let range = x11rec::Range {
         device_events: (2, 6),
         client_started: 1,
         client_died: 1,
         ..Default::default()
     };
+    create_context(&mut f, CLIENT, b, &[CLIENT_BASE], &[range]);
+    let registration = register_body(b, &[CLIENT_TWO_BASE], &[range]);
+    run_record_request(&mut f, CLIENT, 2, x11rec::REGISTER_CLIENTS, &registration);
+    let drive = |f: &mut RecordAccessFixture| {
+        let mut stream = context_request(f, CLIENT_THREE, 10, x11rec::ENABLE_CONTEXT, b);
+        for event_type in [2, 4] {
+            record_device_event(
+                &mut f.state,
+                RecordedDeviceEvent {
+                    event_type,
+                    detail: 8,
+                    repeat: false,
+                    time: 7,
+                    root_x: 11,
+                    root_y: 13,
+                    state: 0,
+                },
+            );
+        }
+        context_request(f, CLIENT, 3, x11rec::DISABLE_CONTEXT, b);
+        stream.extend(drain(f, CLIENT_THREE));
+        stream
+    };
+    let plain = drive(&mut f);
     create_context(&mut f, CLIENT, a, &[x11rec::FUTURE_CLIENTS], &[range]);
     let calls = Arc::new(Mutex::new(Vec::new()));
     f.state
@@ -1042,39 +1006,41 @@ fn record_device_copies_checked_per_recorder() {
             },
         )));
     let mut denied = context_request(&mut f, CLIENT_TWO, 10, x11rec::ENABLE_CONTEXT, a);
-    let allowed = record_device_stream(&mut f, b);
-    client_started(&mut f.state, CLIENT_FOUR, &[]);
-    process_disconnect(&mut f.state, &mut f.backend, CLIENT_FOUR);
+    let allowed = drive(&mut f);
+    add_client(&mut f, ClientId(4), 0x0400_0000);
+    client_started(&mut f.state, ClientId(4), &[]);
+    process_disconnect(&mut f.state, &mut f.backend, ClientId(4));
     context_request(&mut f, CLIENT, 7, x11rec::DISABLE_CONTEXT, a);
-    denied.extend(drain_record_stream(&mut f, CLIENT_TWO));
+    denied.extend(drain(&mut f, CLIENT_TWO));
 
     // Mutations: ask the owner, use Global/a fixed device, deduplicate RCAPs, gate all contexts, gate lifecycle writes, or mark denial as failed; the trace/stream/failure checks catch them.
     assert!(take_failed_recorders(&mut f.state).is_empty());
-    let expected = [
-        (CLIENT_TWO, 3, 2),
-        (CLIENT_THREE, 3, 2),
-        (CLIENT_THREE, 3, 2),
-        (CLIENT_TWO, 2, 4),
-        (CLIENT_THREE, 2, 4),
-        (CLIENT_THREE, 2, 4),
-    ]
-    .map(|(client, device, event)| receive(client, device, event));
-    assert_eq!(
-        receive_trace("record copies", "policy", &calls.lock().unwrap()),
-        expected
-    );
+    let expected = [(2, 3), (4, 2)]
+        .into_iter()
+        .flat_map(|(event, device)| {
+            [CLIENT_TWO, CLIENT_THREE, CLIENT_THREE].map(|client| {
+                expected_receive(
+                    client,
+                    None,
+                    EventSubject::Device(device),
+                    EventDescription::core(event),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(receive_trace("record copies", "policy", &calls.lock().unwrap()) == expected);
     assert_eq!(allowed, plain);
-    let categories: Vec<_> = split_frames(&denied, ClientByteOrder::LittleEndian)
-        .iter()
-        .map(|frame| frame[1])
-        .collect();
+    // Mutation: replace ClientDied with a 32-byte BadWindow error; its category alone is still 3.
     assert_eq!(
-        categories,
+        split_frames(&denied, ClientByteOrder::LittleEndian)
+            .iter()
+            .map(|frame| (frame[0], frame[1]))
+            .collect::<Vec<_>>(),
         [
-            x11rec::START_OF_DATA,
-            x11rec::CLIENT_STARTED,
-            x11rec::CLIENT_DIED,
-            x11rec::END_OF_DATA
+            (1, x11rec::START_OF_DATA),
+            (1, x11rec::CLIENT_STARTED),
+            (1, x11rec::CLIENT_DIED),
+            (1, x11rec::END_OF_DATA)
         ]
     );
 }

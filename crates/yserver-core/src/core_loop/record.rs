@@ -34,6 +34,7 @@ use crate::{
     nested::{RECORD_FIRST_ERROR, RECORD_MAJOR_OPCODE},
     resources::ROOT_WINDOW,
     server::ServerState,
+    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_MASTER_POINTER},
 };
 
 /// Xorg `LimitClients` default: the ceiling on a request's client count.
@@ -909,9 +910,8 @@ pub struct RecordedDeviceEvent {
     pub state: u16,
 }
 
-/// Xorg `RecordADeviceEvent` for a master-device core event: every enabled
-/// context's every RCAP whose device-event set holds the type records it,
-/// whichever client caused it.
+/// Xorg `RecordADeviceEvent` records each selected master-device core event in
+/// every matching RCAP. yserver checks Receive for each copy before writing.
 pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) {
     let mut targets: Vec<(Recorder, u8)> = Vec::new();
     for ctx in state.record.contexts.values() {
@@ -930,8 +930,8 @@ pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) 
                 continue;
             }
             let subject = EventSubject::Device(match event.event_type {
-                2 | 3 => 3,
-                4..=6 => 2,
+                2 | 3 => DEVICEID_MASTER_KEYBOARD,
+                4..=6 => DEVICEID_MASTER_POINTER,
                 _ => continue,
             });
             if !selected_copy_allowed(
