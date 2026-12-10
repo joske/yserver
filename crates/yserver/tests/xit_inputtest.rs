@@ -44,6 +44,13 @@ mod it {
         out[16 + 24..16 + 32].copy_from_slice(&dy.to_ne_bytes());
         out
     }
+    /// Relative motion on valuator 3, vertical scroll: no mapping yet.
+    pub fn vertical_scroll(v120: f64) -> Vec<u8> {
+        let mut out = header(1056, 2);
+        out[16 + 4] = 1 << 3;
+        out[16 + 16 + 3 * 8..16 + 16 + 4 * 8].copy_from_slice(&v120.to_ne_bytes());
+        out
+    }
     pub fn button(button: i32, press: bool) -> Vec<u8> {
         let mut out = header(1064, 4);
         out[12..16].copy_from_slice(&button.to_ne_bytes());
@@ -311,6 +318,8 @@ fn inputtest_events_reach_clients_before_sync_finished() {
         generic_events(&x.available()).contains(&(xi, 17)),
         "RawMotion"
     );
+    // Refused at runtime, logged; the sync is still answered.
+    pointer.send(&it::vertical_scroll(120.0));
     pointer.send(&it::button(1, true));
     assert!(
         generic_events(&x.available()).contains(&(xi, 15)),
@@ -361,6 +370,12 @@ fn inputtest_events_reach_clients_before_sync_finished() {
     assert!(
         log.contains(
             r#"inputtest: unsupported device "--absolute--": DeviceType "PointerAbsolute""#
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            r#"inputtest: unsupported input on "--device--": valuators past x/y have no mapping"#
         ),
         "{log}"
     );

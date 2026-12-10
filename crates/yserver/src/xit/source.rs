@@ -178,7 +178,20 @@ pub(super) fn translate(
             },
         ) => Err("absolute motion has no mapping".to_owned()),
         (_, Event::Unmapped(kind)) => Err(format!("message type {kind} has no mapping")),
-        (kind, event) => Err(format!("{event:?} on a {kind:?} device")),
+        (kind, event) => Err(format!("{} on a {kind:?} device", name(event))),
+    }
+}
+
+/// The message type of `event`, for a refusal (its valuators would make a
+/// `Debug` line kilobytes long).
+fn name(event: &Event) -> &'static str {
+    match event {
+        Event::ClientVersion { .. } => "client version",
+        Event::WaitForSync => "wait for sync",
+        Event::Motion { .. } => "motion",
+        Event::Button { .. } => "button",
+        Event::Key { .. } => "key",
+        Event::Unmapped(_) => "unmapped message",
     }
 }
 
@@ -260,9 +273,12 @@ fn serve(
                                 sender.send(Message::HostInput(event))?;
                             }
                         }
-                        Err(why) => {
-                            log::warn!("inputtest: \"{}\": {why}; message dropped", spec.identifier)
-                        }
+                        // Dropped, never approximated; tools/xit/compare.py
+                        // reports a failing test with this line as unsupported.
+                        Err(why) => log::warn!(
+                            "inputtest: unsupported input on \"{}\": {why}",
+                            spec.identifier
+                        ),
                     }
                 }
             }
@@ -277,8 +293,11 @@ mod tests {
         xinput::InputSourceId,
     };
 
-    use super::{DeviceKind, translate};
-    use crate::xit::wire::{Event, decode, encode};
+    use super::{DeviceKind, serve, translate};
+    use crate::xit::{
+        config::DeviceSpec,
+        wire::{self, Event, decode, encode},
+    };
 
     const ORIGIN: InputOrigin = InputOrigin::Physical(InputSourceId(0x1000));
 
@@ -407,5 +426,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn refused_input_sends_nothing_and_the_next_sync_is_answered() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+
+        use yserver_core::core_loop::{Message, channel, input_test::InputTestRequest};
+
+        let (_poll, sender, rx) = channel().unwrap();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let spec = DeviceSpec {
+            identifier: "--device--".to_owned(),
+            kind: DeviceKind::Pointer,
+            socket_path: std::path::PathBuf::new(),
+            floating: false,
+        };
+        let device =
+            std::thread::spawn(move || serve(&spec, InputSourceId(0x1000), &mut server, &sender));
+        client.write_all(&encode::client_version(1, 1)).unwrap();
+        let mut version = wire::server_version();
+        client.read_exact(&mut version).unwrap();
+        // Vertical scroll (axis 3) has no mapping: refused, not fabricated.
+        client
+            .write_all(&encode::motion(false, &[(3, 120.0, None)]))
+            .unwrap();
+        client.write_all(&encode::wait_for_sync()).unwrap();
+        let (_, message) = rx.recv_tagged_timeout(Duration::from_secs(10)).unwrap();
+        let Message::InputTest(InputTestRequest::Sync { reply }) = message else {
+            panic!("the refused motion reached the core: {message:?}");
+        };
+        reply.send(()).unwrap();
+        let mut finished = wire::sync_finished();
+        client.read_exact(&mut finished).unwrap();
+        assert_eq!(finished, wire::sync_finished());
+        drop(client);
+        device.join().unwrap().unwrap();
+        assert!(rx.try_recv_all().next().is_none());
     }
 }

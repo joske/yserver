@@ -94,6 +94,18 @@ class Check(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(out["unsupported"], [("A.abs", '"--device--": DeviceType "PointerAbsolute"')])
 
+    def test_a_runtime_refusal_is_unsupported(self):
+        refusal = 'inputtest: unsupported input on "--device--": valuators past x/y have no mapping\n'
+        out, failures = self.run_check(
+            {"A.ok": None, "A.scroll": None},
+            {"A.ok": None, "A.scroll": "Expected equality"},
+            logs={"A.scroll": refusal * 2},
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            out["unsupported"], [("A.scroll", 'input on "--device--": valuators past x/y have no mapping')]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,9 @@ import xml.etree.ElementTree as ET
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RESULTS = os.path.join(ROOT, "target", "xit", "results")
-UNSUPPORTED = re.compile(r'inputtest: unsupported device "([^"]*)": (.*)')
+# yserver refused a device of the config, or dropped input it has no mapping
+# for: the test says nothing about the protocol.
+UNSUPPORTED = re.compile(r'inputtest: unsupported (device|input on) "([^"]*)": (.*)')
 # Harness messages that mean the test never got to check anything.
 HARNESS = (
     "Failed to open connection to display",
@@ -86,9 +88,12 @@ def classify(xorg, ys, yserver_xml):
     for test in sorted(set(xorg) | set(ys)):
         x, y = xorg.get(test), ys.get(test)
         if y and y[0] == "fail":
-            refused = UNSUPPORTED.findall(log_of(yserver_xml, test))
+            refused = dict.fromkeys(
+                f'"{d}": {r}' if what == "device" else f'input on "{d}": {r}'
+                for what, d, r in UNSUPPORTED.findall(log_of(yserver_xml, test))
+            )
             if refused:
-                out["unsupported"].append((test, "; ".join(f'"{d}": {r}' for d, r in refused)))
+                out["unsupported"].append((test, "; ".join(refused)))
                 continue
         if x is None or y is None:
             out["did not run"].append((test, f"missing from {'xorg' if x is None else 'yserver'} results"))
