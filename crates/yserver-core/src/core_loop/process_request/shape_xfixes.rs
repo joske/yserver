@@ -1,7 +1,8 @@
 use crate::{
+    access::{EventBatch, EventDescription, EventSubject},
     backend::{Backend, OriginContext},
     core_loop::{
-        fanout::fanout_event_to_clients,
+        fanout::fanout_event_to_clients_with_receive,
         process_request::{
             RequestOutcome, XFIXES_MAJOR_OPCODE, XI2_FIRST_ERROR, emit_x11_error,
             emit_x11_error_with_minor, gc_pixmap_cursor::release_displaced_gc_pixmaps,
@@ -173,19 +174,31 @@ pub(super) fn emit_shape_notify(state: &mut ServerState, window: ResourceId, kin
     let shaped = crate::nested::shape_kind_is_set(state, window, kind);
     let extents = crate::nested::shape_region_or_default(state, window, kind).extents_rect();
     let server_time = state.timestamp_now();
-    let _dropped = fanout_event_to_clients(state, &targets, |buf, seq, order| {
-        yserver_protocol::x11::shape::encode_shape_notify_event(
-            buf,
-            seq,
-            order,
-            crate::nested::SHAPE_FIRST_EVENT,
-            kind,
-            window.0,
-            extents,
-            shaped,
-            server_time,
-        );
-    });
+    let description = EventDescription::extension(
+        crate::nested::SHAPE_FIRST_EVENT,
+        crate::nested::SHAPE_MAJOR_OPCODE,
+        0,
+    );
+    let events = EventBatch::new(std::slice::from_ref(&description));
+    let _dropped = fanout_event_to_clients_with_receive(
+        state,
+        &targets,
+        EventSubject::Window(window),
+        &events,
+        |buf, seq, order| {
+            yserver_protocol::x11::shape::encode_shape_notify_event(
+                buf,
+                seq,
+                order,
+                crate::nested::SHAPE_FIRST_EVENT,
+                kind,
+                window.0,
+                extents,
+                shaped,
+                server_time,
+            );
+        },
+    );
 }
 
 /// Compact one-line dump of a SHAPE region's rectangles for the
@@ -821,24 +834,36 @@ pub(crate) fn emit_xfixes_cursor_notify(state: &mut ServerState, backend: &mut d
         return;
     }
     selections.sort_unstable();
+    let description = EventDescription::extension(
+        crate::nested::XFIXES_FIRST_EVENT + 1,
+        crate::nested::XFIXES_MAJOR_OPCODE,
+        1,
+    );
+    let events = EventBatch::new(std::slice::from_ref(&description));
     let name = state
         .resources
         .cursor_name_for_host(change.host_xid)
         .map_or(0, |atom| atom.0);
     let timestamp = state.timestamp_now();
     for (client, window) in selections {
-        let _dropped = fanout_event_to_clients(state, &[ClientId(client)], |buf, seq, order| {
-            x11xfixes::encode_cursor_notify_event(
-                buf,
-                order,
-                crate::nested::XFIXES_FIRST_EVENT,
-                seq,
-                window,
-                change.serial,
-                timestamp,
-                name,
-            );
-        });
+        let _dropped = fanout_event_to_clients_with_receive(
+            state,
+            &[ClientId(client)],
+            EventSubject::Window(ResourceId(window)),
+            &events,
+            |buf, seq, order| {
+                x11xfixes::encode_cursor_notify_event(
+                    buf,
+                    order,
+                    crate::nested::XFIXES_FIRST_EVENT,
+                    seq,
+                    window,
+                    change.serial,
+                    timestamp,
+                    name,
+                );
+            },
+        );
     }
 }
 

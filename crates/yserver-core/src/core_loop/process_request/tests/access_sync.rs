@@ -1,4 +1,5 @@
 use super::{
+    access_notify_support::{ExpectedReceive, receive_trace, request_opcodes},
     access_resources::{
         RecordedResourceExpectation, expected_resource_checks, resource_request, words,
     },
@@ -258,6 +259,7 @@ fn sync_resource_calls(
         match call.hook {
             ExtensionHook::Resource => resources.push(call.clone()),
             ExtensionHook::Dispatch => dispatches.push(call),
+            ExtensionHook::Receive => panic!("unexpected Receive for request {:?}", call.request),
             hook => panic!("unexpected {hook:?} for request {:?}", call.request),
         }
     }
@@ -903,9 +905,10 @@ fn await_denied_second_counter_installs_nothing() {
 }
 
 #[test]
-#[should_panic(expected = "unexpected Receive")]
 fn sync_await_resource_checks_reject_unexpected_receive() {
-    // Mutation: restore the Resource-only prefilter in expected_sync_resource_checks; this must stop panicking.
+    // Mutations: filter Receive records in the resource table or whitelist a
+    // valid Global AlarmNotify in sync_resource_calls; each rejection below must fail.
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use yserver_protocol::x11::sync;
 
     let mut fixture = sync_access_fixture();
@@ -913,7 +916,7 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
     let created = sync_access_request(&mut fixture, sync::CREATE_COUNTER, &create);
     assert_no_error(&created, "Await counter fixture");
 
-    let calls = Arc::new(Mutex::new(vec![RecordedExtensionCheck {
+    let await_receive = RecordedExtensionCheck {
         hook: ExtensionHook::Receive,
         client: CLIENT,
         extension: "TEST".to_owned(),
@@ -931,7 +934,32 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
         events: None,
         owner: None,
         target_owner: None,
-    }]));
+    };
+    let alarm_receive = RecordedExtensionCheck {
+        hook: ExtensionHook::Receive,
+        client: CLIENT,
+        extension: "SYNC".to_owned(),
+        request: Some(RequestOpcodes {
+            major: 142,
+            minor: sync::CHANGE_ALARM,
+        }),
+        peer: None,
+        admission: None,
+        target: None,
+        property: None,
+        mode: None,
+        send: None,
+        receive: Some(crate::access::EventSubject::Global),
+        events: Some(vec![crate::access::EventDescription::extension(
+            crate::nested::SYNC_FIRST_EVENT + 1,
+            crate::nested::SYNC_MAJOR_OPCODE,
+            1,
+        )]),
+        owner: None,
+        target_owner: None,
+    };
+    let receives = [await_receive, alarm_receive.clone()];
+    let calls = Arc::new(Mutex::new(Vec::new()));
     fixture
         .state
         .install_access_policy(Arc::new(RecordingExtensionPolicy::denying_resource(
@@ -953,7 +981,21 @@ fn sync_await_resource_checks_reject_unexpected_receive() {
     let bytes = sync_access_request(&mut fixture, sync::AWAIT, &await_body);
 
     assert_sync_error(&bytes, DENY_ERROR.code, DENY_ERROR.value, sync::AWAIT, 1);
-    expected_sync_resource_checks(&calls.lock().unwrap());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| expected_sync_resource_checks(
+            &receives
+        )))
+        .is_err(),
+        "resource table rejects synthetic Receive records"
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| sync_resource_calls(
+            &[alarm_receive],
+            &[]
+        )))
+        .is_err(),
+        "resource call sweeps reject a valid AlarmNotify Receive record"
+    );
 }
 
 #[test]
@@ -1509,8 +1551,33 @@ fn sync_alarm_resource_requests_present_expected_checks() {
 
     let request = |minor| Some(RequestOpcodes { major: 142, minor });
     let recorded = calls.lock().unwrap();
+    let alarm_description = crate::access::EventDescription::extension(
+        crate::nested::SYNC_FIRST_EVENT + 1,
+        crate::nested::SYNC_MAJOR_OPCODE,
+        1,
+    );
+    let expected_alarm_receives = [sync::CREATE_ALARM, sync::CHANGE_ALARM, sync::DESTROY_ALARM]
+        .into_iter()
+        .map(|minor| ExpectedReceive {
+            client: CLIENT,
+            request: request_opcodes(142, minor),
+            subject: crate::access::EventSubject::Global,
+            events: vec![alarm_description],
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        receive_trace("SYNC alarm ASK", "allow-all", &recorded),
+        expected_alarm_receives
+    );
+    // The AlarmNotify calls are asserted exactly above; keep the shared resource
+    // assertion strict by passing it only the remaining resource and dispatch calls.
+    let resource_and_dispatch_calls = recorded
+        .iter()
+        .filter(|call| call.hook != ExtensionHook::Receive)
+        .cloned()
+        .collect::<Vec<_>>();
     let resource_calls = sync_resource_calls(
-        &recorded,
+        &resource_and_dispatch_calls,
         &[
             (CLIENT, sync::AWAIT),
             (CLIENT, sync::CREATE_ALARM),

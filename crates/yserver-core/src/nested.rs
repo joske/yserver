@@ -61,19 +61,19 @@ pub(crate) const XI2_MAJOR_OPCODE: u8 = 137;
 pub(crate) const XI2_FIRST_EVENT: u8 = 66;
 pub(crate) const XI2_FIRST_ERROR: u8 = 157;
 
-const XFIXES_MAJOR_OPCODE: u8 = 140;
+pub(crate) const XFIXES_MAJOR_OPCODE: u8 = 140;
 pub(crate) const XFIXES_FIRST_EVENT: u8 = 87; // matches Xorg: Selection=87, Cursor=88
 pub(crate) const XFIXES_FIRST_ERROR: u8 = 163;
 
-const SHAPE_MAJOR_OPCODE: u8 = 141;
+pub(crate) const SHAPE_MAJOR_OPCODE: u8 = 141;
 pub(crate) const SHAPE_FIRST_EVENT: u8 = 64; // matches Xorg: ShapeNotify=64
 const SHAPE_FIRST_ERROR: u8 = 0; // SHAPE defines no errors (match Xorg: first_error=0)
 
-const SYNC_MAJOR_OPCODE: u8 = 142;
+pub(crate) const SYNC_MAJOR_OPCODE: u8 = 142;
 pub(crate) const SYNC_FIRST_EVENT: u8 = 83; // matches Xorg: Counter=83, Alarm=84
 pub(crate) const SYNC_FIRST_ERROR: u8 = 164;
 
-const DAMAGE_MAJOR_OPCODE: u8 = 143;
+pub(crate) const DAMAGE_MAJOR_OPCODE: u8 = 143;
 pub(crate) const DAMAGE_FIRST_EVENT: u8 = 91; // matches Xorg: DamageNotify=91
 const DAMAGE_FIRST_ERROR: u8 = 167;
 

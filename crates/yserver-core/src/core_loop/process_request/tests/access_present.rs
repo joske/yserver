@@ -36,18 +36,20 @@ struct PresentAccessFixture {
 }
 
 #[derive(Clone)]
-struct PixmapArgs {
-    window: ResourceId,
-    pixmap: ResourceId,
-    valid: ResourceId,
-    update: ResourceId,
-    target_crtc: ResourceId,
-    wait_fence: ResourceId,
-    idle_fence: ResourceId,
-    options: u32,
-    divisor: u64,
-    remainder: u64,
-    notifies: Vec<(ResourceId, u32)>,
+pub(super) struct PixmapArgs {
+    pub(super) window: ResourceId,
+    pub(super) pixmap: ResourceId,
+    pub(super) serial: u32,
+    pub(super) valid: ResourceId,
+    pub(super) update: ResourceId,
+    pub(super) target_crtc: ResourceId,
+    pub(super) wait_fence: ResourceId,
+    pub(super) idle_fence: ResourceId,
+    pub(super) options: u32,
+    pub(super) target_msc: u64,
+    pub(super) divisor: u64,
+    pub(super) remainder: u64,
+    pub(super) notifies: Vec<(ResourceId, u32)>,
 }
 
 impl Default for PixmapArgs {
@@ -55,12 +57,14 @@ impl Default for PixmapArgs {
         Self {
             window: WINDOW,
             pixmap: PIXMAP,
+            serial: 7,
             valid: VALID_REGION,
             update: UPDATE_REGION,
             target_crtc: CRTC,
             wait_fence: WAIT_FENCE,
             idle_fence: IDLE_FENCE,
             options: 0,
+            target_msc: 0,
             divisor: 0,
             remainder: 0,
             notifies: Vec::new(),
@@ -69,20 +73,22 @@ impl Default for PixmapArgs {
 }
 
 #[derive(Clone)]
-struct PixmapSyncedArgs {
-    window: ResourceId,
-    pixmap: ResourceId,
-    valid: ResourceId,
-    update: ResourceId,
-    target_crtc: ResourceId,
-    acquire_syncobj: ResourceId,
-    release_syncobj: ResourceId,
-    acquire_value: u64,
-    release_value: u64,
-    options: u32,
-    divisor: u64,
-    remainder: u64,
-    notifies: Vec<(ResourceId, u32)>,
+pub(super) struct PixmapSyncedArgs {
+    pub(super) window: ResourceId,
+    pub(super) pixmap: ResourceId,
+    pub(super) serial: u32,
+    pub(super) valid: ResourceId,
+    pub(super) update: ResourceId,
+    pub(super) target_crtc: ResourceId,
+    pub(super) acquire_syncobj: ResourceId,
+    pub(super) release_syncobj: ResourceId,
+    pub(super) acquire_value: u64,
+    pub(super) release_value: u64,
+    pub(super) options: u32,
+    pub(super) target_msc: u64,
+    pub(super) divisor: u64,
+    pub(super) remainder: u64,
+    pub(super) notifies: Vec<(ResourceId, u32)>,
 }
 
 impl Default for PixmapSyncedArgs {
@@ -90,6 +96,7 @@ impl Default for PixmapSyncedArgs {
         Self {
             window: WINDOW,
             pixmap: PIXMAP,
+            serial: 8,
             valid: VALID_REGION,
             update: UPDATE_REGION,
             target_crtc: CRTC,
@@ -98,6 +105,7 @@ impl Default for PixmapSyncedArgs {
             acquire_value: 1,
             release_value: 2,
             options: 0,
+            target_msc: 0,
             divisor: 0,
             remainder: 0,
             notifies: Vec::new(),
@@ -219,7 +227,7 @@ fn present_access_fixture() -> PresentAccessFixture {
     }
 }
 
-fn test_output(
+pub(super) fn test_output(
     output_id: u32,
     crtc_id: u32,
     connected: bool,
@@ -247,9 +255,15 @@ fn test_output(
     }
 }
 
-fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
+pub(super) fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
     let mut body = Vec::with_capacity(68 + args.notifies.len() * 8);
-    for word in [args.window.0, args.pixmap.0, 7, args.valid.0, args.update.0] {
+    for word in [
+        args.window.0,
+        args.pixmap.0,
+        args.serial,
+        args.valid.0,
+        args.update.0,
+    ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
     body.extend_from_slice(&0i16.to_le_bytes());
@@ -263,7 +277,7 @@ fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
     ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
-    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&args.target_msc.to_le_bytes());
     body.extend_from_slice(&args.divisor.to_le_bytes());
     body.extend_from_slice(&args.remainder.to_le_bytes());
     for (window, serial) in &args.notifies {
@@ -273,9 +287,15 @@ fn pixmap_body(args: &PixmapArgs) -> Vec<u8> {
     body
 }
 
-fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
+pub(super) fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     let mut body = Vec::with_capacity(84 + args.notifies.len() * 8);
-    for word in [args.window.0, args.pixmap.0, 8, args.valid.0, args.update.0] {
+    for word in [
+        args.window.0,
+        args.pixmap.0,
+        args.serial,
+        args.valid.0,
+        args.update.0,
+    ] {
         body.extend_from_slice(&word.to_le_bytes());
     }
     body.extend_from_slice(&0i16.to_le_bytes());
@@ -291,7 +311,7 @@ fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     body.extend_from_slice(&args.release_value.to_le_bytes());
     body.extend_from_slice(&args.options.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&args.target_msc.to_le_bytes());
     body.extend_from_slice(&args.divisor.to_le_bytes());
     body.extend_from_slice(&args.remainder.to_le_bytes());
     for (window, serial) in &args.notifies {
@@ -301,7 +321,7 @@ fn pixmap_synced_body(args: &PixmapSyncedArgs) -> Vec<u8> {
     body
 }
 
-fn select_input_body(event_id: ResourceId, window: ResourceId, mask: u32) -> Vec<u8> {
+pub(super) fn select_input_body(event_id: ResourceId, window: ResourceId, mask: u32) -> Vec<u8> {
     [event_id.0, window.0, mask]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -934,7 +954,11 @@ fn present_resource_ask_rows_report_every_target_in_order() {
             Decision::Allow,
             Arc::clone(&calls),
         )));
-    let _ = dispatch_present(&mut fixture, present::NOTIFY_MSC, &notify_msc_body(WINDOW));
+    let _ = dispatch_present(
+        &mut fixture,
+        present::NOTIFY_MSC,
+        &notify_msc_body(WINDOW, 0),
+    );
     assert_resource_calls(
         &resource_calls(&calls.lock().unwrap()),
         &[(
@@ -1042,12 +1066,12 @@ fn present_resource_ask_rows_report_every_target_in_order() {
     );
 }
 
-fn notify_msc_body(window: ResourceId) -> Vec<u8> {
+pub(super) fn notify_msc_body(window: ResourceId, target_msc: u64) -> Vec<u8> {
     let mut body = Vec::with_capacity(32);
     body.extend_from_slice(&window.0.to_le_bytes());
     body.extend_from_slice(&11u32.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&target_msc.to_le_bytes());
     body.extend_from_slice(&0u64.to_le_bytes());
     body.extend_from_slice(&0u64.to_le_bytes());
     body

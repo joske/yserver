@@ -1,20 +1,21 @@
 use super::{
     access_notify_support::*,
+    access_resources::words,
     extensions::{ExtensionHook, RecordedExtensionCheck},
     *,
 };
 use crate::{
     access::{Decision, DenyError, EventDescription},
-    backend::recording::RecordedCall,
+    backend::{PixmapHandle, recording::RecordedCall},
     core_loop::client_io::{self, WriteOutcome},
     resources::ROOT_WINDOW,
-    server::PresentEventSelection,
+    server::{DamageObject, MitShmSegment, PresentEventSelection},
     transport::Transport,
 };
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use yserver_protocol::x11::{
     ClientByteOrder, CreateGcRequest, CreatePixmapRequest, CreateWindowRequest, RequestHeader,
-    ResourceId, SequenceNumber, present as x11present,
+    ResourceId, SequenceNumber, damage as x11damage, mit_shm as x11shm, present as x11present,
 };
 
 const DENY: DenyError = DenyError {
@@ -424,6 +425,238 @@ fn receive_calls(calls: &[RecordedExtensionCheck]) -> Vec<&RecordedExtensionChec
         .iter()
         .filter(|call| call.hook == ExtensionHook::Receive)
         .collect()
+}
+
+fn run_await_counter_notify(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionCheck>) {
+    const COUNTER: ResourceId = ResourceId(0x0061_0080);
+    let mut fixture = NotifyFixture::new();
+    fixture.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    let counter_body = words(&[COUNTER.0, 0, 0]);
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(1),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::CREATE_COUNTER,
+                length_units: 4,
+            },
+            &counter_body,
+        )
+        .expect("CreateCounter through production dispatcher");
+
+    let calls = deny_receive.then(|| {
+        fixture.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(DENY)
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let await_body = words(&[
+        COUNTER.0,
+        x11sync::VALUE_TYPE_ABSOLUTE,
+        0,
+        5,
+        x11sync::TEST_POSITIVE_COMPARISON,
+        0,
+        0,
+    ]);
+    fixture
+        .request(
+            NOTIFY_RECEIVER_DENIED,
+            SequenceNumber(1),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::AWAIT,
+                length_units: 8,
+            },
+            &await_body,
+        )
+        .expect("Await through production dispatcher");
+    assert!(
+        fixture
+            .state
+            .sync_awaits
+            .contains_key(&NOTIFY_RECEIVER_DENIED.0)
+    );
+
+    let set_counter_body = words(&[COUNTER.0, 0, 10]);
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(2),
+            RequestHeader {
+                opcode: 142,
+                data: x11sync::SET_COUNTER,
+                length_units: 4,
+            },
+            &set_counter_body,
+        )
+        .expect("SetCounter through production dispatcher");
+
+    let bytes = fixture.drain(NOTIFY_RECEIVER_DENIED);
+    let calls = calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone());
+    (bytes, calls)
+}
+
+// Mutation: route fire_await's CounterNotify batch through checked fanout;
+// the deny-all run must still record zero Receive calls and preserve the bytes.
+#[test]
+fn receive_exempt_await_counter_notify() {
+    let (baseline, baseline_calls) = run_await_counter_notify(false);
+    assert!(receive_calls(&baseline_calls).is_empty());
+    assert_eq!(baseline.len(), 32);
+    assert_eq!(baseline[0], crate::nested::SYNC_FIRST_EVENT);
+
+    let (denied, denied_calls) = run_await_counter_notify(true);
+    assert!(
+        receive_calls(&denied_calls).is_empty(),
+        "Await CounterNotify is exempt from Receive"
+    );
+    assert_eq!(
+        denied, baseline,
+        "deny-all Receive preserves the exempt CounterNotify frame"
+    );
+}
+
+const SHM_NOTIFY_DRAWABLE: ResourceId = ResourceId(0x0062_0001);
+const SHM_NOTIFY_GC: ResourceId = ResourceId(0x0062_0002);
+const SHM_NOTIFY_SEGMENT: ResourceId = ResourceId(0x0062_0003);
+const SHM_NOTIFY_DAMAGE: u32 = 0x0062_0004;
+
+fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionCheck>) {
+    let mut fixture = NotifyFixture::new();
+    fixture.state.resources.create_pixmap(
+        NOTIFY_SENDER,
+        CreatePixmapRequest {
+            depth: 24,
+            pixmap: SHM_NOTIFY_DRAWABLE,
+            drawable: ROOT_WINDOW,
+            width: 4,
+            height: 4,
+        },
+    );
+    assert!(
+        fixture
+            .state
+            .resources
+            .set_pixmap_host_xid(SHM_NOTIFY_DRAWABLE, PixmapHandle::from_raw_for_test(0x6201),)
+    );
+    fixture.state.resources.create_gc(
+        NOTIFY_SENDER,
+        x11::create_gc_request(&words(&[SHM_NOTIFY_GC.0, SHM_NOTIFY_DRAWABLE.0, 0]))
+            .expect("zero-mask test GC request"),
+    );
+
+    let shm_fd =
+        crate::anon_shm::create_anon_shm(c"access-notify-exempt-test").expect("create test SHM fd");
+    assert_eq!(unsafe { libc::ftruncate(shm_fd.as_raw_fd(), 4096) }, 0);
+    let segment = MitShmSegment::from_fd(NOTIFY_SENDER, shm_fd.into_raw_fd(), false)
+        .expect("map test SHM segment");
+    fixture
+        .state
+        .mit_shm_segments
+        .insert(SHM_NOTIFY_SEGMENT.0, segment);
+    fixture.state.damage_objects.insert(
+        SHM_NOTIFY_DAMAGE,
+        DamageObject {
+            owner: NOTIFY_SENDER,
+            drawable: SHM_NOTIFY_DRAWABLE,
+            level: x11damage::report_level::RAW_RECTANGLES,
+            rects: Vec::new(),
+            pending_notify_fired: false,
+            last_reported_geometry: None,
+            list_pos: 1,
+            created: 1,
+        },
+    );
+
+    let calls = deny_receive.then(|| {
+        fixture.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(DENY)
+            } else {
+                Decision::Allow
+            }
+        })
+    });
+    let body = super::access_shm::put_image_body(
+        SHM_NOTIFY_DRAWABLE,
+        SHM_NOTIFY_GC,
+        SHM_NOTIFY_SEGMENT,
+        true,
+    );
+    assert_eq!(body[26], 1, "ShmPutImage send_event byte");
+    let length_units = u32::try_from(1 + body.len().div_ceil(4)).unwrap();
+    fixture
+        .request(
+            NOTIFY_SENDER,
+            SequenceNumber(0x34),
+            RequestHeader {
+                opcode: 130,
+                data: x11shm::PUT_IMAGE,
+                length_units,
+            },
+            &body,
+        )
+        .expect("ShmPutImage through production dispatcher");
+    let bytes = fixture.drain(NOTIFY_SENDER);
+    let calls = calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone());
+    (bytes, calls)
+}
+
+// Mutations: route ShmCompletion through checked fanout (a second Receive and
+// no Completion), or append a BadAccess frame to the deny-all stream (the
+// exact-stream assertion below must fail).
+#[test]
+fn receive_exempt_shm_completion() {
+    let (baseline, baseline_calls) = run_shm_completion(false);
+    assert!(receive_calls(&baseline_calls).is_empty());
+    assert_eq!(baseline.len() % 32, 0);
+    let baseline_frames: Vec<_> = baseline.chunks_exact(32).collect();
+    let baseline_damage: Vec<_> = baseline_frames
+        .iter()
+        .filter(|frame| frame[0] == crate::nested::DAMAGE_FIRST_EVENT)
+        .collect();
+    let baseline_completion: Vec<_> = baseline_frames
+        .iter()
+        .filter(|frame| frame[0] == 65) // MIT-SHM ShmCompletion
+        .collect();
+    assert_eq!(baseline_damage.len(), 1, "PutImage produced DamageNotify");
+    assert_eq!(baseline_completion.len(), 1, "PutImage produced Completion");
+
+    let (denied, denied_calls) = run_shm_completion(true);
+    assert_eq!(
+        denied.as_slice(),
+        *baseline_completion[0],
+        "deny-all stream contains only the unchanged Completion frame, with no DamageNotify"
+    );
+
+    let receives = receive_calls(&denied_calls);
+    assert_eq!(receives.len(), 1, "only DamageNotify asks Receive");
+    assert_eq!(receives[0].client, NOTIFY_SENDER);
+    assert_eq!(
+        receives[0].receive,
+        Some(crate::access::EventSubject::Drawable(SHM_NOTIFY_DRAWABLE))
+    );
+    assert_eq!(
+        receives[0].events,
+        Some(vec![EventDescription::extension(
+            crate::nested::DAMAGE_FIRST_EVENT,
+            crate::nested::DAMAGE_MAJOR_OPCODE,
+            0,
+        )])
+    );
+    assert_eq!(
+        receives[0].request,
+        Some(crate::access::RequestOpcodes {
+            major: 130,
+            minor: x11shm::PUT_IMAGE,
+        })
+    );
 }
 
 // Mutations: change a no-policy GraphicsExpose/NoExpose/MappingNotify field
@@ -898,8 +1131,7 @@ fn run_present_configure(
     (output, receives, position)
 }
 
-// Mutations: change any no-policy XI1/XKB/Present/XFIXES event byte or padding;
-// suppress XI1/XKB/Present/XFIXES output when Receive denies the core event.
+// Mutation: bypass Present ConfigureNotify's Receive decision; the deny-all Present/core stream must still be empty.
 #[test]
 fn receive_deny_all_keeps_later_extension_writers() {
     let (xi_baseline, _, baseline_keymap) = run_xi_mapping(false);
@@ -1057,22 +1289,50 @@ fn receive_deny_all_keeps_later_extension_writers() {
         "complete no-policy Present and core ConfigureNotify frames"
     );
     let (present_allow, allow_calls, allow_position) = run_present_configure(Some(false));
-    assert_eq!(
-        receive_calls(&allow_calls).len(),
-        1,
-        "one core ConfigureNotify Receive hook"
+    let present_receive = crate::access::EventDescription::extension(
+        35,
+        145,
+        u16::from(x11present::EVENT_CONFIGURE_NOTIFY),
     );
+    let core_receive = crate::access::EventDescription::core(22);
+    let configure_request = Some(crate::access::RequestOpcodes {
+        major: 12,
+        minor: 0,
+    });
+    let expected_receives = [
+        crate::access::EventSubject::Window(NOTIFY_WINDOW),
+        crate::access::EventSubject::Window(NOTIFY_WINDOW),
+    ];
+    let present_allow_receives = receive_calls(&allow_calls);
+    assert_eq!(present_allow_receives.len(), 2);
+    assert_eq!(present_allow_receives[0].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_allow_receives[0].receive,
+        Some(expected_receives[0])
+    );
+    assert_eq!(
+        present_allow_receives[0].events,
+        Some(vec![present_receive])
+    );
+    assert_eq!(present_allow_receives[0].request, configure_request);
+    assert_eq!(present_allow_receives[1].client, NOTIFY_SENDER);
+    assert_eq!(
+        present_allow_receives[1].receive,
+        Some(expected_receives[1])
+    );
+    assert_eq!(present_allow_receives[1].events, Some(vec![core_receive]));
+    assert_eq!(present_allow_receives[1].request, configure_request);
     assert_eq!(allow_position, baseline_position);
     let (present_denied, deny_calls, denied_position) = run_present_configure(Some(true));
     assert_eq!(
         present_denied,
-        literal_present_configure(4),
-        "complete Present frame survives Receive denial"
+        Vec::<u8>::new(),
+        "deny-all Receive omits Present and core ConfigureNotify frames"
     );
     assert_eq!(
-        receive_calls(&deny_calls).len(),
-        1,
-        "one Receive hook before the core event"
+        receive_calls(&deny_calls),
+        present_allow_receives,
+        "denial preserves the exact Receive calls"
     );
     assert_eq!(
         denied_position, baseline_position,
@@ -1083,32 +1343,19 @@ fn receive_deny_all_keeps_later_extension_writers() {
         "Allow policy preserves fixed wire bytes"
     );
 
-    let (xfixes_baseline, _, xfixes_baseline_bounds) =
-        super::access_notify_selection::run_xfixes_owner_change(false);
-    let (xfixes_denied, xfixes_calls, xfixes_denied_bounds) =
-        super::access_notify_selection::run_xfixes_owner_change(true);
-    super::access_notify_selection::assert_xfixes_event_matches_except_timestamps(
-        &xfixes_denied[1],
-        xfixes_denied_bounds,
-        &xfixes_baseline[1],
-        xfixes_baseline_bounds,
-    );
+    let (xfixes_baseline, _) = super::access_notify_selection::run_xfixes_owner_change(false);
+    let (xfixes_denied, _) = super::access_notify_selection::run_xfixes_owner_change(true);
     assert_eq!(
-        xfixes_denied[1].first(),
+        xfixes_baseline[1].first(),
         Some(&crate::nested::XFIXES_FIRST_EVENT),
-        "XFIXES event arrives under deny-all Receive"
+        "no-policy baseline still carries the XFIXES event"
+    );
+    assert!(
+        xfixes_denied[1].is_empty(),
+        "deny-all Receive omits the selected XFIXES copy"
     );
     assert!(
         xfixes_denied[0].is_empty(),
         "denied core SelectionClear is omitted"
-    );
-    assert_eq!(
-        receive_calls(&xfixes_calls).len(),
-        1,
-        "only SelectionClear has a hook"
-    );
-    assert_eq!(
-        receive_calls(&xfixes_calls)[0].events,
-        Some(vec![EventDescription::core(29)])
     );
 }

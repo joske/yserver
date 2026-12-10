@@ -1,8 +1,12 @@
 use crate::{
-    access::{AccessMode, Creation, RequestOpcodes, ResourceKind, ResourceTarget},
+    access::{
+        AccessMode, Creation, EventBatch, EventDescription, EventSubject, RequestOpcodes,
+        ResourceKind, ResourceTarget,
+    },
     backend::{Backend, OriginContext},
     core_loop::{
         damage_fanout::accumulate_damage_to_state,
+        fanout::receive_allows,
         process_request::{
             PRESENT_ALL_OPTIONS, PresentDomainSelection, RANDR_BAD_CRTC, RequestOutcome,
             SYNC_BAD_FENCE, XFIXES_BAD_REGION, check_resource, emit_x11_error_with_minor,
@@ -192,6 +196,11 @@ fn fire_present_idle_notify_now(
     const PRESENT_MAJOR_OPCODE: u8 = 145;
     /// `PresentEventMaskIdleNotify`.
     const IDLE_NOTIFY_MASK: u32 = 0x4;
+    let idle_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_IDLE_NOTIFY),
+    );
 
     let window = ResourceId(event.dst_host_xid);
     let pixmap_xid = event.host_xid;
@@ -211,6 +220,15 @@ fn fire_present_idle_notify_now(
 
     for (eid, owner, mask) in targets {
         if mask & IDLE_NOTIFY_MASK == 0 {
+            continue;
+        }
+        if !present_copy_allowed(
+            state,
+            owner,
+            Some(event.client_id),
+            window,
+            idle_description,
+        ) {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner.0) else {
@@ -2279,6 +2297,7 @@ pub(super) fn handle_present_request(
                 if satisfied {
                     fire_present_notify_msc_complete_events(
                         state,
+                        client_id,
                         byte_order,
                         PRESENT_MAJOR_OPCODE,
                         req.window,
@@ -2769,6 +2788,16 @@ pub(crate) fn fire_present_completion_events_at(
     const COMPLETE_NOTIFY_MASK: u32 = 0x2;
     /// `PresentEventMaskIdleNotify`.
     const IDLE_NOTIFY_MASK: u32 = 0x4;
+    let idle_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_IDLE_NOTIFY),
+    );
+    let complete_description = EventDescription::extension(
+        35,
+        PRESENT_MAJOR_OPCODE,
+        u16::from(x11present::EVENT_COMPLETE_NOTIFY),
+    );
 
     let window = ResourceId(event.dst_host_xid);
     // Report the provenance-aware display sample selected by the caller.
@@ -2806,6 +2835,27 @@ pub(crate) fn fire_present_completion_events_at(
     );
 
     for (eid, owner, mask) in targets {
+        let idle_allowed = emit_idle
+            && mask & IDLE_NOTIFY_MASK != 0
+            && present_copy_allowed(
+                state,
+                owner,
+                Some(event.client_id),
+                window,
+                idle_description,
+            );
+        let complete_allowed = emit_complete
+            && mask & COMPLETE_NOTIFY_MASK != 0
+            && present_copy_allowed(
+                state,
+                owner,
+                Some(event.client_id),
+                window,
+                complete_description,
+            );
+        if !idle_allowed && !complete_allowed {
+            continue;
+        }
         let Some(client) = state.clients.get_mut(&owner.0) else {
             continue;
         };
@@ -2825,7 +2875,7 @@ pub(crate) fn fire_present_completion_events_at(
         // CompleteNotify fires on vblank afterwards. Mesa's
         // loader_dri3 expects this order — flipping it makes
         // vkAcquireNextImage hang on the second frame.
-        if emit_idle && mask & IDLE_NOTIFY_MASK != 0 {
+        if idle_allowed {
             let ev = x11present::encode_idle_notify(
                 byte_order,
                 seq,
@@ -2846,7 +2896,7 @@ pub(crate) fn fire_present_completion_events_at(
                 client.outbound.len(),
             );
         }
-        if emit_complete && mask & COMPLETE_NOTIFY_MASK != 0 {
+        if complete_allowed {
             let ev = x11present::encode_complete_notify(
                 byte_order,
                 seq,
@@ -2930,6 +2980,19 @@ fn send_present_configure_notify(
         if mask & x11present::EVENT_MASK_CONFIGURE_NOTIFY == 0 {
             continue;
         }
+        if !present_copy_allowed(
+            state,
+            owner,
+            None,
+            window_id,
+            EventDescription::extension(
+                35,
+                PRESENT_MAJOR_OPCODE,
+                u16::from(x11present::EVENT_CONFIGURE_NOTIFY),
+            ),
+        ) {
+            continue;
+        }
         let Some(client) = state.clients.get_mut(&owner.0) else {
             continue;
         };
@@ -2964,8 +3027,38 @@ fn send_present_configure_notify(
     }
 }
 
+/// Apply Receive to one selected Present event copy before mutably borrowing
+/// its recipient. With no policy, or for an exempt issuer copy, preserve the
+/// existing write path without building an event batch.
+fn present_copy_allowed(
+    state: &ServerState,
+    owner: ClientId,
+    issuer: Option<ClientId>,
+    window: ResourceId,
+    description: EventDescription,
+) -> bool {
+    if !state.policies_installed() || issuer == Some(owner) {
+        return true;
+    }
+    let Some(client) = state.clients.get(&owner.0) else {
+        return false;
+    };
+    if client.gone {
+        return false;
+    }
+
+    let events = [description];
+    receive_allows(
+        state,
+        owner,
+        EventSubject::Window(window),
+        &EventBatch::new(&events),
+    )
+}
+
 fn fire_present_notify_msc_complete_events(
     state: &mut ServerState,
+    issuer: ClientId,
     byte_order: yserver_protocol::x11::ClientByteOrder,
     extension_major: u8,
     window: u32,
@@ -2977,6 +3070,11 @@ fn fire_present_notify_msc_complete_events(
     const COMPLETE_NOTIFY_MASK: u32 = 0x2;
 
     let window = ResourceId(window);
+    let complete_description = EventDescription::extension(
+        35,
+        extension_major,
+        u16::from(x11present::EVENT_COMPLETE_NOTIFY),
+    );
     let mut targets: Vec<(u32, ClientId, u32)> = Vec::new();
     for (eid, sel) in &state.present_event_selections {
         if sel.window == window {
@@ -2986,6 +3084,9 @@ fn fire_present_notify_msc_complete_events(
 
     for (eid, owner, mask) in targets {
         if mask & COMPLETE_NOTIFY_MASK == 0 {
+            continue;
+        }
+        if !present_copy_allowed(state, owner, Some(issuer), window, complete_description) {
             continue;
         }
         let Some(client) = state.clients.get_mut(&owner.0) else {
@@ -3055,6 +3156,7 @@ pub(crate) fn fire_due_present_notify_msc_for_domain(
         } else if force || notify_msc_satisfied(msc, p.target_msc, p.divisor, p.remainder) {
             fire_present_notify_msc_complete_events(
                 state,
+                p.owner,
                 p.byte_order,
                 PRESENT_MAJOR_OPCODE,
                 p.window,

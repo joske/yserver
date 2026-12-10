@@ -541,7 +541,10 @@ server-generated output, as described below. Hit testing,
 ancestor walks, clipping, damage propagation, reset, disconnect, deferred
 completion and rootless window management run as the server and are not
 checked. The internal clipboard bridge is a real client and goes through the
-same checks; a policy decides how to treat it.
+same checks; a policy decides how to treat it. In rootless mode the server's own
+XFIXES selection-owner notification for a host-synced selection is checked as
+`SERVER_OWNER` with `EventSubject::Global`; a policy that denies it also stops
+clipboard sync with the host.
 
 Server-generated events have no sender, so the send check does not run for
 them. Their recipients do go through the receive check, except where an
@@ -674,9 +677,16 @@ critical direct result (`dix/dispatch.c:1718-1756`). Present
 `CompleteNotify` and `IdleNotify` delivered to the client that issued the
 `PresentPixmap` are direct results of its request and are exempt, like SHM
 `Completion`: a denied `IdleNotify` would leave that client unable to reuse or
-free its pixmap. Present notifications delivered to any other selecting client,
-and every `ConfigureNotify`, are checked for that recipient with the event's
-window as subject. Xorg writes all three Present notifications to the
+free its pixmap. yserver's `PixmapSynced` request shares that completion path
+and its issuer is exempt the same way. The `CompleteNotify` that answers a
+`NotifyMSC` is likewise a direct result for the client that issued the
+`NotifyMSC`, whenever it is written: at once, when the target MSC is reached,
+or when a clock change completes it early. A denial would leave that client
+waiting for a completion it asked for. The existing window and event-mask
+selection decides which copies are written at all; among those, each copy
+selected by the issuer is exempt, and each copy selected by any other client,
+including each of its event IDs, gets its own check. Every `ConfigureNotify`
+copy is checked the same way. The subject is the event's window. Xorg writes all three Present notifications to the
 selected clients with no check at all (`present/present_event.c:133, 171,
 201`); this is a yserver decision, not Xorg behaviour. The legacy event writers in `server.rs`
 with no production callers remain out of scope.

@@ -167,8 +167,13 @@ fn create_pixmap_body(id: ResourceId, segment: ResourceId) -> Vec<u8> {
     body
 }
 
-fn put_image_body(segment: ResourceId) -> Vec<u8> {
-    let mut body = words(&[DRAWABLE.0, GC.0]);
+pub(super) fn put_image_body(
+    drawable: ResourceId,
+    gc: ResourceId,
+    segment: ResourceId,
+    send_event: bool,
+) -> Vec<u8> {
+    let mut body = words(&[drawable.0, gc.0]);
     body.extend_from_slice(&4u16.to_le_bytes());
     body.extend_from_slice(&4u16.to_le_bytes());
     body.extend_from_slice(&0i16.to_le_bytes());
@@ -177,7 +182,7 @@ fn put_image_body(segment: ResourceId) -> Vec<u8> {
     body.extend_from_slice(&4u16.to_le_bytes());
     body.extend_from_slice(&0i16.to_le_bytes());
     body.extend_from_slice(&0i16.to_le_bytes());
-    body.extend_from_slice(&[24, shm::PIXMAP_FORMAT_Z_PIXMAP, 0, 0]);
+    body.extend_from_slice(&[24, shm::PIXMAP_FORMAT_Z_PIXMAP, u8::from(send_event), 0]);
     body.extend_from_slice(&segment.0.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
     body
@@ -410,7 +415,7 @@ fn mit_shm_access_ask_table_records_each_target_and_opcode() {
         dispatch(
             &mut fixture,
             shm::PUT_IMAGE,
-            &put_image_body(SEGMENT),
+            &put_image_body(DRAWABLE, GC, SEGMENT, false),
             None,
             1,
         )
@@ -661,7 +666,7 @@ fn denial_request(site: DeniedSite) -> (Vec<u8>, Option<OwnedFd>) {
         DeniedSite::AttachFdCreate => (attach_fd_body(ATTACH_FD_SEGMENT), Some(test_shm_fd())),
         DeniedSite::DetachRead => (words(&[SEGMENT.0]), None),
         DeniedSite::PutDrawable | DeniedSite::PutGc | DeniedSite::PutSegment => {
-            (put_image_body(SEGMENT), None)
+            (put_image_body(DRAWABLE, GC, SEGMENT, false), None)
         }
         DeniedSite::GetSegment | DeniedSite::GetDrawable => {
             (get_image_body(DRAWABLE, SEGMENT), None)
@@ -1043,7 +1048,7 @@ fn shm_put(
     total: (u16, u16),
     src: (u16, u16, u16, u16),
 ) -> Vec<u8> {
-    let mut body = with_offset(put_image_body(segment), 32, offset);
+    let mut body = with_offset(put_image_body(DRAWABLE, GC, segment, false), 32, offset);
     for (at, value) in [
         (8, total.0),
         (10, total.1),

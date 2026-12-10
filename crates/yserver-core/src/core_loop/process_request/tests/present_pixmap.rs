@@ -302,7 +302,7 @@ fn dispatch_future_present_pixmap(
     );
 }
 
-fn run_core_present_wait_drain(
+pub(super) fn run_core_present_wait_drain(
     state: &mut ServerState,
     backend: &mut RecordingBackend,
     peer: &mut UnixStream,

@@ -27,7 +27,7 @@ use crate::{
     },
     host_x11::{HostPointerEvent, HostXidMap, PointerEventKind},
     resources::{COMPOSITE_OVERLAY_WINDOW, ROOT_WINDOW},
-    server::{PresentEventSelection, XI_FIRST_EVENT},
+    server::XI_FIRST_EVENT,
     xinput::{
         DEVICEID_MASTER_KEYBOARD as MASTER_KEYBOARD, DEVICEID_MASTER_POINTER as MASTER_POINTER,
         DEVICEID_XTEST_KEYBOARD as XTEST_KEYBOARD, DEVICEID_XTEST_POINTER as XTEST_POINTER,
@@ -46,7 +46,6 @@ const STRUCTURE_NOTIFY: u32 = 0x0002_0000;
 const SUBSTRUCTURE_NOTIFY: u32 = 0x0008_0000;
 const SCREEN_WIDTH: u16 = 1280;
 const SCREEN_HEIGHT: u16 = 960;
-const PRESENT_EVENT_ID: u32 = 0x0003_0042;
 const XI_MAJOR: u8 = 137;
 
 const CROSS_PARENT: ResourceId = ResourceId(0x0051_0010);
@@ -474,7 +473,7 @@ fn xi1_focus_event(focus_in: bool) -> EventDescription {
 
 // ---- descriptions, fields and effects -------------------------------------------------
 
-/// Core ConfigureNotify (type 22); every other frame is unchecked here.
+/// Core ConfigureNotify; Present copies have their own rows in access_present_notify.
 fn configure_describe(
     _: &NotifyFixture,
     _: ClientByteOrder,
@@ -709,7 +708,7 @@ const R1_MONITOR_ROOT: Row = row!(
 /// RRSetScreenSize. The root gets the StructureNotify copy (R2, to both root selectors
 /// because DENIED selects both root bits) and the parent SubstructureNotify copy (R4, for
 /// the overlay's parent); the overlay gets its StructureNotify copy (R3). DENIED and ALLOWED
-/// each receive the three copies in that emitter order.
+/// each receive the three core copies in that emitter order.
 fn resize_setup(f: &mut NotifyFixture) {
     set_byte_orders(f);
     f.state
@@ -730,14 +729,6 @@ fn resize_setup(f: &mut NotifyFixture) {
     f.state.randr_select_masks.insert(
         (DENIED.0, COMPOSITE_OVERLAY_WINDOW),
         yserver_protocol::x11::randr::NOTIFY_MASK_SCREEN_CHANGE,
-    );
-    f.state.present_event_selections.insert(
-        PRESENT_EVENT_ID,
-        PresentEventSelection {
-            owner: DENIED,
-            window: COMPOSITE_OVERLAY_WINDOW,
-            event_mask: yserver_protocol::x11::present::EVENT_MASK_CONFIGURE_NOTIFY,
-        },
     );
 }
 

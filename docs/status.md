@@ -33,6 +33,20 @@ lives in [`code-quality-audit-2026-07-26.md`](code-quality-audit-2026-07-26.md).
 
 ---
 
+- **2026-12-08 Access control layer, PR 4d (plans A and B):** Plan A
+  checks SHAPE (`Window(changed)`), XFIXES (`Window(subscriber)`;
+  rootless owner bridge `Global`), DAMAGE (`Drawable(event)`), SYNC
+  Alarm (`Global`), ScreenSaver (`Window(ROOT_WINDOW)`) and DPMSInfo
+  (`Global`).
+  Plan B checks Present copies against `Window(event window)`.
+  Exempt direct results: SHM `Completion` to its `ShmPutImage` issuer;
+  SYNC `CounterNotify` to the unblocked `Await` client; Present
+  Pixmap/PixmapSynced Idle/Complete and NotifyMSC Complete to their
+  issuer. Present ConfigureNotify copies are checked. With a policy,
+  shared fanout skips `gone` recipients. Out of scope:
+  SetWindowShapeRegion ShapeNotify, SHAPE purge on destroy, Present `notifies` windows,
+  NotifyMSC byte order, and the two pre-existing DPMS comments.
+
 - **RandR output DPI (#362):** Each output starts with a writable `DPI`
   property (`INTEGER`, format 32). Defaults to 96 (1×); `-dpi` sets the
   startup value. Edits survive topology rebuilds for existing output IDs;

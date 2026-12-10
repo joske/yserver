@@ -315,9 +315,14 @@ fn fanout_xfixes_selection_notify(
 ) {
     use yserver_protocol::x11::xfixes as x11xfixes;
 
-    // Xorg's selection callbacks reach every listener of the change; the
-    // rootless host is one, for the selections it watches.
+    // The rootless bridge subscribes to every cause for selections it watches.
     crate::rootless::selection::note_owner(state, selection, owner_window, selection_timestamp);
+    let description = EventDescription::extension(
+        crate::nested::XFIXES_FIRST_EVENT,
+        crate::nested::XFIXES_MAJOR_OPCODE,
+        0,
+    );
+    let events = EventBatch::new(std::slice::from_ref(&description));
     let mask_bit = 1u32 << subtype;
     // Snapshot matching subscriptions before mutating `state.clients`
     // inside the fanout writer (which needs `&mut state`).
@@ -333,20 +338,26 @@ fn fanout_xfixes_selection_notify(
         })
         .collect();
     for (cid, subscriber_window) in matched {
-        let _dropped = fanout_event_to_clients(state, &[cid], |buf, seq, order| {
-            x11xfixes::encode_selection_notify_event(
-                buf,
-                order,
-                crate::nested::XFIXES_FIRST_EVENT,
-                subtype,
-                seq,
-                subscriber_window,
-                owner_window,
-                selection.0,
-                timestamp,
-                selection_timestamp,
-            );
-        });
+        let _dropped = fanout_event_to_clients_with_receive(
+            state,
+            &[cid],
+            EventSubject::Window(ResourceId(subscriber_window)),
+            &events,
+            |buf, seq, order| {
+                x11xfixes::encode_selection_notify_event(
+                    buf,
+                    order,
+                    crate::nested::XFIXES_FIRST_EVENT,
+                    subtype,
+                    seq,
+                    subscriber_window,
+                    owner_window,
+                    selection.0,
+                    timestamp,
+                    selection_timestamp,
+                );
+            },
+        );
     }
 }
 

@@ -22,8 +22,9 @@
 use yserver_protocol::x11::{ClientId, sync as x11sync};
 
 use crate::{
+    access::{EventBatch, EventDescription, EventSubject},
     backend::Backend,
-    core_loop::fanout::fanout_event_to_clients,
+    core_loop::fanout::{fanout_event_to_clients, fanout_event_to_clients_with_receive},
     server::{ServerState, SyncAlarm, SyncAwait, SyncAwaitCondition},
 };
 
@@ -248,18 +249,31 @@ pub(crate) fn send_alarm_notify(state: &mut ServerState, alarm_id: u32, counter_
     }
     let (wait, alarm_state) = (alarm.wait_value, alarm.state);
     let time = state.timestamp_now();
-    let _dropped = fanout_event_to_clients(state, &recipients, |buf, seq, order| {
-        buf.extend_from_slice(&x11sync::encode_alarm_notify_event(
-            order,
-            crate::nested::SYNC_FIRST_EVENT,
-            seq,
-            alarm_id,
-            counter_value,
-            wait,
-            time,
-            alarm_state,
-        ));
-    });
+    let description = EventDescription::extension(
+        crate::nested::SYNC_FIRST_EVENT + 1,
+        crate::nested::SYNC_MAJOR_OPCODE,
+        1,
+    );
+    let descriptions = [description];
+    let events = EventBatch::new(&descriptions);
+    let _dropped = fanout_event_to_clients_with_receive(
+        state,
+        &recipients,
+        EventSubject::Global,
+        &events,
+        |buf, seq, order| {
+            buf.extend_from_slice(&x11sync::encode_alarm_notify_event(
+                order,
+                crate::nested::SYNC_FIRST_EVENT,
+                seq,
+                alarm_id,
+                counter_value,
+                wait,
+                time,
+                alarm_state,
+            ));
+        },
+    );
 }
 
 /// Xorg `SyncEventSelectForAlarm`, run by CreateAlarm / ChangeAlarm for an
