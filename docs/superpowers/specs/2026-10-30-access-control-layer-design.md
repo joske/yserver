@@ -550,7 +550,7 @@ for server-generated output, and deferred work of a client (MIT-SCREEN-SAVER
 attributes and RECORD `FutureClients`) is checked for that client when the
 server performs it, as described below. Hit testing,
 ancestor walks, clipping, damage propagation, reset, disconnect, deferred
-completion and rootless window management run as the server and are not
+completion other than the two exceptions above, and rootless window management run as the server and are not
 checked. The internal clipboard bridge is a real client and goes through the
 same checks; a policy decides how to treat it. In rootless mode the server's own
 XFIXES selection-owner notification for a host-synced selection is checked as
@@ -783,7 +783,16 @@ yserver's handlers in the plan, with these rules:
   2; `XIWarpPointer` validates its wire id and accepts only 2, and checks it.
   The check never names a wire id the server ignores: authorizing an allowed
   slave while the server reads or changes a denied master would authorize what
-  it does not do. This is a yserver rule for its device model.
+  it does not do. The same holds for a shared store reached through a concrete
+  id: XI1 `ChangeDeviceKeyMapping` validates its wire id and then writes the
+  shared keyboard map, so it checks keyboard 3, and so does every XI1 request
+  that reads or writes a store shared with keyboard 3 or pointer 2; a request
+  that selects per-device state checks that concrete device. Pointer barriers
+  have one state, routed through pointer 2: `XFixesCreatePointerBarrier` asks
+  `READ` on pointer 2 when its device list is nonempty (an empty list asks
+  nothing, as in Xorg, `Xi/xibarriers.c:594`), and `XIBarrierReleasePointer`
+  asks `READ` on pointer 2 for each entry, aliases 0 and 1 included, in entry
+  order (`:903`). This is a yserver rule for its device model.
 - *What PR 5 does not promise.* Isolation of a slave from its master where they
   share a store, several masters, a per-client client pointer, and hierarchy
   changes. These need yserver's device model to match Xorg's first (per-master
@@ -801,36 +810,54 @@ yserver's handlers in the plan, with these rules:
   `GET_ATTR` but is denied `READ` keeps its class metadata, with held buttons
   cleared and each valuator at its advertised minimum
   (`Xi/xiquerydevice.c:376,578`). `XISelectEvents` asks `USE` on every
-  concrete device in one pass before any mask changes; a mask on
+  concrete device in one pass before any mask changes (`Xi/xiselectev.c:180`); a mask on
   `XIAllDevices` or `XIAllMasterDevices` is stored without a device check, and
   delivery stays under Receive. Xorg repeats the lookup while committing and
-  ignores its status (`Xi/xiselectev.c:304`); yserver does not repeat it.
+  ignores its status (`Xi/xiselectev.c:314`); yserver does not repeat it.
   `XIGetSelectedEvents` asks nothing for ids 0-2 and leaves out denied
   concrete devices above 2 (`Xi/xiselectev.c:394-397`).
-- *Grabs* are authorized when they are established, for core, XI1 and XI2.
-  The modes follow Xorg's stages and the grab yserver actually stores: `GRAB`,
-  plus `FREEZE` when a mode yserver keeps is synchronous, plus `FORCE` only at
-  a stage that takes a cursor yserver keeps (`dix/events.c:5269`); the common
-  passive insertion check asks no `FORCE` (`dix/grabs.c:529`), and an XI2
-  passive button grab, whose cursor yserver discards and whose paired keyboard
-  mode it stores as async, asks none either. Existing resource checks and
-  conflict ordering keep their order. An XI2 passive grab on
-  `XIAllMasterDevices` checks the master yserver stores it on. A grab on
-  `XIAllDevices` is stored as selector 0 and can match any device, so it is
-  checked once on `XIAllDevices` itself, as Xorg checks its all-devices pseudo
-  device. Every device check runs before the first modifier is inserted, and a
-  denial fails the whole request with the policy's error; Xorg reports
-  failures per modifier (`Xi/xipassivegrab.c:203`), which yserver does not
-  implement, so this is a yserver rule. The XI ungrab and XI `AllowEvents`
-  requests ask the device hook as Xorg does (`Xi/xigrabdev.c:162`,
-  `Xi/xiallowev.c:89`); core ungrab and core `AllowEvents` have none.
-  Activation, implicit grabs, release, replay and thaw ask no device hook,
-  including the server-side lookup Xorg makes on the XI1 implicit path
-  (`Xi/exevents.c:3151`).
+- *Grabs* are authorized when they are established, for core, XI1 and XI2,
+  with the grab yserver actually stores. Every request asks `GRAB` on the
+  device it grabs, plus `FREEZE` when a mode yserver keeps is synchronous, plus
+  `FORCE` only where yserver keeps a cursor. Active grabs (`GrabPointer`,
+  `GrabKeyboard`, XI1 `GrabDevice`, `XIGrabDevice`) ask once, after the
+  existing request validation and before the grab is taken, as Xorg's
+  active-grab helper does (`dix/events.c:5269`). Passive grabs (core
+  `GrabButton`/`GrabKey`, XI1 `GrabDeviceButton`/`GrabDeviceKey`,
+  `XIPassiveGrabDevice`) ask once, after the existing conflict detection and
+  before the first modifier is stored, as Xorg's insertion check does
+  (`dix/grabs.c:529-546`): `GRAB`, plus `FREEZE` when a stored mode is
+  synchronous, and no `FORCE`. yserver discards the cursor of both passive
+  button forms, so Xorg's earlier cursor-bearing stages
+  (`dix/events.c:5805`, `Xi/xipassivegrab.c:107`) collapse into this one check;
+  an XI2 passive grab's `FREEZE` follows only its own mode, because yserver
+  stores the paired mode as async. An XI2 passive grab on `XIAllMasterDevices`
+  checks the master yserver stores it on; one on `XIAllDevices` is stored as
+  selector 0 and can match any device, so it is checked once on
+  `XIAllDevices` itself. A denial fails the whole request with the policy's
+  error; Xorg checks per modifier at its lower stage and can fail earlier at
+  its concrete lookup (`Xi/xipassivegrab.c:203`). The single check, the
+  collapsed stages and the whole-request denial are yserver rules. XI2 passive
+  types yserver does not support, and the XI1 modifier device, which yserver
+  validates and then discards (`Xi/ungrdevk.c:114` asks `READ` on it in Xorg),
+  get no check. Existing resource checks keep their order.
+- *Removing grabs.* Active ungrab and allow requests ask `GET_ATTR` on their
+  device: XI1 `UngrabDevice` and `AllowDeviceEvents` (`Xi/ungrdev.c:97`,
+  `Xi/allowev.c:98`), `XIUngrabDevice` and `XIAllowEvents`
+  (`Xi/xigrabdev.c:162`, `Xi/xiallowev.c:89`). Passive ungrab asks `GRAB` on
+  the concrete grabbed device: XI1 `UngrabDeviceKey`/`UngrabDeviceButton`
+  (`Xi/ungrdevk.c:107`, `Xi/ungrdevb.c:105`) and `XIPassiveUngrabDevice`
+  (`Xi/xipassivegrab.c:317`); an XI2 passive ungrab on `XIAllDevices` or
+  `XIAllMasterDevices` asks nothing, as Xorg skips the lookup. Leaving out
+  Xorg's `READ` on the XI1 modifier device is a yserver adaptation. Core
+  ungrab and core `AllowEvents` have no device check. Activation, implicit
+  grabs, release, replay and thaw ask no device hook, including the
+  server-side lookup Xorg makes on the XI1 implicit path
+  (`Xi/exevents.c:3151`); the activating event keeps its Receive check.
 - *One check per effective device.* Where Xorg asks about the same master more
   than once in one request, as core `WarpPointer` does (`dix/events.c:3712`)
   and `ChangeKeyboardMapping` does again in its slave pass
-  (`dix/devices.c:1856`), yserver asks once for the device it changes: it has
+  (`dix/devices.c:1856,1869`), yserver asks once for the device it changes: it has
   one warp and one shared map update.
 - *XTEST.* Only the XI form of `FakeInput` names a device, and only it asks the
   device hook, with `WRITE` (`Xext/xtest.c:182`; the core form at `:291` asks
@@ -842,8 +869,11 @@ yserver's handlers in the plan, with these rules:
   stages have no operation in yserver and no check.
 - *XKB.* Each XKB device operand that yserver handles locally names the
   keyboard yserver uses: `XkbUseCoreKbd` (`0x0100`), yserver's reported XKB
-  keyboard id 1 (also accepted as a local `PerClientFlags` alias) and master
-  keyboard 3 are one device here; XKB id 1 is distinct from XI's selector 1. Existing
+  keyboard id 1 and master keyboard 3 are one device here; every selector the
+  local `PerClientFlags` path accepts (`XkbDfltXIId` `0x0400`, XKB id 1, and
+  concrete keyboard ids, slaves included) checks keyboard 3, because it updates
+  the same per-client flags, and the local LED reads check keyboard 3 because
+  they read the shared description; XKB id 1 is distinct from XI's selector 1. Existing
   selector validation keeps its order. Each request is checked once on that
   device, with Xorg's mode (`xkb/xkb.c`): `GetKbdByName` asks
   `GET_ATTR | MANAGE`, even when it only queries (`:6018`); `PerClientFlags`
@@ -858,20 +888,21 @@ yserver's handlers in the plan, with these rules:
   `SET_PROP` alone (`Xi/xiproperty.c:862,956`).
 
 **Client.** These requests ask the client hook for the client that owns the
-operand, live or retained, after the operand's own resource check, which keeps
+operand, live or retained, after the operand's own resource check (resource first,
+then client, as in `dix/dixutils.c:270,274`), which keeps
 its current resolver and mode: `KillClient` asks `DESTROY` (`dix/dispatch.c:3353`), and keeps PR 3's
 narrow lookup and its `BadValue` (`core_loop/process_request/misc.rs:568`); `XISetClientPointer`
 asks `MANAGE` and `XIGetClientPointer` `GET_ATTR`; SYNC `SetPriority` asks
 `SET_ATTR` and `GetPriority` `GET_ATTR`; `SetCloseDownMode` asks `MANAGE` on the
-requesting client itself (`dix/dispatch.c:3423`). `KillClient(AllTemporary)` and
+requesting client itself (`dix/dispatch.c:3430`). `KillClient(AllTemporary)` and
 a `None` operand to the XI or SYNC requests ask no client hook. An operand owned
 by `SERVER_OWNER` keeps its resource check and asks no client hook. A denied
 client operand returns the policy's error; a policy that wants to hide the
-client returns `BadValue` itself, as Xnamespace's client hook does. Xorg turns
+client returns `BadValue` itself, as Xnamespace's client hook does (XLibre
+`Xext/namespace/hook-client.c:24`). Xorg turns
 both XI client-pointer denials into `BadWindow` (`Xi/xisetclientpointer.c:85`,
 `Xi/xigetclientpointer.c:70`); returning the policy's full error is a yserver
-rule (XLibre
-`Xext/namespace/hook-client.c:24`).
+rule.
 
 X-Resource follows XLibre's `READ` sites (XLibre `Xext/xres/xres.c:192,242,300,431,442`),
 over live client id ranges, including unoccupied ids. A singleton request that
@@ -895,7 +926,8 @@ out of the context and its admission unchanged.
 (`dix/dixfonts.c:811,1064,1776`); `SetFontPath` asks `MANAGE` (`:1687`). The host sites from #321
 are unchanged. XKB `SetDebuggingFlags` and XFixes `SetClientDisconnectMode`
 have no yserver handler, so no site; yserver has no `-ac` switch, so there is
-no bypass.
+no counterpart to Xorg's host-management bypass in `AuthorizedClient`
+(`os/access.c:1298`).
 
 Every addition above, including lookups, scans, snapshots, redaction and RECORD
 registration bookkeeping, runs only when a policy is installed; with no policy
@@ -914,7 +946,8 @@ life:
    `ClientStateGone` for a retained client (`dix/dispatch.c:3478-3560`); freeing
    its resources one by one does not end it, as in Xorg. Every client whose
    close-down mode is `RetainPermanent` or `RetainTemporary` becomes a zombie at
-   disconnect, whether or not it holds resources, and hears owner gone only then;
+   disconnect, whether or not it holds resources, and hears owner gone when the
+   retained owner is finally torn down;
    a client in `DestroyAll` mode hears it right after connection gone.
 
 A reset keeps the same policy objects and tells them the generation ended, so
