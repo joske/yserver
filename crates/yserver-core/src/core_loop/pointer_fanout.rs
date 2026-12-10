@@ -3311,8 +3311,21 @@ fn translate_host_event(
 /// only the grab client gets it: on the grab window through the grab's mask,
 /// and with `owner_events` through its own selection on `window`.
 fn core_crossing_targets(state: &ServerState, window: ResourceId, mask_bit: u32) -> Vec<ClientId> {
+    core_crossing_targets_under(state, window, mask_bit, state.active_pointer_grab)
+}
+
+/// [`core_crossing_targets`] with `grab` as the installed master grab. A
+/// re-grab's NotifyGrab chain runs while the replaced grab is still installed
+/// (Xorg `ActivatePointerGrab`, `dix/events.c:1634-1640`), so it goes through
+/// that grab, not the active slot the caller already overwrote.
+pub(crate) fn core_crossing_targets_under(
+    state: &ServerState,
+    window: ResourceId,
+    mask_bit: u32,
+    grab: Option<crate::server::ActivePointerGrab>,
+) -> Vec<ClientId> {
     let Some((grab_window, grab_client, _, _, owner_events, via_xi2, grab_mask)) =
-        active_grab_target(state)
+        grab.and_then(|grab| active_pointer_grab_target(state, grab))
     else {
         return crate::core_loop::fanout::subscribers_by_id(state, window, mask_bit);
     };
@@ -4142,13 +4155,38 @@ fn xi2_crossing_targets_for_source(
     }
 }
 
-/// The clients that selected the master pointer's XI2 `evtype` on `window`.
-pub(crate) fn xi2_master_selectors(
+/// Recipients of a grab chain's XI2 Enter/Leave for `device` on `window` —
+/// Xorg `DeviceEnterLeaveEvent` (`dix/events.c:4866-4877`). `grab` is the
+/// device's grab installed while the chain runs: the replaced grab of a
+/// re-grab, `None` once a grab is cleared. Under an XI2 grab only its client
+/// gets the event, through the grab's mask. Otherwise the window's selectors
+/// for `device` get it: a slave is never a master (it is floating, or
+/// attached under an implicit grab), so `XIAllMasterDevices` does not match
+/// it (`xi2mask_isset`, `dix/inpututils.c:1153-1165`).
+pub(crate) fn xi2_grab_chain_targets(
     state: &ServerState,
     window: ResourceId,
     evtype: u16,
+    device: u16,
+    grab: Option<crate::server::ActivePointerGrab>,
 ) -> Vec<ClientId> {
-    xi2_form_targets_for_source(state, window, Xi2PointerForm::Master, evtype, None, None)
+    match grab {
+        Some(grab) if grab.via_xi2 => client_target_id(state, grab.owner)
+            .filter(|_| grab.xi2_mask & (1 << evtype) != 0)
+            .into_iter()
+            .collect(),
+        _ if device == XI2_MASTER_POINTER_DEVICE_ID => {
+            xi2_form_targets_for_source(state, window, Xi2PointerForm::Master, evtype, None, None)
+        }
+        _ => xi2_form_targets_for_source(
+            state,
+            window,
+            Xi2PointerForm::Slave,
+            evtype,
+            Some(device),
+            None,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
