@@ -162,7 +162,8 @@ The parser is a small line-based reader for the subset XIT writes (quoted tokens
 One thread per device, following the shape of the shells' synthetic source
 (`surface/input/devices.rs:66`):
 
-1. Create and listen on `SocketPath`, backlog 1. A path that already exists is an error
+1. Create and listen on `SocketPath` (std `UnixListener`; only the first connection is
+   ever accepted, so Xorg's backlog of 1 makes no difference). A path that already exists is an error
    logged with the device name, not something to unlink: the runner gives every run a
    private directory (Part 5), so a leftover file means a broken run. The server unlinks
    only sockets it created itself.
@@ -259,7 +260,8 @@ Xorg has no other devices, and neither does yserver.
   Results go to the same XML format.
 - **Comparison.** Both servers run the same named list of tests. `tools/xit/compare.py`
   classifies each test as one of: passes on both; **diverges** (passes on Xorg, fails on
-  yserver); **oracle failure** (fails on Xorg); **unsupported** (yserver refused the config,
+  yserver); **oracle failure** (fails on Xorg); **unsupported** (yserver refused the config, or dropped an input it can't map and
+  logged `inputtest: unsupported input on "<Identifier>"`,
   Part 3); **did not run** (crash, timeout, harness error). All five are shown in the
   report, so a broken harness can't look like a protocol difference or a clean run.
 - **Baseline.** `docs/xit-status.md`: per-file counts and the list of diverging tests, updated by
