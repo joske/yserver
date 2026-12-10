@@ -168,6 +168,8 @@ jobs:
               grep -q "$ext" /tmp/vulkaninfo.txt || { echo "lavapipe lacks $ext"; exit 1; }
             done
             YSERVER_ALLOW_SOFTWARE_VULKAN=1 cargo test --workspace --locked --features xdmcp --no-fail-fast -- --ignored
+            # The inputtest devices of the xit feature, on a headless server.
+            YSERVER_ALLOW_SOFTWARE_VULKAN=1 cargo test -p yserver --locked --features xit --test xit_inputtest -- --ignored
           '
   xit:
     # xorg-integration-tests (tools/xit/) against the real Xorg (dummy +
@@ -188,6 +190,7 @@ jobs:
             useradd -m -u "$(stat -c %u /src)" xit
             su xit -c "
               set -eu
+              python3 -B tools/xit/test_compare.py
               rustup default stable >/dev/null
               export XIT_SRC=\$PWD/target/xit/src
               git clone -q --branch yserver https://gitlab.freedesktop.org/jos.dehaes/xorg-integration-tests.git \$XIT_SRC
@@ -195,9 +198,11 @@ jobs:
               sh tools/xit/build.sh
               cargo build --locked --release --features xit --bin yserver --target-dir target/xit/cargo
               filter=\$(cat tools/xit/ci-filter)
-              tools/xit/run.sh xorg \"\$filter\" || true
+              # Exit 1 is failing tests with an XML report; anything else
+              # means the run broke.
+              tools/xit/run.sh xorg \"\$filter\" || [ \$? -eq 1 ]
               YSERVER_ALLOW_SOFTWARE_VULKAN=1 YSERVER_BIN=\$PWD/target/xit/cargo/release/yserver \
-                tools/xit/run.sh yserver \"\$filter\" || true
+                tools/xit/run.sh yserver \"\$filter\" || [ \$? -eq 1 ]
               python3 tools/xit/compare.py --expect tools/xit/known-divergences
             "
           '

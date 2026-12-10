@@ -3,8 +3,11 @@
 
 usage: compare.py [--expect FILE] [XORG.xml YSERVER.xml]
   (default: the newest of each in target/xit/results)
---expect FILE: exit 1 on a divergence not listed in FILE, or a test yserver
-did not run while Xorg passed it.
+--expect FILE: exit 1 unless the comparison is complete and clean: both
+reports name the same, non-empty set of tests, Xorg passed at least one,
+every test ran on both servers (a harness or startup error on either side
+fails), and every divergence is listed in FILE. Without it the report is
+informational.
 """
 import glob
 import os
@@ -76,8 +79,9 @@ def harness_error(message):
     return None
 
 
-def classify(xorg_xml, yserver_xml):
-    xorg, ys = load(xorg_xml), load(yserver_xml)
+def classify(xorg, ys, yserver_xml):
+    """Sort the tests of the loaded reports into CLASSES; yserver's logs sit
+    next to `yserver_xml`."""
     out = {c: [] for c in CLASSES}
     for test in sorted(set(xorg) | set(ys)):
         x, y = xorg.get(test), ys.get(test)
@@ -108,10 +112,17 @@ def known(path):
         return {l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")}
 
 
-def check(out, expected):
-    """Lines describing what fails the run, and listed tests that now pass."""
-    failures = [f"new divergence: {t}  -- {why}" for t, why in out["diverges"] if t not in expected]
-    failures += [f"yserver did not run: {t}  -- {why}" for t, why in out["did not run"] if not why.startswith("xorg:")]
+def check(xorg, ys, out, expected):
+    """Lines describing what fails the run, and listed tests that now pass.
+
+    `xorg` and `ys` are the loaded reports; an empty one, or an oracle that
+    passed nothing, means there was no comparison at all.
+    """
+    failures = [f"{server} report has no tests" for server, tests in (("xorg", xorg), ("yserver", ys)) if not tests]
+    if xorg and not any(outcome == "pass" for outcome, _ in xorg.values()):
+        failures.append("xorg passed no test: the oracle did not run")
+    failures += [f"new divergence: {t}  -- {why}" for t, why in out["diverges"] if t not in expected]
+    failures += [f"did not run: {t}  -- {why}" for t, why in out["did not run"]]
     fixed = sorted(expected & {t for t, _ in out["passes both"]})
     return failures, fixed
 
@@ -129,7 +140,8 @@ def main():
         xorg_xml, yserver_xml = newest("xorg"), newest("yserver")
     else:
         sys.exit(__doc__.strip())
-    out = classify(xorg_xml, yserver_xml)
+    xorg, ys = load(xorg_xml), load(yserver_xml)
+    out = classify(xorg, ys, yserver_xml)
     print(f"xorg:    {xorg_xml}\nyserver: {yserver_xml}\n")
     for c in CLASSES:
         print(f"{c}: {len(out[c])}")
@@ -139,7 +151,7 @@ def main():
             for test, why in out[c]:
                 print(f"  {test}" + (f"  -- {why}" if why else ""))
     if expect:
-        failures, fixed = check(out, known(expect))
+        failures, fixed = check(xorg, ys, out, known(expect))
         for t in fixed:
             print(f"\nnow passes, remove from {expect}: {t}")
         if failures:
