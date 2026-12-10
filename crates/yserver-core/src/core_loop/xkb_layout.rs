@@ -743,6 +743,59 @@ pub fn resync_xkb_announced(state: &mut ServerState, backend: &mut dyn Backend) 
     state.xkb_announced_indicators = backend.xkb_indicators().0;
 }
 
+/// The master keyboard's XKB modifier components as Xorg reads them for
+/// XI2 crossing/focus events and XIQueryPointer (`xkbInfo->state`).
+///
+/// `xkb_announced` is re-read after every key event's delivery, so between
+/// key events it is the live state, and during a key event's own delivery
+/// it is the state before that key, Xorg's `prev_state`.
+pub fn xi2_mods_now(state: &ServerState) -> x11::Xi2Mods {
+    let (_group, (effective, base, latched, locked)) = state.xkb_announced;
+    x11::Xi2Mods {
+        base,
+        latched,
+        locked,
+        effective,
+    }
+}
+
+/// Where a device event's XI2 `mods` come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Xi2ModsSource {
+    /// Encoded during its own live delivery by the master keyboard or a
+    /// device attached to a master: `xkb_announced` is the state Xorg's
+    /// `event_set_state` reads (dix/inpututils.c:780).
+    Master,
+    /// A queued or replayed event (`xkb_announced` may have moved since),
+    /// or a floating keyboard, whose own XKB state the core doesn't hold.
+    /// Only the cooked effective byte is known.
+    CookedOnly,
+    /// A floating pointer: Xorg pairs it with no keyboard
+    /// (`GetMaster(dev, KEYBOARD_OR_FLOAT)` is the pointer itself, which
+    /// has no key class), so every component is 0.
+    NoKeyboard,
+}
+
+/// XI2 `mods` for a device event whose cooked core state is `core_state`.
+/// The cooked modifier byte stays the effective value. A `Master` snapshot
+/// whose components don't add up to it (a backend without an XKB state
+/// machine) falls back to `CookedOnly`, reporting the byte as `base`.
+pub fn xi2_mods_for(state: &ServerState, core_state: u16, source: Xi2ModsSource) -> x11::Xi2Mods {
+    let effective = (core_state & 0x00ff) as u8;
+    match source {
+        Xi2ModsSource::NoKeyboard => x11::Xi2Mods::default(),
+        Xi2ModsSource::CookedOnly => x11::Xi2Mods::from_effective(effective),
+        Xi2ModsSource::Master => {
+            let mods = xi2_mods_now(state);
+            if mods.effective == effective && mods.base | mods.latched | mods.locked == effective {
+                mods
+            } else {
+                x11::Xi2Mods::from_effective(effective)
+            }
+        }
+    }
+}
+
 pub(crate) use crate::core_loop::xkb_select::subscribers;
 
 #[cfg(test)]

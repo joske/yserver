@@ -549,6 +549,7 @@ pub fn emit_xi2_focus_event_to_state(
         evtype,
     )];
     let batch = EventBatch::new(&events);
+    let mods = crate::core_loop::xkb_layout::xi2_mods_now(state);
     fanout_event_to_clients_with_receive(
         state,
         &targets,
@@ -568,6 +569,7 @@ pub fn emit_xi2_focus_event_to_state(
                 root_y,
                 event_x,
                 event_y,
+                mods,
                 mode,
                 detail,
             );

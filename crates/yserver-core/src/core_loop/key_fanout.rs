@@ -460,6 +460,14 @@ pub fn key_event_fanout_after_transition(
         return Vec::new();
     }
 
+    // Live delivery: `xkb_announced` is still the pre-key state. A floating
+    // keyboard has its own XKB state, which the core doesn't hold.
+    let mods_source = if keyboard_origin_is_floating(state, event.origin) {
+        crate::core_loop::xkb_layout::Xi2ModsSource::CookedOnly
+    } else {
+        crate::core_loop::xkb_layout::Xi2ModsSource::Master
+    };
+    let mods = crate::core_loop::xkb_layout::xi2_mods_for(state, event.state, mods_source);
     let mut dropped = switch_dropped;
     merge_dropped(
         &mut dropped,
@@ -468,6 +476,7 @@ pub fn key_event_fanout_after_transition(
             event,
             master_transition_accepted,
             synthetic_repeat,
+            mods,
         ),
     );
 
@@ -506,7 +515,8 @@ pub fn announce_key_source_switch(
 /// callable without a backend so `xi1_compute_freezes` can replay
 /// withheld core keys on thaw.
 pub(crate) fn deliver_routed_key(state: &mut ServerState, event: HostKeyEvent) -> Vec<ClientId> {
-    deliver_routed_key_with_master_status(state, event, true, false)
+    let mods = x11::Xi2Mods::from_effective((event.state & 0x00ff) as u8);
+    deliver_routed_key_with_master_status(state, event, true, false, mods)
 }
 
 pub(crate) fn deliver_routed_key_after_transition(
@@ -515,11 +525,13 @@ pub(crate) fn deliver_routed_key_after_transition(
     master_transition_accepted: bool,
     synthetic_repeat: bool,
 ) -> Vec<ClientId> {
+    let mods = x11::Xi2Mods::from_effective((event.state & 0x00ff) as u8);
     deliver_routed_key_with_master_status(
         state,
         event,
         master_transition_accepted,
         synthetic_repeat,
+        mods,
     )
 }
 
@@ -528,6 +540,7 @@ fn deliver_routed_key_with_master_status(
     event: HostKeyEvent,
     master_transition_accepted: bool,
     synthetic_repeat: bool,
+    mods: x11::Xi2Mods,
 ) -> Vec<ClientId> {
     if !keyboard_origin_is_live(state, event.origin) {
         return Vec::new();
@@ -550,6 +563,7 @@ fn deliver_routed_key_with_master_status(
                 device_id,
                 synthetic_repeat,
                 OwnerWrite::FreshCheck,
+                mods,
             );
             merge_dropped(
                 &mut dropped,
@@ -571,7 +585,15 @@ fn deliver_routed_key_with_master_status(
                 false,
                 synthetic_repeat,
             );
-            write_key_copies(state, &event, &xi2_forms, target, &copies, synthetic_repeat)
+            write_key_copies(
+                state,
+                &event,
+                &xi2_forms,
+                target,
+                &copies,
+                synthetic_repeat,
+                mods,
+            )
         };
         merge_dropped(
             &mut dropped,
@@ -644,6 +666,7 @@ fn deliver_routed_key_with_master_status(
                     grab_device_id,
                     synthetic_repeat,
                     OwnerWrite::Decided,
+                    mods,
                 )
             } else {
                 deliver_key_to_grab_owner(
@@ -655,6 +678,7 @@ fn deliver_routed_key_with_master_status(
                     grab_device_id,
                     synthetic_repeat,
                     OwnerWrite::FreshCheck,
+                    mods,
                 )
             };
             // XI1 leg runs under grabs too — the router handles its
@@ -683,8 +707,15 @@ fn deliver_routed_key_with_master_status(
                 master_transition_accepted,
                 synthetic_repeat,
             );
-            let mut dropped =
-                write_key_copies(state, &event, &xi2_forms, target, &copies, synthetic_repeat);
+            let mut dropped = write_key_copies(
+                state,
+                &event,
+                &xi2_forms,
+                target,
+                &copies,
+                synthetic_repeat,
+                mods,
+            );
             merge_dropped(
                 &mut dropped,
                 deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -726,7 +757,17 @@ pub(crate) fn replay_frozen_key_to_focus_after_transition(
         master_transition_accepted,
         synthetic_repeat,
     );
-    let mut dropped = write_key_copies(state, &event, &xi2_forms, focus, &copies, synthetic_repeat);
+    // A replay is encoded after `xkb_announced` may have moved on.
+    let mods = x11::Xi2Mods::from_effective((event.state & 0x00ff) as u8);
+    let mut dropped = write_key_copies(
+        state,
+        &event,
+        &xi2_forms,
+        focus,
+        &copies,
+        synthetic_repeat,
+        mods,
+    );
     merge_dropped(
         &mut dropped,
         deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -910,6 +951,7 @@ fn write_key_copies(
     window: ResourceId,
     copies: &KeyCopies,
     synthetic_repeat: bool,
+    mods: x11::Xi2Mods,
 ) -> Vec<ClientId> {
     let fields = key_window_fields(state, event, window);
     let mut dropped = if copies.core.is_empty() {
@@ -933,6 +975,7 @@ fn write_key_copies(
                 seq,
                 event,
                 fields,
+                mods,
                 *device_id,
                 *source_id,
                 synthetic_repeat,
@@ -1009,6 +1052,7 @@ fn deliver_key_to_grab_owner(
     device_id: u16,
     synthetic_repeat: bool,
     write: OwnerWrite,
+    mods: x11::Xi2Mods,
 ) -> Vec<ClientId> {
     if grab_owner_copy_suppressed(state, event, owner, via_xi2, synthetic_repeat) {
         return Vec::new();
@@ -1031,6 +1075,7 @@ fn deliver_key_to_grab_owner(
                     seq,
                     event,
                     fields,
+                    mods,
                     device_id,
                     source_id,
                     synthetic_repeat,
@@ -1247,6 +1292,7 @@ fn encode_key_xi2_for_device(
     seq: x11::SequenceNumber,
     event: &HostKeyEvent,
     fields: KeyWindowFields,
+    mods: x11::Xi2Mods,
     device_id: u16,
     source_id: u16,
     synthetic_repeat: bool,
@@ -1267,6 +1313,7 @@ fn encode_key_xi2_for_device(
         fields.event_x,
         fields.event_y,
         event.state,
+        mods,
         u32::from(event.keycode),
         source_id,
         if synthetic_repeat && event.pressed {
@@ -2069,6 +2116,37 @@ mod tests {
         const RAW_KEY_RELEASE: u32 = 1 << 14;
         const ROUTED_MASK: u32 = KEY_PRESS | KEY_RELEASE | RAW_KEY_PRESS | RAW_KEY_RELEASE;
 
+        /// A floating keyboard has its own XKB state (Xorg `ProcessDeviceEvent`
+        /// reads the floating device's own xkbi), which the core does not hold:
+        /// the master's components must not be reported even when their
+        /// effective mask matches. The cooked byte is reported as base.
+        #[test]
+        fn floating_keyboard_xi2_key_reports_only_the_cooked_modifiers() {
+            let source = InputSourceId(0xA21);
+            let mut state = ServerState::new();
+            let device = state.xi_register_source(&keyboard_info(source))[0];
+            state
+                .xi_devices
+                .device_mut(device)
+                .expect("registered keyboard")
+                .attached_master = None;
+            let origin = InputOrigin::Physical(source);
+            assert!(keyboard_origin_is_floating(&state, origin));
+            let mut peer = root_selector(&mut state, 1, device);
+            state.core_focus.raw = ROOT_WINDOW.0;
+            let mut backend = crate::backend::recording::RecordingBackend::default();
+            // Master: Mod2 held, Control locked; same effective 0x14.
+            backend.xkb_mods = (0x14, 0x10, 0, 0x04);
+            crate::core_loop::xkb_layout::resync_xkb_announced(&mut state, &mut backend);
+            let mut event = key_event_from(origin, true);
+            event.state = 0x14;
+            let _ = key_event_fanout_to_state(&mut state, &mut backend, event);
+            let bytes = capture_read_all(&mut peer);
+            assert!(bytes.len() >= 76 && bytes[0] == 35, "XI2 KeyPress");
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            assert_eq!([word(60), word(64), word(68), word(72)], [0x14, 0, 0, 0x14]);
+        }
+
         pub(super) fn keyboard_info(source_id: InputSourceId) -> DeviceInfo {
             DeviceInfo {
                 source_id,
@@ -2734,6 +2812,72 @@ mod tests {
     /// (kitty/GLFW) sync their modifier state from these events, not from
     /// key events — so the *clear* on modifier release is what lets a
     /// client that seeded a held modifier from XkbGetState recover.
+    /// XI2 key events carry the master keyboard's XKB state from BEFORE
+    /// the key (`event_set_state` reads `prev_state` for key events,
+    /// dix/inpututils.c:792-796). NumLock locked: pressing Control_L reports
+    /// base 0; the next key, with Control held, reports base=Control,
+    /// locked=Mod2, effective=both; releasing Control_L still has it down.
+    #[test]
+    fn xi2_key_events_carry_the_pre_key_xkb_modifier_components() {
+        const WIN: u32 = 0x0020_0001;
+        const CONTROL: u32 = 0x04;
+        const MOD2: u32 = 0x10;
+        let mut state = ServerState::new();
+        let mut peer = install_kf(&mut state, 9, ResourceId(WIN), 0, (1 << 2) | (1 << 3));
+        let mut backend = crate::backend::recording::RecordingBackend::default();
+        state.core_focus.raw = WIN;
+        backend.xkb_mods = (0x10, 0, 0, 0x10);
+        crate::core_loop::xkb_layout::resync_xkb_announced(&mut state, &mut backend);
+
+        // The backend cooks each key (pre-key `state`, post-key XKB state)
+        // before the fanout, as KMS does.
+        let mut keys = Vec::new();
+        for (pressed, keycode, pre_state, post) in [
+            (true, 37, 0x10, (0x14, 0x04, 0, 0x10)),
+            (true, 38, 0x14, (0x14, 0x04, 0, 0x10)),
+            (false, 37, 0x14, (0x10, 0, 0, 0x10)),
+        ] {
+            backend.xkb_mods = post;
+            let mut event = key_event(pressed, keycode);
+            event.state = pre_state;
+            let _ = key_event_fanout_to_state(&mut state, &mut backend, event);
+            let bytes = read_all_available(&mut peer);
+            assert!(bytes.len() >= 76 && bytes[0] == 35, "XI2 key {keycode}");
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            keys.push([word(60), word(64), word(68), word(72)]);
+        }
+        assert_eq!(
+            keys,
+            [
+                [0, 0, MOD2, MOD2],
+                [CONTROL, 0, MOD2, CONTROL | MOD2],
+                [CONTROL, 0, MOD2, CONTROL | MOD2],
+            ],
+            "mods (base, latched, locked, effective) per key"
+        );
+    }
+
+    /// A replayed key (thaw playback) is encoded after `xkb_announced` may
+    /// have moved on, so even a snapshot that adds up to the cooked byte is
+    /// not trusted: the byte is reported as base, as before.
+    #[test]
+    fn replayed_xi2_key_reports_only_the_cooked_modifiers() {
+        const WIN: u32 = 0x0020_0001;
+        let mut state = ServerState::new();
+        let mut peer = install_kf(&mut state, 9, ResourceId(WIN), 0, 1 << 2);
+        let mut backend = crate::backend::recording::RecordingBackend::default();
+        state.core_focus.raw = WIN;
+        backend.xkb_mods = (0x14, 0x04, 0, 0x10);
+        crate::core_loop::xkb_layout::resync_xkb_announced(&mut state, &mut backend);
+        let mut event = key_event(true, 38);
+        event.state = 0x14;
+        let _ = deliver_routed_key(&mut state, event);
+        let bytes = read_all_available(&mut peer);
+        assert!(bytes.len() >= 76 && bytes[0] == 35, "XI2 KeyPress");
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!([word(60), word(64), word(68), word(72)], [0x14, 0, 0, 0x14]);
+    }
+
     #[test]
     fn modifier_change_emits_xkb_state_notify_with_real_mods() {
         let mut state = ServerState::new();

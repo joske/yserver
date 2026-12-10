@@ -1197,6 +1197,7 @@ pub(crate) fn emit_core_pointer_grab_chain(
         let event_x = i16::try_from(i32::from(root_x) - ox).unwrap_or(i16::MAX);
         let event_y = i16::try_from(i32::from(root_y) - oy).unwrap_or(i16::MAX);
         let focus = state.crossing_has_focus(e.window);
+        let mods = crate::core_loop::xkb_layout::xi2_mods_now(state);
         let description = crate::xinput::xi2_event_description(evtype);
         let events = EventBatch::new(std::slice::from_ref(&description));
         let _dropped = fanout_event_to_clients_with_receive(
@@ -1219,7 +1220,7 @@ pub(crate) fn emit_core_pointer_grab_chain(
                     root_y,
                     event_x,
                     event_y,
-                    0,
+                    mods,
                     mode,
                     e.detail,
                     2,

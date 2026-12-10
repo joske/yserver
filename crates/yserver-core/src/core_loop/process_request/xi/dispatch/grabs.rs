@@ -334,6 +334,18 @@ pub(super) fn handle_xi_grab_device(
                 let event_y =
                     i16::try_from(i32::from(root_y).saturating_sub(origin_y)).unwrap_or(i16::MAX);
                 let focus = !matches!(evtype, 9 | 10) && state.crossing_has_focus(target_window);
+                // A floating pointer has no paired keyboard (Xorg
+                // `GetMaster(mouse, MASTER_KEYBOARD)` is NULL): zero mods.
+                let floating_pointer = !is_keyboard
+                    && state
+                        .xi_devices
+                        .device(deviceid)
+                        .is_some_and(|d| d.attached_master.is_none());
+                let mods = if floating_pointer {
+                    x11::Xi2Mods::default()
+                } else {
+                    crate::core_loop::xkb_layout::xi2_mods_now(state)
+                };
                 let description = crate::xinput::xi2_event_description(evtype);
                 let events = EventBatch::new(std::slice::from_ref(&description));
                 let _dropped = fanout_event_to_clients_with_receive(
@@ -356,7 +368,7 @@ pub(super) fn handle_xi_grab_device(
                             root_y,
                             event_x,
                             event_y,
-                            0,
+                            mods,
                             1, // mode = NotifyGrab
                             detail,
                             deviceid,
@@ -524,6 +536,11 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
             .filter(|grab| grab.owner == owner)
             .map(|grab| grab.grab_window)
     };
+    let pointer_was_floating = !is_keyboard
+        && state
+            .xi_devices
+            .device(deviceid)
+            .is_some_and(|d| d.attached_master.is_none());
     let implicit_slave_pointer_grab = !is_keyboard
         && !is_master
         && state
@@ -573,6 +590,13 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
                 let event_y =
                     i16::try_from(i32::from(root_y).saturating_sub(origin_y)).unwrap_or(i16::MAX);
                 let focus = !matches!(evtype, 9 | 10) && state.crossing_has_focus(target_window);
+                // Xorg sends these before `ReattachToOldMaster`, while a
+                // grabbed slave pointer still floats: zero mods.
+                let mods = if pointer_was_floating {
+                    x11::Xi2Mods::default()
+                } else {
+                    crate::core_loop::xkb_layout::xi2_mods_now(state)
+                };
                 let description = crate::xinput::xi2_event_description(evtype);
                 let events = EventBatch::new(std::slice::from_ref(&description));
                 let _dropped = fanout_event_to_clients_with_receive(
@@ -595,7 +619,7 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
                             root_y,
                             event_x,
                             event_y,
-                            0,
+                            mods,
                             2, // mode = NotifyUngrab
                             detail,
                             deviceid,

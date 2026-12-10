@@ -81,6 +81,23 @@ struct PointerButtonTransition {
     master_changed: bool,
 }
 
+/// Whose keyboard state a pointer event's XI2 `mods` report. A floating
+/// pointer has none; a queued or replayed event no longer matches the live
+/// snapshot.
+fn pointer_xi2_mods_source(
+    xi_source: PointerXiSource,
+    queued: bool,
+) -> crate::core_loop::xkb_layout::Xi2ModsSource {
+    use crate::core_loop::xkb_layout::Xi2ModsSource;
+    if xi_source.attached_master.is_none() {
+        Xi2ModsSource::NoKeyboard
+    } else if queued {
+        Xi2ModsSource::CookedOnly
+    } else {
+        Xi2ModsSource::Master
+    }
+}
+
 /// Whether a pointer origin can still produce input. KMS calls this before
 /// integrating relative motion into its cursor; fanout repeats the check so
 /// queued and replayed events cannot outlive their source.
@@ -2170,6 +2187,11 @@ fn pointer_event_fanout_to_state_inner(
     let xi2_motion_valuators = event
         .device_axes
         .map(|axes| xtest_wire_valuators(axes, Some((event.root_x, event.root_y))));
+    let xi2_mods = crate::core_loop::xkb_layout::xi2_mods_for(
+        state,
+        event.state,
+        pointer_xi2_mods_source(xi_source, replaying || deferred_master),
+    );
 
     // Start with the hit target. Normal XI2 device forms resolve their
     // first selected ancestor below; grabs and crossings override it.
@@ -2563,6 +2585,7 @@ fn pointer_event_fanout_to_state_inner(
                         route.x,
                         route.y,
                         event.state,
+                        xi2_mods,
                         xi_source.sourceid,
                         axis,
                         value,
@@ -2879,7 +2902,7 @@ fn pointer_event_fanout_to_state_inner(
                         event.root_y,
                         ev_x,
                         ev_y,
-                        event.state,
+                        xi2_mods,
                         event.crossing_mode,
                         event.detail,
                         xi_source.sourceid,
@@ -2915,6 +2938,7 @@ fn pointer_event_fanout_to_state_inner(
                             ev_x,
                             ev_y,
                             event.state,
+                            xi2_mods,
                             u32::from(event.detail),
                             xi_source.sourceid,
                             xi2_flags,
@@ -3196,6 +3220,11 @@ pub fn emit_scroll_stop_to_state(
     // so a denial never resumes the walk). Each recipient is asked once per
     // window with the two-Motion batch; a client whose slave and master forms
     // resolve to one window shares that call.
+    let xi2_mods = crate::core_loop::xkb_layout::xi2_mods_for(
+        state,
+        state_mask,
+        pointer_xi2_mods_source(xi_source, false),
+    );
     let stop_description = crate::xinput::xi2_event_description(6);
     let stop_descriptions = [stop_description, stop_description];
     let stop_batch = EventBatch::new(&stop_descriptions);
@@ -3243,6 +3272,7 @@ pub fn emit_scroll_stop_to_state(
                         route.x,
                         route.y,
                         state_mask,
+                        xi2_mods,
                         xi_source.sourceid,
                         axis,
                         value,

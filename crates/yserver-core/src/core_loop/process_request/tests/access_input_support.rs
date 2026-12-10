@@ -1933,6 +1933,7 @@ mod batch_naming {
             0,
             0,
             0,
+            yserver_protocol::x11::Xi2Mods::default(),
             detail,
             crate::xinput::DEVICEID_MASTER_POINTER,
             0,

@@ -2713,7 +2713,10 @@ fn xi_query_pointer_reports_held_button_in_xi2_button_mask() {
 /// held" mid-alt-tab and the switcher took the modifier-already-
 /// released branch: `_activateSelected()` + destroy, so the popup
 /// never appeared (trace: instant raise+SetInputFocus between the
-/// modal grab and ungrab, same server timestamp).
+/// modal grab and ungrab, same server timestamp). Xorg copies
+/// base/latched/locked and leaves `effective_mods` 0
+/// (Xi/xiquerypointer.c:138-146; an Xorg trace with NumLock on reads
+/// `locked_mods=0x10 effective_mods=0x0`).
 #[test]
 fn xi_query_pointer_reports_keyboard_mods_in_modifier_info() {
     use yserver_protocol::x11::ClientByteOrder;
@@ -2725,9 +2728,11 @@ fn xi_query_pointer_reports_keyboard_mods_in_modifier_info() {
         peer.set_nonblocking(true).unwrap();
         state.clients.get_mut(&CLIENT_ID).unwrap().byte_order = order;
         let mut backend = RecordingBackend::new();
-        // Alt (Mod1Mask = 0x8) held + button 1 held (Button1Mask =
-        // 0x100): the reply must separate them.
-        backend.query_pointer_mask = 0x0108;
+        // Alt (Mod1Mask = 0x8) held + NumLock (Mod2) locked + button 1
+        // held (Button1Mask = 0x100): the reply must separate them.
+        backend.query_pointer_mask = 0x0118;
+        backend.xkb_mods = (0x18, 0x08, 0, 0x10);
+        crate::core_loop::xkb_layout::resync_xkb_announced(&mut state, &mut backend);
 
         // XIQueryPointer body: window(4) + deviceid(2) + pad(2).
         let mut body = Vec::with_capacity(8);
@@ -2759,19 +2764,12 @@ fn xi_query_pointer_reports_keyboard_mods_in_modifier_info() {
             ClientByteOrder::LittleEndian => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             ClientByteOrder::BigEndian => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
         };
-        let base_mods = read_u32(&buf[36..40]);
-        let effective_mods = read_u32(&buf[48..52]);
+        let mods: Vec<u32> = (36..52).step_by(4).map(|at| read_u32(&buf[at..])).collect();
         assert_eq!(
-            base_mods, 0x8,
-            "{order:?}: base_mods must carry the held Mod1 (Alt) and \
-                 not the button bits (Xorg fills it from the paired \
-                 keyboard's XKB state)",
-        );
-        assert_ne!(
-            effective_mods & 0x8,
-            0,
-            "{order:?}: effective_mods must include the held Mod1 — \
-                 GDK reads the effective field for global.get_pointer()",
+            mods,
+            [0x8, 0, 0x10, 0],
+            "{order:?}: base carries the held Mod1 (Alt) without button \
+                 bits, locked the NumLock Mod2, effective stays 0 as in Xorg",
         );
     }
 }

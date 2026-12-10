@@ -4873,6 +4873,8 @@ fn pointer_event_fanout_inner(
         }
     }
 
+    // The nested host path has no XKB state machine of its own.
+    let xi2_mods = x11::Xi2Mods::from_effective((event.state & 0x00ff) as u8);
     for target in xi2_targets {
         let seq = SequenceNumber(target.last_sequence.load(Ordering::Relaxed));
         let mut buf = Vec::with_capacity(84);
@@ -4894,7 +4896,7 @@ fn pointer_event_fanout_inner(
                 event.root_y,
                 event_x,
                 event_y,
-                event.state,
+                xi2_mods,
                 0,
                 0,
                 2,
@@ -4931,6 +4933,7 @@ fn pointer_event_fanout_inner(
                 event_x,
                 event_y,
                 event.state,
+                xi2_mods,
                 u32::from(event.detail),
                 xi_pointer_device_id,
                 xi2_flags,

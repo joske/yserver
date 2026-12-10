@@ -148,3 +148,112 @@ fn a_warp_moves_the_pointer_with_no_raw_motion() {
         "the device's XI_RawMotion: {evtypes:?}"
     );
 }
+
+/// `(evtype, [base, latched, locked, effective])` of each XI2 device or
+/// crossing event in a stream (xXIDeviceEvent mods at 60, xXIEnterEvent
+/// mods at 52).
+fn xi2_mods(bytes: &[u8]) -> Vec<(u16, [u32; 4])> {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 32 <= bytes.len() {
+        let length = if bytes[off] == 35 {
+            let evtype = u16::from_le_bytes([bytes[off + 8], bytes[off + 9]]);
+            let mods_at = match evtype {
+                2..=6 => Some(off + 60),
+                7..=10 => Some(off + 52),
+                _ => None,
+            };
+            if let Some(at) = mods_at {
+                out.push((
+                    evtype,
+                    [word(at), word(at + 4), word(at + 8), word(at + 12)],
+                ));
+            }
+            word(off + 4) as usize
+        } else {
+            0
+        };
+        off += 32 + length * 4;
+    }
+    out
+}
+
+/// NumLock locked and Control held: Xorg's XKB state is base=Control,
+/// locked=Mod2, mods=Control|Mod2. XI2 device events copy all four
+/// (`event_set_state`, dix/inpututils.c:780; dix/eventconvert.c:720-723);
+/// Enter/Leave copy base/latched/locked and leave effective 0
+/// (`DeviceEnterLeaveEvent`, dix/events.c:4849-4851).
+#[test]
+fn xi2_pointer_events_carry_the_xkb_modifier_components() {
+    use crate::{backend::Backend, resources::ROOT_VISUAL};
+
+    const APP_WIN: u32 = 0x0020_0091;
+    const HOST_APP_XID: u32 = 0xCAFE_0091;
+    const CONTROL: u32 = 0x04;
+    const MOD2: u32 = 0x10;
+
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    state.resources.create_window(
+        ClientId(1),
+        yserver_protocol::x11::CreateWindowRequest {
+            depth: 24,
+            window: ResourceId(APP_WIN),
+            parent: ROOT_WINDOW,
+            x: 400,
+            y: 300,
+            width: 100,
+            height: 100,
+            class: 1,
+            visual: ROOT_VISUAL,
+            ..Default::default()
+        },
+    );
+    let _ = state.resources.map_window(ResourceId(APP_WIN));
+    Backend::register_top_level(&mut backend, None, ResourceId(APP_WIN), HOST_APP_XID)
+        .expect("register app host xid");
+    state
+        .clients
+        .get_mut(&1)
+        .expect("client")
+        .xi2_masks
+        .insert((ResourceId(APP_WIN), 0), (1 << 4) | (1 << 6) | (1 << 7));
+    backend.xkb_mods = (0x14, 0x04, 0, 0x10);
+    crate::core_loop::xkb_layout::resync_xkb_announced(&mut state, &mut backend);
+
+    let xid_map = backend.xid_map().clone();
+    let mut motion = motion_event();
+    motion.host_xid = HOST_APP_XID;
+    (motion.root_x, motion.root_y) = (420, 320);
+    (motion.event_x, motion.event_y) = (20, 20);
+    motion.state = 0x0014;
+    let mut enter = motion;
+    enter.kind = PointerEventKind::EnterNotify;
+    enter.detail = 3; // Nonlinear
+    let mut press = motion;
+    press.kind = PointerEventKind::ButtonPress;
+    press.detail = 1;
+    for event in [enter, motion, press] {
+        let _ =
+            pointer_event_fanout_to_state(&mut state, &mut backend, &xid_map, event, true, false);
+    }
+
+    let mods = xi2_mods(&read_all_available(&mut peer));
+    let evtypes: Vec<u16> = mods.iter().map(|(evtype, _)| *evtype).collect();
+    for evtype in [4, 6, 7] {
+        assert!(
+            evtypes.contains(&evtype),
+            "XI2 evtype {evtype}: {evtypes:?}"
+        );
+    }
+    for (evtype, got) in mods {
+        let effective = if evtype == 7 { 0 } else { CONTROL | MOD2 };
+        assert_eq!(
+            got,
+            [CONTROL, 0, MOD2, effective],
+            "evtype {evtype} mods (base, latched, locked, effective)"
+        );
+    }
+}
