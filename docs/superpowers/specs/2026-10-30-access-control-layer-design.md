@@ -613,9 +613,10 @@ does leave the state unchanged on denial.
 
 **Receive.** No single function has the client, the event and the window: the
 common writer only has bytes. The set that covers delivery is the two fanout
-writers, `write_to_client`, the four RANDR emitters and `send_to_recorder`.
-Their callers state what the event is about through a new required parameter,
-so the compiler finds every call site:
+writers, `write_to_client`, the four RANDR emitters and RECORD's device-event
+records. The writers' callers state what the event is about through a new
+required parameter, so the compiler finds every call site; the RANDR emitters
+take it from the selection they serve, and RECORD from the recorded event:
 
 ```rust
 pub enum EventSubject { Window(ResourceId), Drawable(ResourceId), Device(u16), Global }
@@ -700,7 +701,7 @@ is not part of it. A denied copy is dropped, and the configuration change,
 timestamps, the other copies and the request's reply are unchanged. Xorg writes
 these notifications with `WriteEventsToClient` and no check
 (`randr/rrscreen.c:123`, `randr/rrcrtc.c:255`, `randr/rroutput.c:360`,
-`randr/rrproperty.c:43`, `randr/rrprovider.c:487`); this is a yserver decision.
+`randr/rrproperty.c:44`, `randr/rrprovider.c:487`); this is a yserver decision.
 
 The records that carry X events in yserver are the device-event records: the
 core key, button and motion event recorded for a context when the server
