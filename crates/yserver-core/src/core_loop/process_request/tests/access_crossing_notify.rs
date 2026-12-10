@@ -178,12 +178,25 @@ fn select_xi2_crossings(f: &mut NotifyFixture, denied_on: ResourceId, allowed_on
 }
 
 /// Windows and pointer for the grab rows; the receivers select nothing, so the only
-/// Receive calls are the grab's own synthetic notifications.
+/// Receive calls are the grab's own synthetic keyboard notifications and grab-mask copies.
 fn grab_setup(f: &mut NotifyFixture) {
     crossing_windows(f);
     for client in [DENIED, ALLOWED] {
         rx!(f, client).event_masks.clear();
         rx!(f, client).xi2_masks.clear();
+    }
+}
+
+/// `grab_setup`, with DENIED (the grab owner) selecting XI2 Enter/Leave on the master pointer
+/// on every window of the chain. Xorg's `ActivatePointerGrab` runs `DoEnterLeaveEvents`
+/// before installing the grab and `DeactivatePointerGrab` after clearing it (dix/events.c),
+/// so the master pointer's NotifyGrab/NotifyUngrab chain reaches window selectors only.
+fn xi_pointer_grab_setup(f: &mut NotifyFixture) {
+    grab_setup(f);
+    for window in [ROOT_WINDOW, CROSS_PARENT, CROSS_CHILD] {
+        rx!(f, DENIED)
+            .xi2_masks
+            .insert((window, MASTER_POINTER), XI2_ENTER_LEAVE_MASK);
     }
 }
 
@@ -888,12 +901,12 @@ two_way_rows!(
 
 // ---- rows: C5 XIGrabDevice and XIUngrabDevice -----------------------------------------
 
-/// Pointer activation by DENIED's grab on the child: the root (8), the parent (7) and the
-/// child (7), all NotifyGrab (mode 1). Per-window details are in
-/// `receive_xi_pointer_grab_chain_details`.
+/// Pointer activation by DENIED's grab on the child, to DENIED as the selector on each
+/// window: the root (8), the parent (7) and the child (7), all NotifyGrab (mode 1).
+/// Per-window details are in `receive_xi_pointer_grab_chain_details`.
 const C5_GRAB_POINTER: Row = row!(
-    "C5 XIGrabDevice synthetic pointer notifications",
-    grab_setup,
+    "C5 XIGrabDevice pointer crossings",
+    xi_pointer_grab_setup,
     |f| xi_grab_device(
         f,
         DENIED,
@@ -915,11 +928,12 @@ const C5_GRAB_POINTER: Row = row!(
     pointer_effects,
 );
 
-/// XIUngrabDevice by DENIED: the NotifyUngrab chain (mode 2) of the child's grab.
+/// XIUngrabDevice by DENIED: the NotifyUngrab chain (mode 2) of the child's grab, to DENIED
+/// as the selector on each window.
 const C5_UNGRAB_POINTER: Row = row!(
-    "C5 XIUngrabDevice synthetic pointer notifications",
+    "C5 XIUngrabDevice pointer crossings",
     |f| {
-        grab_setup(f);
+        xi_pointer_grab_setup(f);
         xi_grab_device(
             f,
             DENIED,
@@ -1676,11 +1690,11 @@ fn receive_xi_pointer_grab_window_copy_is_checked_fresh() {
 /// XIGrabDevice on the child: the activation chain is ROOT (evtype 8, detail 2), the parent
 /// (evtype 7, detail 1) and the child (evtype 7, detail 0), all NotifyGrab (mode 1). The
 /// ungrab is the reverse chain with mode 2. Each frame's window, detail and mode are checked
-/// in the receiver's byte order.
+/// in the receiver's byte order. DENIED gets them as the selector on each window.
 #[test]
 fn receive_xi_pointer_grab_chain_details() {
     let mut f = new_fixture();
-    grab_setup(&mut f);
+    xi_pointer_grab_setup(&mut f);
     drain_all(&mut f);
     xi_grab_device(
         &mut f,
