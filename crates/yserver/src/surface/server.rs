@@ -339,6 +339,7 @@ fn serve(
         log::warn!("yserver: run_core returned error: {err}");
     }
 
+    backend.shutdown_render();
     for entry in backend.take_shutdown_present_events() {
         yserver_core::core_loop::process_request::fire_present_completion_events(
             &mut state, &entry,
