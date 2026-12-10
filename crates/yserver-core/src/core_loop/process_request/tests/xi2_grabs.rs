@@ -1976,15 +1976,13 @@ fn xi_dynamic_grabs_disconnect_reattaches_only_the_owners_slave() {
     assert!(state.active_pointer_grab.is_none());
 }
 
-/// On `XIGrabDevice` activation, Xorg synthesises an XI2 crossing
-/// event (`XI_Enter`(7) for pointer / `XI_FocusIn`(9) for keyboard)
-/// with `mode=NotifyGrab`(1) and `detail=NotifyNonlinear`(3) and
-/// delivers it to the grab requester. Without these events, GTK3
-/// popup state machines never engage their hover/click tracking —
-/// the menu is visible but items don't highlight or activate.
-/// Captured in `mate-xorg.xtrace` (Xi/exevents.c::ActivatePointer
-/// Grab / ActivateKeyboardGrab). On `XIUngrabDevice` the symmetric
-/// `mode=NotifyUngrab`(2) crossings fire.
+/// On `XIGrabDevice` activation of the master pointer, Xorg's
+/// `ActivatePointerGrab` runs `DoEnterLeaveEvents(sprite, grab window,
+/// NotifyGrab)` before installing the grab (dix/events.c), so the
+/// `mode=NotifyGrab`(1) chain reaches the windows' selectors — here the
+/// grabbing client, which selects XI2 Enter/Leave on root and its popup
+/// as GTK3 does. Without these events GTK3 popup state machines never
+/// engage their hover/click tracking (`mate-xorg.xtrace`).
 #[test]
 fn xi_grab_device_emits_grab_activation_crossings() {
     use std::io::Read;
@@ -2021,6 +2019,14 @@ fn xi_grab_device_emits_grab_activation_crossings() {
         w.host_xid = Some(crate::backend::WindowHandle::from_raw_for_test(HOST_XID));
     }
     let _ = state.resources.map_window(ResourceId(WINDOW_XID));
+    for window in [ROOT_WINDOW, ResourceId(WINDOW_XID)] {
+        state
+            .clients
+            .get_mut(&CLIENT_ID)
+            .expect("client")
+            .xi2_masks
+            .insert((window, 2), (1 << 7) | (1 << 8)); // XI_Enter | XI_Leave
+    }
 
     // XIGrabDevice pointer.
     let mut body = Vec::with_capacity(24);
@@ -4125,4 +4131,146 @@ fn unmap_window_releases_an_xi1_grabs_paired_device_hold() {
     );
     assert!(state.resources.window(ResourceId(WIN)).is_some());
     assert_xi1_grab_and_paired_hold_released(&state);
+}
+
+/// XIGrabDevice on the master pointer delivers its NotifyGrab/NotifyUngrab
+/// crossings through window selections, not to the grab owner: Xorg's
+/// `ActivatePointerGrab` runs `DoEnterLeaveEvents(oldWin, grab->window,
+/// NotifyGrab)` before installing the grab and `DeactivatePointerGrab` runs
+/// `DoEnterLeaveEvents(grab->window, sprite->win, NotifyUngrab)` after
+/// clearing it (dix/events.c), so `DeviceEnterLeaveEvent` takes its
+/// no-grab `DeliverEventsToWindow` branch. GNOME Console (GTK4) under
+/// muffin's move grab needs the `XI_Leave(Grab)` / `XI_Enter(Ungrab)` on its
+/// toplevel; without them its wheel scrolls go to the headerbar.
+#[test]
+fn xi_master_pointer_grab_crossings_go_to_window_selectors() {
+    const SELECTOR: u32 = 1;
+    const GRABBER: u32 = 2;
+    // Under the pointer: RecordingBackend's query_pointer reports (0,0).
+    const UNDER: u32 = 0x0010_0080;
+    // The grabber's window, a sibling away from the pointer.
+    const GRAB_WIN: u32 = 0x0020_0080;
+    const XI_ENTER: u16 = 7;
+    const XI_LEAVE: u16 = 8;
+    const ENTER_LEAVE_MASK: u64 = (1 << XI_ENTER) | (1 << XI_LEAVE);
+
+    let mut state = ServerState::new();
+    let mut selector = install_client(&mut state, SELECTOR);
+    let mut grabber = install_client(&mut state, GRABBER);
+    let mut backend = RecordingBackend::new();
+    for (owner, window, x) in [(SELECTOR, UNDER, 0), (GRABBER, GRAB_WIN, 500)] {
+        state.resources.create_window(
+            ClientId(owner),
+            yserver_protocol::x11::CreateWindowRequest {
+                depth: 24,
+                window: ResourceId(window),
+                parent: ROOT_WINDOW,
+                x,
+                y: 0,
+                width: 200,
+                height: 200,
+                class: 1,
+                visual: crate::resources::ROOT_VISUAL,
+                ..Default::default()
+            },
+        );
+        let _ = state.resources.map_window(ResourceId(window));
+    }
+    assert_eq!(
+        state.root_pointer_target_at(0, 0).map(|h| h.0),
+        Some(ResourceId(UNDER)),
+        "the selector's window is under the pointer"
+    );
+    state
+        .clients
+        .get_mut(&SELECTOR)
+        .expect("selector")
+        .xi2_masks
+        .insert((ResourceId(UNDER), 2), ENTER_LEAVE_MASK);
+
+    let xi_request =
+        |state: &mut ServerState, backend: &mut RecordingBackend, minor, body: &[u8]| {
+            let header = yserver_protocol::x11::RequestHeader {
+                opcode: 131,
+                data: minor,
+                length_units: u32::try_from(1 + body.len() / 4).unwrap(),
+            };
+            handle_xi2_request(
+                state,
+                backend,
+                None,
+                ClientId(GRABBER),
+                SequenceNumber(1),
+                header,
+                body,
+            )
+            .expect("XI request");
+        };
+    // Crossing frames (type 35, XI major, evtype Enter/Leave) as
+    // (evtype, deviceid, mode, detail, event window).
+    let crossings = |wire: &[u8]| -> Vec<(u16, u16, u8, u8, u32)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 32 <= wire.len() {
+            let extra = u32::from_le_bytes([wire[i + 4], wire[i + 5], wire[i + 6], wire[i + 7]]);
+            let len = if wire[i] == 35 {
+                32 + 4 * extra as usize
+            } else {
+                32
+            };
+            let evtype = u16::from_le_bytes([wire[i + 8], wire[i + 9]]);
+            if wire[i] == 35 && wire[i + 1] == 137 && matches!(evtype, XI_ENTER | XI_LEAVE) {
+                out.push((
+                    evtype,
+                    u16::from_le_bytes([wire[i + 10], wire[i + 11]]),
+                    wire[i + 18],
+                    wire[i + 19],
+                    u32::from_le_bytes([wire[i + 24], wire[i + 25], wire[i + 26], wire[i + 27]]),
+                ));
+            }
+            i += len;
+        }
+        out
+    };
+
+    let mut grab = Vec::with_capacity(24);
+    grab.extend_from_slice(&GRAB_WIN.to_le_bytes());
+    grab.extend_from_slice(&0u32.to_le_bytes()); // time
+    grab.extend_from_slice(&0u32.to_le_bytes()); // cursor
+    grab.extend_from_slice(&2u16.to_le_bytes()); // master pointer
+    grab.extend_from_slice(&[1, 1, 0, 0]); // async, async, owner_events false
+    grab.extend_from_slice(&0u16.to_le_bytes()); // mask_len
+    grab.extend_from_slice(&[0u8; 2]);
+    xi_request(&mut state, &mut backend, 51, &grab);
+    assert_eq!(
+        state.active_pointer_grab.map(|g| g.owner),
+        Some(ClientId(GRABBER))
+    );
+    // UNDER and GRAB_WIN are siblings: Nonlinear (3) on both ends.
+    assert_eq!(
+        crossings(&read_all_or_buffered(&mut state, SELECTOR, &mut selector)),
+        vec![(XI_LEAVE, 2, 1, 3, UNDER)],
+        "selector gets XI_Leave(NotifyGrab, Nonlinear) on its window"
+    );
+    assert_eq!(
+        crossings(&read_all_or_buffered(&mut state, GRABBER, &mut grabber)),
+        vec![],
+        "the grab owner selected no crossings"
+    );
+
+    let mut ungrab = vec![0u8; 4]; // time
+    ungrab.extend_from_slice(&2u16.to_le_bytes());
+    ungrab.extend_from_slice(&[0, 0]);
+    xi_request(&mut state, &mut backend, 52, &ungrab);
+    assert!(state.active_pointer_grab.is_none());
+    assert_eq!(
+        crossings(&read_all_or_buffered(&mut state, SELECTOR, &mut selector)),
+        vec![(XI_ENTER, 2, 2, 3, UNDER)],
+        "selector gets XI_Enter(NotifyUngrab, Nonlinear) on its window"
+    );
+    assert_eq!(
+        crossings(&read_all_or_buffered(&mut state, GRABBER, &mut grabber)),
+        vec![],
+        "the grab owner selected no crossings"
+    );
 }

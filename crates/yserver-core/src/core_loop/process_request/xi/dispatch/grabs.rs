@@ -299,9 +299,12 @@ pub(super) fn handle_xi_grab_device(
                 "client {} #{} XIGrabDevice window=0x{:x} deviceid={} cursor=0x{:x} -> Success",
                 client_id.0, sequence.0, grab_window, deviceid, cursor
             );
-            // yserver synthesizes these XI2 notifications directly to the
-            // grab owner. Xorg's keyboard-grab FocusIn goes through the
-            // selected window path (`dix/enterleave.c:817`). Without these GTK3 popup state
+            // Master-pointer grabs send their NotifyGrab chain to window
+            // selectors (core + XI2), as Xorg does. Slave-pointer and
+            // keyboard grabs still synthesize their XI2 notifications
+            // directly to the grab owner; Xorg's keyboard-grab FocusIn
+            // goes through the selected window path
+            // (`dix/enterleave.c:817`). Without these GTK3 popup state
             // machines never engage their hover/click tracking — the
             // menu is visible but items don't highlight or activate
             // on click. Captured in `mate-xorg.xtrace` as the pair
@@ -390,14 +393,29 @@ pub(super) fn handle_xi_grab_device(
                         .root_pointer_target_at(root_x, root_y)
                         .map_or(ResourceId(grab_window), |h| h.0)
                 });
-                let chain =
-                    crate::crossings::implicit_grab_crossings(state, from, ResourceId(grab_window));
-                for e in chain {
-                    let evtype: u16 = match e.kind {
-                        crate::crossings::CrossingKind::Enter => 7,
-                        crate::crossings::CrossingKind::Leave => 8,
-                    };
-                    emit_xi_crossing(state, evtype, e.window, e.detail);
+                if is_master {
+                    // Xorg runs this before installing the grab, so the
+                    // chain goes to window selectors (core + XI2), not
+                    // to the grab owner.
+                    crate::core_loop::process_request::emit_core_pointer_grab_chain(
+                        state,
+                        from,
+                        ResourceId(grab_window),
+                        1, // NotifyGrab
+                    );
+                } else {
+                    let chain = crate::crossings::implicit_grab_crossings(
+                        state,
+                        from,
+                        ResourceId(grab_window),
+                    );
+                    for e in chain {
+                        let evtype: u16 = match e.kind {
+                            crate::crossings::CrossingKind::Enter => 7,
+                            crate::crossings::CrossingKind::Leave => 8,
+                        };
+                        emit_xi_crossing(state, evtype, e.window, e.detail);
+                    }
                 }
             }
         } // end: mutate grab state + emit crossings only when granted
@@ -466,7 +484,8 @@ pub(super) fn handle_xi_ungrab_device(
 }
 
 /// Deactivate `owner`'s XI2 grab on `deviceid`, if it holds one, and send the
-/// owner's yserver-synthesized `NotifyUngrab` events. XIUngrabDevice and
+/// `NotifyUngrab` events: the master pointer's chain to window selectors,
+/// slave-pointer and keyboard events to the owner. XIUngrabDevice and
 /// window destroy.
 pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
     state: &mut ServerState,
@@ -596,13 +615,24 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
             let to = state
                 .root_pointer_target_at(root_x, root_y)
                 .map_or(grab_window, |h| h.0);
-            let chain = crate::crossings::implicit_grab_crossings(state, grab_window, to);
-            for e in chain {
-                let evtype: u16 = match e.kind {
-                    crate::crossings::CrossingKind::Enter => 7,
-                    crate::crossings::CrossingKind::Leave => 8,
-                };
-                emit_xi_crossing(state, evtype, e.window, e.detail);
+            if is_master {
+                // The grab is already cleared, as in Xorg: the chain goes
+                // to window selectors (core + XI2).
+                crate::core_loop::process_request::emit_core_pointer_grab_chain(
+                    state,
+                    grab_window,
+                    to,
+                    2, // NotifyUngrab
+                );
+            } else {
+                let chain = crate::crossings::implicit_grab_crossings(state, grab_window, to);
+                for e in chain {
+                    let evtype: u16 = match e.kind {
+                        crate::crossings::CrossingKind::Enter => 7,
+                        crate::crossings::CrossingKind::Leave => 8,
+                    };
+                    emit_xi_crossing(state, evtype, e.window, e.detail);
+                }
             }
         }
     }
