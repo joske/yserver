@@ -793,10 +793,11 @@ yserver's handlers in the plan, with these rules:
   `SetDeviceModifierMapping` (`MANAGE`, `Xi/setmmap.c:108`) check the device
   whose map they use: the concrete device when they read or write its
   per-device map (the nested backend's fallback), keyboard 3 when they use the
-  shared map. The setter's busy test reads state of keyboard 3, so a set
-  also asks `READ` on keyboard 3 for its held keys and `GET_ATTR` on keyboard 3
-  when it consults the shared map, alongside `MANAGE` on the device it writes;
-  where these name the same device they are one check. Pointer barriers
+  shared map. The setter's busy test is validation
+  under `MANAGE` on the device it writes, as upstream (`dix/inpututils.c:137`);
+  only when that device is not keyboard 3 and the test still reads keyboard 3
+  (its held keys, and the shared map when there is no per-device map) does the
+  set also ask `READ` and, for the shared map, `GET_ATTR` on keyboard 3. Pointer barriers
   have one state, routed through pointer 2: `XFixesCreatePointerBarrier` asks
   `READ` on pointer 2 when its device list is nonempty (an empty list asks
   nothing, as in Xorg, `Xi/xibarriers.c:594`), and `XIBarrierReleasePointer`
