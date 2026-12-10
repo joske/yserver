@@ -16,13 +16,13 @@ use crate::{
 };
 use yserver_protocol::x11::{ClientByteOrder, ClientId, ResourceId, randr as rr, read_u32};
 
-const SCREEN: EventDescription =
+pub(crate) const SCREEN: EventDescription =
     EventDescription::extension(89, crate::nested::RANDR_MAJOR_OPCODE, 0);
-const NOTIFY: EventDescription =
+pub(crate) const NOTIFY: EventDescription =
     EventDescription::extension(90, crate::nested::RANDR_MAJOR_OPCODE, 1);
 const CHILD: ResourceId = ResourceId(0x0051_0101);
 const PRIMARY_MASK: u16 = rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE;
-const TOPOLOGY_MASK: u16 =
+pub(crate) const TOPOLOGY_MASK: u16 =
     rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_CRTC_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE;
 const SET_PRIMARY: u8 = rr::RR_SET_OUTPUT_PRIMARY;
 const GET_PROPERTY: u8 = rr::RR_GET_OUTPUT_PROPERTY;
@@ -43,7 +43,11 @@ fn describe(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<Event
         _ => None,
     }
 }
-fn recv(client: ClientId, minor: Option<u8>, event: EventDescription) -> ExpectedReceive {
+pub(crate) fn recv(
+    client: ClientId,
+    minor: Option<u8>,
+    event: EventDescription,
+) -> ExpectedReceive {
     expected_receive(
         client,
         minor.map(|minor| RequestOpcodes { major: 128, minor }),

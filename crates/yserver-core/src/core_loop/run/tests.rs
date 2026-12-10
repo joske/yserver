@@ -2545,12 +2545,12 @@ fn ready_crtc_completion_replies_unblocks_and_returns_reader_credit() {
 #[test]
 fn deferred_crtc_completion_checks_with_request_opcodes() {
     use crate::{
-        access::{Decision, EventDescription, EventSubject, RequestOpcodes},
+        access::Decision,
         core_loop::process_request::tests::{
             access_notify_support::{
-                NOTIFY_RECEIVER_DENIED as DENIED, NotifyFixture, expected_receive, receive_trace,
+                NOTIFY_RECEIVER_DENIED as DENIED, NotifyFixture, receive_trace,
             },
-            access_randr_notify::select_randr,
+            access_randr_notify::{NOTIFY, SCREEN, TOPOLOGY_MASK, recv, select_randr},
             extensions::ExtensionHook,
             randr_crtc_config_body, screen_config_body,
         },
@@ -2559,21 +2559,10 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
     use yserver_protocol::x11::{RequestHeader, SequenceNumber, randr as rr};
 
     // Mutations: omit scope, hard-code minor 21, skip restoration, allow a denied CRTC/Output copy, or omit/fail the reply.
-    let events = [
-        EventDescription::extension(89, crate::nested::RANDR_MAJOR_OPCODE, 0),
-        EventDescription::extension(90, crate::nested::RANDR_MAJOR_OPCODE, 1),
-    ];
     for minor in [rr::RR_SET_CRTC_CONFIG, rr::RR_SET_SCREEN_CONFIG] {
         let mut f = NotifyFixture::new();
         let client = DENIED;
-        select_randr(
-            &mut f,
-            client,
-            ROOT_WINDOW,
-            rr::NOTIFY_MASK_SCREEN_CHANGE
-                | rr::NOTIFY_MASK_CRTC_CHANGE
-                | rr::NOTIFY_MASK_OUTPUT_CHANGE,
-        );
+        select_randr(&mut f, client, ROOT_WINDOW, TOPOLOGY_MASK);
         let calls = f.install_policy(|_, call| {
             if call.hook == ExtensionHook::Receive {
                 Decision::Deny(crate::access::ACCESS)
@@ -2581,7 +2570,6 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
                 Decision::Allow
             }
         });
-        let request = RequestOpcodes { major: 128, minor };
         let output = f.state.randr.outputs[0].clone();
         let body = if minor == rr::RR_SET_CRTC_CONFIG {
             let mut body = randr_crtc_config_body(
@@ -2649,14 +2637,7 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
         assert_eq!((stream[0], stream[1]), (1, 0), "successful config reply");
         assert_eq!(
             receive_trace("deferred topology", "policy", &calls.lock().unwrap()),
-            [events[0], events[1], events[1]].map(|event| {
-                expected_receive(
-                    client,
-                    Some(request),
-                    EventSubject::Window(ROOT_WINDOW),
-                    event,
-                )
-            })
+            [SCREEN, NOTIFY, NOTIFY].map(|event| recv(client, Some(minor), event))
         );
     }
 }
