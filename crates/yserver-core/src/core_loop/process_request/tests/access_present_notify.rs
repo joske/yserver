@@ -928,19 +928,23 @@ fn run_present_notify_msc(
 }
 
 // A row cannot express immediate, parked, and forced NotifyMSC paths or second-tail retirement.
-// Mutations: fire parked NotifyMSC before its target, use the window owner instead of the issuer as exempt, deduplicate copies by client, send an unsolicited denied issuer frame, or retain an all-denied entry so the second tail asks again.
+// Mutations: fire parked NotifyMSC before its target, skip Receive on the forced path, use the window owner instead of the issuer as exempt, deduplicate copies by client, send an unsolicited denied issuer frame, or retain an all-denied entry so the second tail asks again.
 #[test]
 fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
-    for (target_msc, epoch_change) in [(101, false), (200, true)] {
+    // Parked to its target, forced by an epoch change, and immediate: a
+    // denial drops the observer's copy and keeps both issuer copies.
+    for (target_msc, epoch_change) in [(101, false), (200, true), (2, false)] {
         let (streams, _) = run_present_notify_msc(target_msc, epoch_change, None, true);
-        assert_eq!(
-            present_frames(
-                stream_for(&streams, PRESENT_OBSERVER),
-                ClientByteOrder::LittleEndian
-            )
-            .len(),
-            1
-        );
+        let (denied, _) = run_present_notify_msc(target_msc, epoch_change, Some(true), true);
+        let le = ClientByteOrder::LittleEndian;
+        let observer = present_frames(stream_for(&streams, PRESENT_OBSERVER), le);
+        assert_eq!(observer.len(), 1, "msc {target_msc}");
+        let observer = present_frames(stream_for(&denied, PRESENT_OBSERVER), le);
+        assert!(observer.is_empty(), "msc {target_msc}");
+        let issuer = present_by_eid(stream_for(&streams, PRESENT_ISSUER), le);
+        assert_eq!(issuer.len(), 2, "msc {target_msc}");
+        let denied_issuer = present_by_eid(stream_for(&denied, PRESENT_ISSUER), le);
+        assert_eq!(denied_issuer, issuer, "msc {target_msc}");
     }
 
     let (denied, trace) = run_present_notify_msc(101, false, Some(true), false);
@@ -965,7 +969,6 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
 
     let (plain, _) = run_present_notify_msc(2, false, None, true);
     let (allow, allow_trace) = run_present_notify_msc(2, false, Some(false), true);
-    let (denied, _) = run_present_notify_msc(2, false, Some(true), true);
     assert_present_streams_equal_per_eid(&plain, &allow, "NotifyMSC allow-all parity");
     assert_eq!(
         allow_trace,
@@ -986,18 +989,6 @@ fn present_notify_msc_issuer_exempt_and_denied_copies_retire() {
         dec16(&observer[2..4], ClientByteOrder::LittleEndian),
         0x3456,
         "same-endian NotifyMSC sequence uses the observer's last request"
-    );
-    let plain_issuer_frames = present_by_eid(
-        stream_for(&plain, PRESENT_ISSUER),
-        ClientByteOrder::LittleEndian,
-    );
-    assert_eq!(plain_issuer_frames.len(), 2);
-    assert_eq!(
-        present_by_eid(
-            stream_for(&denied, PRESENT_ISSUER),
-            ClientByteOrder::LittleEndian
-        ),
-        plain_issuer_frames
     );
 }
 
