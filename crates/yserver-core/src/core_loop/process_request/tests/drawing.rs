@@ -1002,6 +1002,7 @@ fn poly_fill_on_unmapped_window_records_no_damage() {
                 drawable: ResourceId(window),
                 level: 3,
                 rects: Vec::new(),
+                extents: None,
                 pending_notify_fired: false,
                 last_reported_geometry: None,
                 list_pos: 0,

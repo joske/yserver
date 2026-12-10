@@ -762,6 +762,21 @@ fn commit_hit(state: &mut ServerState, hit: Hit, pending: &mut Vec<PendingNotify
     let Some(dmg) = state.damage_objects.get_mut(&hit.damage_id) else {
         return;
     };
+    let (extents_before, extents_after) = if dmg.level == x11damage::report_level::BOUNDING_BOX {
+        let before = dmg
+            .extents
+            .unwrap_or_else(|| crate::nested::region_extents(&dmg.rects));
+        let hit_extents = crate::nested::region_extents(&hit.rects);
+        let after = if before.width == 0 || before.height == 0 {
+            hit_extents
+        } else {
+            crate::nested::region_extents(&[before, hit_extents])
+        };
+        dmg.extents = Some(after);
+        (Some(before), Some(after))
+    } else {
+        (None, None)
+    };
     dmg.rects.extend(hit.rects.iter().copied());
     let (level, fired, owner, last_reported_geometry) = (
         dmg.level,
@@ -779,21 +794,18 @@ fn commit_hit(state: &mut ServerState, hit: Hit, pending: &mut Vec<PendingNotify
         area,
         geometry: hit.geometry,
     };
-    // Raw / Delta / BoundingBox report every op; only NonEmpty has the
-    // one-shot-per-Subtract semantic, re-reported when the geometry the
-    // last notify carried is stale.
+    // Raw / Delta report every op; BoundingBox reports when the extents
+    // grow; only NonEmpty has the one-shot-per-Subtract semantic,
+    // re-reported when the geometry the last notify carried is stale.
     let queued = match level {
-        x11damage::report_level::RAW_RECTANGLES
-        | x11damage::report_level::DELTA_RECTANGLES
-        | x11damage::report_level::BOUNDING_BOX
+        x11damage::report_level::RAW_RECTANGLES | x11damage::report_level::DELTA_RECTANGLES
             if owner_alive =>
         {
             // `DamageExtNotify` flags every rect but the last of a report
             // with DamageNotifyMore (`damageext/damageext.c:103-115`).
-            let more = level != x11damage::report_level::BOUNDING_BOX;
             let last = hit.rects.len() - 1;
             for (i, r) in hit.rects.iter().enumerate() {
-                let level = if more && i < last {
+                let level = if i < last {
                     level | x11damage::MORE_FLAG
                 } else {
                     level
@@ -805,6 +817,22 @@ fn commit_hit(state: &mut ServerState, hit: Hit, pending: &mut Vec<PendingNotify
                         y: r.y,
                         width: r.width,
                         height: r.height,
+                    },
+                ));
+            }
+            true
+        }
+        // One box, the accumulated extents, only when they changed
+        // (`miext/damage/damage.c:1954-1961`, `damageext/damageext.c:146-147`).
+        x11damage::report_level::BOUNDING_BOX if owner_alive && extents_after != extents_before => {
+            if let Some(e) = extents_after {
+                pending.push(notify(
+                    level,
+                    x11damage::Rectangle {
+                        x: e.x,
+                        y: e.y,
+                        width: e.width,
+                        height: e.height,
                     },
                 ));
             }
@@ -1008,6 +1036,7 @@ mod tests {
                 drawable,
                 level,
                 rects: Vec::new(),
+                extents: None,
                 pending_notify_fired: false,
                 last_reported_geometry: None,
                 list_pos: 0,
@@ -1379,18 +1408,13 @@ mod tests {
         );
     }
 
-    /// X11 DAMAGE proto + Xorg `damageext/damageext.c:136-153` —
-    /// `DamageExtReport` fires on every damage for Raw/Delta/
-    /// BoundingBox levels (one-shot-per-Subtract semantics is
-    /// exclusive to `DamageReportNonEmpty`). Cinnamon / muffin
-    /// register `BoundingBox` damage; two paints between Subtracts
-    /// must yield TWO `DamageNotify` events. Pre-fix the gate
-    /// `(!fired || geometry_changed)` was applied uniformly to all
-    /// levels, collapsing the second paint into the first cycle and
-    /// halving the rate vs Xorg in the captured cinnamon repro
-    /// (yserver 176 vs Xorg 315 notifies for the same workload).
+    /// Cinnamon / muffin register `BoundingBox` damage: a second paint
+    /// that grows the extents reports again without a Subtract, and each
+    /// report arms the submission boundary. An earlier gate applied
+    /// NonEmpty's one-shot rule to every level and halved the notify
+    /// rate against Xorg in a captured cinnamon repro.
     #[test]
-    fn bounding_box_level_emits_on_every_paint() {
+    fn bounding_box_level_reports_growth_without_subtract() {
         let mut state = ServerState::new();
         let mut reader = add_client_with_reader(&mut state, 1, 0x0010_0000);
         let w_id = add_window(&mut state, 1, 0x0010_0001, ROOT_WINDOW, 0, 0, 500, 400);
@@ -1422,13 +1446,97 @@ mod tests {
         assert_eq!(
             count_damage_notify_events(&mut reader, &state, 1),
             1,
-            "BoundingBox level must emit on EVERY paint (per X11 DAMAGE \
-             spec + Xorg damageext.c:136-146); paint-without-Subtract \
-             still fires. We already drained the first emit so this \
-             assertion measures only the second paint's emit. Pre-fix \
-             count is 0 because the gate applies NonEmpty's one-shot \
-             semantics to all levels — that's the cinnamon scroll-\
-             stale regression.",
+            "a paint that grows the extents reports again before any Subtract",
+        );
+    }
+
+    /// `(level, area x, y, width, height)` of every DamageNotify queued or
+    /// written to `client_id`.
+    fn damage_notify_areas(
+        reader: &mut UnixStream,
+        state: &ServerState,
+        client_id: u32,
+    ) -> Vec<(u8, i16, i16, u16, u16)> {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(client) = state.clients.get(&client_id) {
+            buf.extend(client.outbound.iter().copied());
+        }
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let u16_at = |c: &[u8], o: usize| u16::from_le_bytes([c[o], c[o + 1]]);
+        buf.chunks_exact(32)
+            .filter(|c| c[0] == DAMAGE_FIRST_EVENT)
+            .map(|c| {
+                (
+                    c[1],
+                    u16_at(c, 16).cast_signed(),
+                    u16_at(c, 18).cast_signed(),
+                    u16_at(c, 20),
+                    u16_at(c, 22),
+                )
+            })
+            .collect()
+    }
+
+    /// BoundingBox reports the extents of the accumulated damage, once,
+    /// and only when they grow (`DamageReportDamage`,
+    /// `miext/damage/damage.c:1954-1961`; `DamageExtReport` passes
+    /// `RegionExtents` with one box, so no `MORE`,
+    /// `damageext/damageext.c:146-147`).
+    #[test]
+    fn bounding_box_reports_accumulated_extents_when_they_grow() {
+        let bb = x11damage::report_level::BOUNDING_BOX;
+        let mut state = ServerState::new();
+        let mut reader = add_client_with_reader(&mut state, 1, 0x0010_0000);
+        let w_id = add_window(&mut state, 1, 0x0010_0001, ROOT_WINDOW, 0, 0, 500, 400);
+        add_damage_on_with_level(&mut state, 1, 0xe000_0001, w_id, bb);
+
+        let _ = accumulate_damage_to_state(&mut state, w_id, 5, 5, 30, 40);
+        assert_eq!(
+            damage_notify_areas(&mut reader, &state, 1),
+            [(bb, 5, 5, 30, 40)]
+        );
+
+        // Inside the current extents: nothing.
+        let _ = accumulate_damage_to_state(&mut state, w_id, 10, 10, 5, 5);
+        assert_eq!(damage_notify_areas(&mut reader, &state, 1), []);
+
+        // Grows them: the union's extents, (5,5)-(80,90).
+        let _ = accumulate_damage_to_state(&mut state, w_id, 50, 50, 30, 40);
+        assert_eq!(
+            damage_notify_areas(&mut reader, &state, 1),
+            [(bb, 5, 5, 75, 85)]
+        );
+
+        // A two-rectangle op is one report of the new extents,
+        // (0,5)-(100,120).
+        let _ = accumulate_damage_region_to_state(
+            &mut state,
+            w_id,
+            &[
+                xfixes::RegionRect {
+                    x: 0,
+                    y: 20,
+                    width: 4,
+                    height: 4,
+                },
+                xfixes::RegionRect {
+                    x: 90,
+                    y: 110,
+                    width: 10,
+                    height: 10,
+                },
+            ],
+        );
+        assert_eq!(
+            damage_notify_areas(&mut reader, &state, 1),
+            [(bb, 0, 5, 100, 115)]
         );
     }
 

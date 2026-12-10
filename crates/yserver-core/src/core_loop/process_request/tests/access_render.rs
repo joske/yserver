@@ -1237,6 +1237,7 @@ fn render_picture_requests_deny_before_effects() {
                 drawable: DRAWABLE,
                 level: 3,
                 rects: Vec::new(),
+                extents: None,
                 pending_notify_fired: false,
                 last_reported_geometry: None,
                 list_pos: 0,

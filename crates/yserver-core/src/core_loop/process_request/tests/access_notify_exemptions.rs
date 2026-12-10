@@ -567,6 +567,7 @@ fn run_shm_completion(deny_receive: bool) -> (Vec<u8>, Vec<RecordedExtensionChec
             drawable: SHM_NOTIFY_DRAWABLE,
             level: x11damage::report_level::RAW_RECTANGLES,
             rects: Vec::new(),
+            extents: None,
             pending_notify_fired: false,
             last_reported_geometry: None,
             list_pos: 1,

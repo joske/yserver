@@ -670,6 +670,7 @@ pub(super) fn handle_damage_request(
                         drawable: drawable_id,
                         level,
                         rects: Vec::new(),
+                        extents: None,
                         pending_notify_fired: false,
                         last_reported_geometry: None,
                         list_pos: tick,
@@ -773,6 +774,7 @@ pub(super) fn handle_damage_request(
                     if let Some(damage) = state.damage_objects.get_mut(&damage_id) {
                         damage.rects.extend(rects.clone());
                         damage.rects = normalize_region_rects(std::mem::take(&mut damage.rects));
+                        damage.extents = None;
                     }
                 }
             }
@@ -849,6 +851,7 @@ pub(super) fn handle_damage_request(
                 }
                 if let Some(damage) = state.damage_objects.get_mut(&damage_id) {
                     damage.rects = new_damage;
+                    damage.extents = None;
                     damage.pending_notify_fired = false;
                 }
                 if repair != 0

@@ -111,6 +111,7 @@ fn cd_damage_object(_id: ResourceId) -> crate::server::DamageObject {
             width: 3,
             height: 4,
         }],
+        extents: None,
         pending_notify_fired: true,
         last_reported_geometry: None,
         list_pos: 3,

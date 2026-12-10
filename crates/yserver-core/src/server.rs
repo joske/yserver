@@ -3152,6 +3152,10 @@ pub struct DamageObject {
     pub drawable: ResourceId,
     pub level: u8,
     pub rects: Vec<xfixes::RegionRect>,
+    /// Extents of `rects` for a BoundingBox object, so a paint compares
+    /// extents without rescanning the region. `None` recomputes them; every
+    /// writer of `rects` other than the paint path resets it.
+    pub extents: Option<xfixes::RegionRect>,
     /// True when we've already emitted a `DamageNotify` for this Subtract
     /// cycle. The "cycle" begins after `DamageSubtract` clears the
     /// accumulated region. Levels 2 (BoundingBox) and 3 (NonEmpty) emit at
