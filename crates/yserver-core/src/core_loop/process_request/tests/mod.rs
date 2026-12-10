@@ -49,6 +49,7 @@ mod present_pixmap;
 mod present_supersede;
 mod props;
 mod randr_crtc;
+pub(crate) use randr_crtc::{randr_crtc_config_body, screen_config_body};
 mod randr_output;
 mod randr_user_modes;
 mod region_probe;

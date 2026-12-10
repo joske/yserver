@@ -128,7 +128,7 @@ mod get_image_reply_tests;
 #[cfg(test)]
 mod largest_free_xid_gap_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::io;
 

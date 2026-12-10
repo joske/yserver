@@ -13,37 +13,6 @@ const SCREEN_CHANGE: EventDescription =
 const RR_NOTIFY: EventDescription =
     EventDescription::extension(RANDR_FIRST_EVENT + 1, crate::nested::RANDR_MAJOR_OPCODE, 1);
 
-fn selected_copy_checks(
-    state: &ServerState,
-    owner: yserver_protocol::x11::ClientId,
-    request_window: yserver_protocol::x11::ResourceId,
-    mask: u16,
-    screen_mask: u16,
-    crtc_count: usize,
-    output_count: usize,
-) -> Option<Vec<bool>> {
-    if !state.policies_installed() {
-        return None;
-    }
-    let descriptions = [(mask & screen_mask != 0).then_some(SCREEN_CHANGE)]
-        .into_iter()
-        .flatten()
-        .chain(std::iter::repeat_n(RR_NOTIFY, crtc_count))
-        .chain(std::iter::repeat_n(RR_NOTIFY, output_count));
-    Some(
-        descriptions
-            .map(|description| {
-                selected_copy_allowed(
-                    state,
-                    owner,
-                    EventSubject::Window(request_window),
-                    description,
-                )
-            })
-            .collect(),
-    )
-}
-
 /// Tell RANDR subscribers the layout changed without the screen resizing.
 ///
 /// Xorg treats a primary-output change as a layout change, not a geometry one:
@@ -100,27 +69,22 @@ pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outpu
         .map(|((owner, window), mask)| (*owner, *window, *mask))
         .collect();
     for (owner, request_window, mask) in subscribers {
-        let checks = selected_copy_checks(
-            state,
-            yserver_protocol::x11::ClientId(owner),
-            request_window,
-            mask,
-            x11randr::NOTIFY_MASK_SCREEN_CHANGE,
-            0,
-            if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
-                changed.len()
-            } else {
-                0
-            },
-        );
-        let Some(client) = state.clients.get_mut(&owner) else {
+        let Some(client) = state.clients.get(&owner) else {
             continue;
         };
         let sequence = SequenceNumber(client.last_sequence.load(Ordering::Relaxed));
-        let mut checks = checks.into_iter().flatten();
-        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 && checks.next().unwrap_or(true) {
+        let byte_order = client.byte_order;
+        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0
+            && (!state.policies_installed()
+                || selected_copy_allowed(
+                    state,
+                    yserver_protocol::x11::ClientId(owner),
+                    EventSubject::Window(request_window),
+                    SCREEN_CHANGE,
+                ))
+        {
             let event = x11randr::encode_screen_change_notify_event(
-                client.byte_order,
+                byte_order,
                 RANDR_FIRST_EVENT,
                 sequence,
                 x11randr::ScreenChangeNotify {
@@ -138,18 +102,27 @@ pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outpu
             );
             crate::core_loop::fanout::record_outbound_telemetry(
                 yserver_protocol::x11::ClientId(owner),
-                client.byte_order,
+                byte_order,
                 &event,
             );
-            let _ = client_io::write_or_buffer(client, &event);
+            if let Some(client) = state.clients.get_mut(&owner) {
+                let _ = client_io::write_or_buffer(client, &event);
+            }
         }
         if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
             for &(output, crtc, mode, connection, rotation) in &changed {
-                if !checks.next().unwrap_or(true) {
+                if state.policies_installed()
+                    && !selected_copy_allowed(
+                        state,
+                        yserver_protocol::x11::ClientId(owner),
+                        EventSubject::Window(request_window),
+                        RR_NOTIFY,
+                    )
+                {
                     continue;
                 }
                 let event = x11randr::encode_output_change_notify_event(
-                    client.byte_order,
+                    byte_order,
                     RANDR_FIRST_EVENT,
                     sequence,
                     x11randr::OutputChangeNotify {
@@ -165,10 +138,12 @@ pub(crate) fn notify_randr_layout_changed(state: &mut ServerState, changed_outpu
                 );
                 crate::core_loop::fanout::record_outbound_telemetry(
                     yserver_protocol::x11::ClientId(owner),
-                    client.byte_order,
+                    byte_order,
                     &event,
                 );
-                let _ = client_io::write_or_buffer(client, &event);
+                if let Some(client) = state.clients.get_mut(&owner) {
+                    let _ = client_io::write_or_buffer(client, &event);
+                }
             }
         }
     }
@@ -373,31 +348,22 @@ fn emit_randr_change_notifications_split(
         .map(|((owner, window), mask)| (*owner, *window, *mask))
         .collect();
     for (owner, request_window, mask) in subscribers {
-        let checks = selected_copy_checks(
-            state,
-            yserver_protocol::x11::ClientId(owner),
-            request_window,
-            mask,
-            x11randr::NOTIFY_MASK_SCREEN_CHANGE,
-            if mask & x11randr::NOTIFY_MASK_CRTC_CHANGE != 0 {
-                crtc_changed.len()
-            } else {
-                0
-            },
-            if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
-                output_changed.len()
-            } else {
-                0
-            },
-        );
-        let Some(client) = state.clients.get_mut(&owner) else {
+        let Some(client) = state.clients.get(&owner) else {
             continue;
         };
         let sequence = SequenceNumber(client.last_sequence.load(Ordering::Relaxed));
-        let mut checks = checks.into_iter().flatten();
-        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0 && checks.next().unwrap_or(true) {
+        let byte_order = client.byte_order;
+        if mask & x11randr::NOTIFY_MASK_SCREEN_CHANGE != 0
+            && (!state.policies_installed()
+                || selected_copy_allowed(
+                    state,
+                    yserver_protocol::x11::ClientId(owner),
+                    EventSubject::Window(request_window),
+                    SCREEN_CHANGE,
+                ))
+        {
             let event = x11randr::encode_screen_change_notify_event(
-                client.byte_order,
+                byte_order,
                 RANDR_FIRST_EVENT,
                 sequence,
                 x11randr::ScreenChangeNotify {
@@ -415,16 +381,25 @@ fn emit_randr_change_notifications_split(
             );
             crate::core_loop::fanout::record_outbound_telemetry(
                 yserver_protocol::x11::ClientId(owner),
-                client.byte_order,
+                byte_order,
                 &event,
             );
-            let _ = client_io::write_or_buffer(client, &event);
+            if let Some(client) = state.clients.get_mut(&owner) {
+                let _ = client_io::write_or_buffer(client, &event);
+            }
         }
         // Xorg fans out all dirty CRTCs before all dirty outputs for each
         // subscriber; do not interleave the two event classes per output.
         if mask & x11randr::NOTIFY_MASK_CRTC_CHANGE != 0 {
             for &(_output, crtc, mode) in crtc_changed {
-                if !checks.next().unwrap_or(true) {
+                if state.policies_installed()
+                    && !selected_copy_allowed(
+                        state,
+                        yserver_protocol::x11::ClientId(owner),
+                        EventSubject::Window(request_window),
+                        RR_NOTIFY,
+                    )
+                {
                     continue;
                 }
                 let (x, y, crtc_w, crtc_h, rotation) = crtc_geom.get(&crtc).copied().unwrap_or((
@@ -435,7 +410,7 @@ fn emit_randr_change_notifications_split(
                     crate::randr::RR_ROTATE_0,
                 ));
                 let event = x11randr::encode_crtc_change_notify_event(
-                    client.byte_order,
+                    byte_order,
                     RANDR_FIRST_EVENT,
                     sequence,
                     x11randr::CrtcChangeNotify {
@@ -452,15 +427,24 @@ fn emit_randr_change_notifications_split(
                 );
                 crate::core_loop::fanout::record_outbound_telemetry(
                     yserver_protocol::x11::ClientId(owner),
-                    client.byte_order,
+                    byte_order,
                     &event,
                 );
-                let _ = client_io::write_or_buffer(client, &event);
+                if let Some(client) = state.clients.get_mut(&owner) {
+                    let _ = client_io::write_or_buffer(client, &event);
+                }
             }
         }
         if mask & x11randr::NOTIFY_MASK_OUTPUT_CHANGE != 0 {
             for &(output, projected_crtc, projected_mode) in output_changed {
-                if !checks.next().unwrap_or(true) {
+                if state.policies_installed()
+                    && !selected_copy_allowed(
+                        state,
+                        yserver_protocol::x11::ClientId(owner),
+                        EventSubject::Window(request_window),
+                        RR_NOTIFY,
+                    )
+                {
                     continue;
                 }
                 let (connection, current_crtc, rotation) =
@@ -470,7 +454,7 @@ fn emit_randr_change_notifications_split(
                         crate::randr::RR_ROTATE_0,
                     ));
                 let event = x11randr::encode_output_change_notify_event(
-                    client.byte_order,
+                    byte_order,
                     RANDR_FIRST_EVENT,
                     sequence,
                     x11randr::OutputChangeNotify {
@@ -486,10 +470,12 @@ fn emit_randr_change_notifications_split(
                 );
                 crate::core_loop::fanout::record_outbound_telemetry(
                     yserver_protocol::x11::ClientId(owner),
-                    client.byte_order,
+                    byte_order,
                     &event,
                 );
-                let _ = client_io::write_or_buffer(client, &event);
+                if let Some(client) = state.clients.get_mut(&owner) {
+                    let _ = client_io::write_or_buffer(client, &event);
+                }
             }
         }
     }

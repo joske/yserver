@@ -2547,7 +2547,10 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
     use crate::{
         access::{AccessContext, AccessPolicy, Decision, EventBatch, EventSubject, RequestOpcodes},
         backend::recording::RecordingBackend,
-        core_loop::process_request::{RequestOutcome, process_request},
+        core_loop::process_request::{
+            RequestOutcome, process_request,
+            tests::{randr_crtc_config_body, screen_config_body},
+        },
         resources::ROOT_WINDOW,
     };
     use std::{
@@ -2579,18 +2582,16 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
         }
     }
 
-    // Mutations: omit topology checks or request scope, hard-code minor 21, fail to restore scope,
-    // or let deny-all Receive abort the config reply.
+    // Mutations: omit checks or request scope, hard-code minor 21, fail restoration, or fail/skip the denied request reply.
     for minor in [rr::RR_SET_CRTC_CONFIG, rr::RR_SET_SCREEN_CONFIG] {
-        let (client, receiver) = (ClientId(57), ClientId(58));
+        let client = ClientId(57);
         let (writer, mut peer) = UnixStream::pair().unwrap();
-        let (receiver_writer, _receiver_peer) = UnixStream::pair().unwrap();
         let mut state = ServerState::new();
-        for (id, stream) in [(client, writer), (receiver, receiver_writer)] {
-            state.clients.insert(id.0, unix_client(stream, id.0, 0));
-        }
+        state
+            .clients
+            .insert(client.0, unix_client(writer, client.0, 0));
         state.randr_select_masks.insert(
-            (receiver.0, ROOT_WINDOW),
+            (client.0, ROOT_WINDOW),
             rr::NOTIFY_MASK_SCREEN_CHANGE
                 | rr::NOTIFY_MASK_CRTC_CHANGE
                 | rr::NOTIFY_MASK_OUTPUT_CHANGE,
@@ -2603,24 +2604,24 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
         }));
         let output = state.randr.outputs[0].clone();
         let body = if minor == rr::RR_SET_CRTC_CONFIG {
-            let mut body = Vec::new();
-            body.extend_from_slice(&output.crtc_id.to_le_bytes());
-            body.extend_from_slice(&0_u32.to_le_bytes());
-            body.extend_from_slice(&state.randr.config_timestamp.to_le_bytes());
-            body.extend_from_slice(&output.x.to_le_bytes());
-            body.extend_from_slice(&output.y.to_le_bytes());
-            body.extend_from_slice(&output.mode_id.to_le_bytes());
-            body.extend_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
-            body.extend_from_slice(&[0; 2]);
-            body.extend_from_slice(&output.output_id.to_le_bytes());
+            let mut body = randr_crtc_config_body(
+                output.crtc_id,
+                output.x,
+                output.y,
+                output.mode_id,
+                &[output.output_id],
+            );
+            body[8..12].copy_from_slice(&state.randr.config_timestamp.to_le_bytes());
+            body[20..22].copy_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
             body
         } else {
-            let mut body = ROOT_WINDOW.0.to_le_bytes().to_vec();
-            body.extend_from_slice(&state.randr.timestamp.saturating_add(1).to_le_bytes());
-            body.extend_from_slice(&state.randr.config_timestamp.to_le_bytes());
-            body.extend_from_slice(&state.randr_view().rr10_current_size_id().to_le_bytes());
-            body.extend_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
-            body
+            screen_config_body(
+                state.randr.config_timestamp,
+                state.randr.timestamp.saturating_add(1),
+                state.randr_view().rr10_current_size_id(),
+                crate::randr::RR_ROTATE_180,
+                None,
+            )
         };
         let sequence = SequenceNumber(9);
         let header = RequestHeader {
@@ -2665,13 +2666,14 @@ fn deferred_crtc_completion_checks_with_request_opcodes() {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(state.randr.outputs[0].rotation, crate::randr::RR_ROTATE_180);
         assert_eq!(state.receive_request, None);
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
-            .unwrap();
         let mut reply = [0; 32];
         peer.read_exact(&mut reply).unwrap();
+        assert_eq!((reply[0], reply[1]), (1, 0), "successful config reply");
+        peer.set_nonblocking(true).unwrap();
         assert_eq!(
-            reply[0], 1,
-            "deny-all Receive leaves the deferred request reply intact"
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "Mutation: topology writes must honor denied Receive copies"
         );
     }
 }

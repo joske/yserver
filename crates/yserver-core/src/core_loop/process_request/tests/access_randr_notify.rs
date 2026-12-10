@@ -3,32 +3,38 @@ use super::{
     access_notify_support::{
         DENY, ExpectedReceive, NOTIFY_RECEIVER_ALLOWED as ALLOWED,
         NOTIFY_RECEIVER_DENIED as DENIED, NOTIFY_SENDER as SENDER, NotifyFixture, Order, Row,
-        check_row, create_notify_window, expected_receive, receive_trace, request_opcodes,
-        split_frames,
+        check_row, create_notify_window, expected_receive, receive_trace, split_frames,
     },
+    access_randr::{output_change_property_body, output_get_property_body},
     access_resources::words,
     extensions::ExtensionHook,
+    randr_output::{randr_output_source_body, randr_provider},
 };
 use crate::{
-    access::{Decision, EventDescription, EventSubject},
+    access::{Decision, EventDescription, EventSubject, RequestOpcodes},
     resources::ROOT_WINDOW,
 };
-use yserver_protocol::x11::{ClientByteOrder, ClientId, ResourceId, randr as rr};
+use yserver_protocol::x11::{ClientByteOrder, ClientId, ResourceId, randr as rr, read_u32};
 
 const SCREEN: EventDescription =
     EventDescription::extension(89, crate::nested::RANDR_MAJOR_OPCODE, 0);
 const NOTIFY: EventDescription =
     EventDescription::extension(90, crate::nested::RANDR_MAJOR_OPCODE, 1);
 const CHILD: ResourceId = ResourceId(0x0051_0101);
+const PRIMARY_MASK: u16 = rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE;
+const TOPOLOGY_MASK: u16 =
+    rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_CRTC_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE;
+const SET_PRIMARY: u8 = rr::RR_SET_OUTPUT_PRIMARY;
+const GET_PROPERTY: u8 = rr::RR_GET_OUTPUT_PROPERTY;
+const SET_PROVIDER_SOURCE: u8 = rr::RR_SET_PROVIDER_OUTPUT_SOURCE;
 
-fn select(f: &mut NotifyFixture, client: ClientId, window: ResourceId, mask: u16) {
-    f.dispatch(
-        client,
-        1,
-        128,
-        rr::RR_SELECT_INPUT,
-        &words(&[window.0, u32::from(mask)]),
-    );
+fn dispatch(f: &mut NotifyFixture, client: ClientId, sequence: u16, minor: u8, body: &[u8]) {
+    f.dispatch(client, sequence, 128, minor, body);
+}
+
+fn select_randr(f: &mut NotifyFixture, client: ClientId, window: ResourceId, mask: u16) {
+    let body = words(&[window.0, u32::from(mask)]);
+    dispatch(f, client, 1, rr::RR_SELECT_INPUT, &body);
 }
 fn describe(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<EventDescription> {
     match frame[0] & 0x7f {
@@ -36,6 +42,14 @@ fn describe(_: &NotifyFixture, _: ClientByteOrder, frame: &[u8]) -> Option<Event
         90 => Some(NOTIFY),
         _ => None,
     }
+}
+fn recv(client: ClientId, minor: Option<u8>, event: EventDescription) -> ExpectedReceive {
+    expected_receive(
+        client,
+        minor.map(|minor| RequestOpcodes { major: 128, minor }),
+        EventSubject::Window(ROOT_WINDOW),
+        event,
+    )
 }
 fn two_outputs(f: &mut NotifyFixture) {
     let mut second = f.state.randr.outputs[0].clone();
@@ -45,168 +59,113 @@ fn two_outputs(f: &mut NotifyFixture) {
     second.x = i16::try_from(second.width).unwrap();
     f.state.randr.outputs.push(second);
 }
-fn primary_setup(f: &mut NotifyFixture) {
-    two_outputs(f);
-    for client in [DENIED, ALLOWED] {
-        select(
-            f,
-            client,
-            ROOT_WINDOW,
-            rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE,
-        );
-    }
+fn primary_drive(f: &mut NotifyFixture) {
+    let body = words(&[ROOT_WINDOW.0, f.state.randr.outputs[1].output_id]);
+    dispatch(f, SENDER, 30, SET_PRIMARY, &body);
 }
-fn property_setup(f: &mut NotifyFixture) {
-    let (o, p) = (
-        f.state.randr.outputs[0].output_id,
-        f.state.atoms.intern("ACCESS_RANDR_NOTIFY", false).0,
-    );
-    let mut body = words(&[o, p, 31]);
-    body.extend_from_slice(&[8, 0, 0, 0]);
-    body.extend_from_slice(&1_u32.to_le_bytes());
-    body.extend_from_slice(&[7, 0, 0, 0]);
-    f.dispatch(DENIED, 1, 128, rr::RR_CHANGE_OUTPUT_PROPERTY, &body);
-    select(f, DENIED, ROOT_WINDOW, rr::NOTIFY_MASK_OUTPUT_PROPERTY);
+fn hotplug_receive(event: EventDescription) -> ExpectedReceive {
+    expected_receive(DENIED, None, EventSubject::Window(ROOT_WINDOW), event)
 }
-fn provider_setup(f: &mut NotifyFixture) {
-    let provider = |provider_id, capabilities| crate::randr::RandrProvider {
-        provider_id,
-        name: format!("notify-provider-{provider_id}"),
-        capabilities,
-        is_gpu: true,
-        crtcs: vec![],
-        outputs: vec![],
-        associations: vec![],
-    };
-    f.state.randr.set_providers(vec![
-        provider(10, rr::PROVIDER_CAPABILITY_SOURCE_OUTPUT),
-        provider(11, rr::PROVIDER_CAPABILITY_SINK_OUTPUT),
-    ]);
-    f.backend.provider_output_source_changed = true;
-    for client in [DENIED, ALLOWED] {
-        select(f, client, ROOT_WINDOW, rr::NOTIFY_MASK_PROVIDER_CHANGE);
-    }
-}
-fn mask(f: &NotifyFixture) -> u16 {
-    *f.state.randr_select_masks.values().next().unwrap()
-}
-fn drive(f: &mut NotifyFixture) {
-    match mask(f) {
-        rr::NOTIFY_MASK_OUTPUT_PROPERTY => {
-            let (o, p) = (
-                f.state.randr.outputs[0].output_id,
-                f.state.atoms.intern("ACCESS_RANDR_NOTIFY", false).0,
-            );
-            f.dispatch(
-                DENIED,
-                2,
-                128,
-                rr::RR_GET_OUTPUT_PROPERTY,
-                &words(&[o, p, 0, 0, 1])
-                    .into_iter()
-                    .chain([1, 0, 0, 0])
-                    .collect::<Vec<_>>(),
-            );
-        }
-        rr::NOTIFY_MASK_PROVIDER_CHANGE => {
-            f.dispatch(
-                SENDER,
-                35,
-                128,
-                rr::RR_SET_PROVIDER_OUTPUT_SOURCE,
-                &words(&[11, 10, 0]),
-            );
-            assert!(
-                f.drain(SENDER).is_empty(),
-                "successful provider request has no error"
-            );
-        }
-        _ => f.dispatch(
-            SENDER,
-            30,
-            128,
-            rr::RR_SET_OUTPUT_PRIMARY,
-            &words(&[ROOT_WINDOW.0, f.state.randr.outputs[1].output_id]),
-        ),
-    }
-}
-fn expected(f: &NotifyFixture) -> Vec<ExpectedReceive> {
-    let (minor, events): (u8, &[EventDescription]) = match mask(f) {
-        rr::NOTIFY_MASK_OUTPUT_PROPERTY => (rr::RR_GET_OUTPUT_PROPERTY, &[NOTIFY]),
-        rr::NOTIFY_MASK_PROVIDER_CHANGE => (rr::RR_SET_PROVIDER_OUTPUT_SOURCE, &[NOTIFY]),
-        _ => (rr::RR_SET_OUTPUT_PRIMARY, &[SCREEN, NOTIFY, NOTIFY]),
-    };
-    f.state
-        .randr_select_masks
-        .keys()
-        .flat_map(|(owner, _)| {
-            events.iter().map(move |event| {
-                expected_receive(
-                    ClientId(*owner),
-                    request_opcodes(128, minor),
-                    EventSubject::Window(ROOT_WINDOW),
-                    *event,
-                )
-            })
-        })
-        .collect()
-}
-fn effects(f: &NotifyFixture) -> String {
-    match mask(f) {
-        rr::NOTIFY_MASK_OUTPUT_PROPERTY => format!("{:?}", f.state.randr_output_properties),
-        rr::NOTIFY_MASK_PROVIDER_CHANGE => format!("{:?}", f.backend.calls()),
-        _ => f.state.randr.primary_output.to_string(),
-    }
-}
-macro_rules! row {
-    ($name:literal, $setup:ident) => {
-        Row {
-            name: $name,
-            setup: $setup,
-            drive,
-            expect: expected,
-            order: Order::PerClient,
-            describe,
-            fields: |_, _| Vec::new(),
-            effects,
-        }
-    };
-}
-const L1: Row = row!("L1 SetOutputPrimary", primary_setup);
-const P1: Row = row!("P1 GetOutputProperty", property_setup);
-const V1: Row = row!("V1 ProviderChange", provider_setup);
 
 #[test]
 fn layout_property_and_provider_rows() {
-    // Mutations: remove the layout gate; omit the property gate; omit the provider gate.
-    for row in [&L1, &P1, &V1] {
+    // Mutations: remove L1/P1/V1 gates; skip primary commit or property delete; skip the provider backend or fail its void request.
+    let rows = [
+        Row {
+            name: "L1",
+            setup: |f| {
+                two_outputs(f);
+                for c in [DENIED, ALLOWED] {
+                    select_randr(f, c, ROOT_WINDOW, PRIMARY_MASK);
+                }
+            },
+            drive: primary_drive,
+            expect: |_| {
+                [DENIED, ALLOWED]
+                    .into_iter()
+                    .flat_map(|c| [SCREEN, NOTIFY, NOTIFY].map(|e| recv(c, Some(SET_PRIMARY), e)))
+                    .collect()
+            },
+            order: Order::PerClient,
+            describe,
+            fields: |_, _| Vec::new(),
+            effects: |f| f.state.randr.primary_output.to_string(),
+        },
+        Row {
+            name: "P1",
+            setup: |f| {
+                let o = ResourceId(f.state.randr.outputs[0].output_id);
+                let p = f.state.atoms.intern("ACCESS_RANDR_NOTIFY", false).0;
+                let body = output_change_property_body(o, p, 31, 0, 8, &[7]);
+                dispatch(f, DENIED, 1, rr::RR_CHANGE_OUTPUT_PROPERTY, &body);
+                select_randr(f, DENIED, ROOT_WINDOW, rr::NOTIFY_MASK_OUTPUT_PROPERTY);
+            },
+            drive: |f| {
+                let o = ResourceId(f.state.randr.outputs[0].output_id);
+                let p = f.state.atoms.intern("ACCESS_RANDR_NOTIFY", false).0;
+                let body = output_get_property_body(o, p, 1);
+                dispatch(f, DENIED, 2, GET_PROPERTY, &body);
+            },
+            expect: |_| vec![recv(DENIED, Some(GET_PROPERTY), NOTIFY)],
+            order: Order::PerClient,
+            describe,
+            fields: |_, _| Vec::new(),
+            effects: |f| format!("{:?}", f.state.randr_output_properties),
+        },
+        Row {
+            name: "V1",
+            setup: |f| {
+                f.state.randr.set_providers(vec![
+                    randr_provider(10, rr::PROVIDER_CAPABILITY_SOURCE_OUTPUT),
+                    randr_provider(11, rr::PROVIDER_CAPABILITY_SINK_OUTPUT),
+                ]);
+                f.backend.provider_output_source_changed = true;
+                for c in [DENIED, ALLOWED] {
+                    select_randr(f, c, ROOT_WINDOW, rr::NOTIFY_MASK_PROVIDER_CHANGE);
+                }
+            },
+            drive: |f| {
+                let body = randr_output_source_body(11, 10, 0);
+                dispatch(f, SENDER, 35, SET_PROVIDER_SOURCE, &body);
+            },
+            expect: |_| {
+                [DENIED, ALLOWED]
+                    .map(|c| recv(c, Some(SET_PROVIDER_SOURCE), NOTIFY))
+                    .into()
+            },
+            order: Order::PerClient,
+            describe,
+            fields: |_, _| Vec::new(),
+            effects: |f| format!("{:?}", f.backend.calls()),
+        },
+    ];
+    for row in &rows {
         check_row(row);
     }
 }
 
 #[test]
 fn screen_denial_keeps_output_copies_for_each_selection() {
-    // Mutation: continue the selection loop when a ScreenChangeNotify copy is denied.
+    // Mutations: continue after a denied Screen copy; encode ROOT_WINDOW in layout Output copies.
     let mut f = NotifyFixture::new();
     two_outputs(&mut f);
     create_notify_window(&mut f, SENDER, CHILD, 40, 30);
-    let mask = rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE;
-    select(&mut f, DENIED, ROOT_WINDOW, mask);
-    select(&mut f, DENIED, CHILD, mask);
-    let calls = f.install_policy(|_, call| {
-        if call.hook == ExtensionHook::Receive
-            && call.client == DENIED
-            && call.receive == Some(EventSubject::Window(CHILD))
-            && call.events == Some(vec![SCREEN])
+    select_randr(&mut f, DENIED, ROOT_WINDOW, PRIMARY_MASK);
+    select_randr(&mut f, DENIED, CHILD, PRIMARY_MASK);
+    let calls = f.install_policy(|_, c| {
+        if c.hook == ExtensionHook::Receive
+            && c.client == DENIED
+            && c.receive == Some(EventSubject::Window(CHILD))
+            && c.events == Some(vec![SCREEN])
         {
             DENY
         } else {
             Decision::Allow
         }
     });
-    drive(&mut f);
-    let got = receive_trace("screen denial", "policy", &calls.lock().unwrap());
-    for (window, want) in [
+    primary_drive(&mut f);
+    let got = receive_trace("layout copies", "policy", &calls.lock().unwrap());
+    for (window, expected) in [
         (ROOT_WINDOW, vec![SCREEN, NOTIFY, NOTIFY]),
         (CHILD, vec![SCREEN, NOTIFY, NOTIFY]),
     ] {
@@ -215,56 +174,57 @@ fn screen_denial_keeps_output_copies_for_each_selection() {
                 .filter(|c| c.subject == EventSubject::Window(window))
                 .flat_map(|c| c.events.iter().copied())
                 .collect::<Vec<_>>(),
-            want,
-            "one Receive call per selected copy"
+            expected
         );
     }
-    let wire = f.drain(DENIED);
-    let delivered = split_frames(&wire, ClientByteOrder::LittleEndian)
+    let mut wire: Vec<_> = split_frames(&f.drain(DENIED), ClientByteOrder::LittleEndian)
         .into_iter()
-        .filter_map(|frame| describe(&f, ClientByteOrder::LittleEndian, frame))
-        .collect::<Vec<_>>();
+        .map(|frame| {
+            let kind = frame[0] & 0x7f;
+            (
+                kind,
+                read_u32(
+                    ClientByteOrder::LittleEndian,
+                    &frame[if kind == 89 { 16 } else { 12 }..],
+                ),
+            )
+        })
+        .collect();
+    wire.sort_unstable();
     assert_eq!(
-        delivered.iter().filter(|event| **event == SCREEN).count(),
-        1
-    );
-    assert_eq!(
-        delivered.iter().filter(|event| **event == NOTIFY).count(),
-        4
+        wire,
+        [
+            (89, ROOT_WINDOW.0),
+            (90, ROOT_WINDOW.0),
+            (90, ROOT_WINDOW.0),
+            (90, CHILD.0),
+            (90, CHILD.0)
+        ]
     );
 }
 
 #[test]
 fn topology_checks_each_dirty_crtc_and_output() {
-    // Mutation: hoist the Receive check out of either dirty-entry loop.
+    // Mutations: hoist either dirty-loop check; ignore a denial at either dirty-entry write.
     let mut f = NotifyFixture::new();
-    select(
-        &mut f,
-        DENIED,
-        ROOT_WINDOW,
-        rr::NOTIFY_MASK_SCREEN_CHANGE | rr::NOTIFY_MASK_CRTC_CHANGE | rr::NOTIFY_MASK_OUTPUT_CHANGE,
-    );
-    let calls = f.install_policy(|_, _| Decision::Allow);
-    let (o, c, m) = {
-        let x = &f.state.randr.outputs[0];
-        (x.output_id, x.crtc_id, x.mode_id)
-    };
-    let changes = [(o, c, m), (o + 1, c + 1, m + 1)];
+    select_randr(&mut f, DENIED, ROOT_WINDOW, TOPOLOGY_MASK);
+    let calls = f.install_policy(|_, _| DENY);
+    let output = f.state.randr.outputs[0].clone();
+    let changes = [
+        (output.output_id, output.crtc_id, output.mode_id),
+        (output.output_id + 1, output.crtc_id + 1, output.mode_id + 1),
+    ];
     crate::core_loop::randr_notify::emit_randr_connector_change_notifications(
         &mut f.state,
         &changes,
         &changes,
     );
-    let got = receive_trace("dirty entries", "policy", &calls.lock().unwrap());
     assert_eq!(
-        got.iter()
-            .map(|c| (c.request, c.subject, c.events[0]))
-            .collect::<Vec<_>>(),
-        [SCREEN, NOTIFY, NOTIFY, NOTIFY, NOTIFY].map(|e| (
-            None,
-            EventSubject::Window(ROOT_WINDOW),
-            e
-        ))
+        receive_trace("dirty entries", "policy", &calls.lock().unwrap()),
+        [SCREEN, NOTIFY, NOTIFY, NOTIFY, NOTIFY].map(hotplug_receive)
     );
-    assert_eq!(f.state.receive_request, None);
+    assert!(
+        f.drain(DENIED).is_empty(),
+        "denied dirty CRTC and Output copies are not written"
+    );
 }

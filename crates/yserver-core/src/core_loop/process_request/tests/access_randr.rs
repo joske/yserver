@@ -64,7 +64,7 @@ fn set_monitor_body(window: ResourceId) -> Vec<u8> {
     body
 }
 
-fn output_change_property_body(
+pub(super) fn output_change_property_body(
     output: ResourceId,
     property: u32,
     prop_type: u32,
@@ -85,7 +85,7 @@ fn output_change_property_body(
     body
 }
 
-fn output_get_property_body(output: ResourceId, property: u32, delete: u8) -> Vec<u8> {
+pub(super) fn output_get_property_body(output: ResourceId, property: u32, delete: u8) -> Vec<u8> {
     let mut body = words(&[output.0, property, 0, 0, 1]);
     body.extend_from_slice(&[delete, 0, 0, 0]);
     body

@@ -492,14 +492,22 @@ fn configure_describe(
     _: ClientByteOrder,
     frame: &[u8],
 ) -> Option<EventDescription> {
-    match frame[0] & 0x7f {
-        22 => Some(EventDescription::core(22)),
-        89 => Some(EventDescription::extension(
+    (frame[0] == 22).then(|| EventDescription::core(22))
+}
+
+fn resize_describe(
+    f: &NotifyFixture,
+    order: ClientByteOrder,
+    frame: &[u8],
+) -> Option<EventDescription> {
+    if frame[0] & 0x7f == 89 {
+        Some(EventDescription::extension(
             89,
             crate::nested::RANDR_MAJOR_OPCODE,
             0,
-        )),
-        _ => None,
+        ))
+    } else {
+        configure_describe(f, order, frame)
     }
 }
 
@@ -798,7 +806,7 @@ const R234_SCREEN_RESIZE: Row = row!(
             call(ALLOWED, request, ROOT_WINDOW, root),
         ]
     },
-    configure_describe,
+    resize_describe,
     |_, order| size_fields(order, SCREEN_WIDTH, SCREEN_HEIGHT),
     resize_effects,
 );
