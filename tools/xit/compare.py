@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Classify XIT results of yserver against the Xorg oracle.
 
-usage: compare.py [XORG.xml YSERVER.xml]   (default: the newest of each in target/xit/results)
+usage: compare.py [--expect FILE] [XORG.xml YSERVER.xml]
+  (default: the newest of each in target/xit/results)
+--expect FILE: exit 1 on a divergence not listed in FILE, or a test yserver
+did not run while Xorg passed it.
 """
 import glob
 import os
@@ -100,10 +103,29 @@ def classify(xorg_xml, yserver_xml):
     return out
 
 
+def known(path):
+    with open(path) as f:
+        return {l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")}
+
+
+def check(out, expected):
+    """Lines describing what fails the run, and listed tests that now pass."""
+    failures = [f"new divergence: {t}  -- {why}" for t, why in out["diverges"] if t not in expected]
+    failures += [f"yserver did not run: {t}  -- {why}" for t, why in out["did not run"] if not why.startswith("xorg:")]
+    fixed = sorted(expected & {t for t, _ in out["passes both"]})
+    return failures, fixed
+
+
 def main():
-    if len(sys.argv) == 3:
-        xorg_xml, yserver_xml = sys.argv[1:]
-    elif len(sys.argv) == 1:
+    args = sys.argv[1:]
+    expect = None
+    if args[:1] == ["--expect"]:
+        if len(args) < 2:
+            sys.exit(__doc__.strip())
+        expect, args = args[1], args[2:]
+    if len(args) == 2:
+        xorg_xml, yserver_xml = args
+    elif not args:
         xorg_xml, yserver_xml = newest("xorg"), newest("yserver")
     else:
         sys.exit(__doc__.strip())
@@ -116,6 +138,15 @@ def main():
             print(f"\n## {c}")
             for test, why in out[c]:
                 print(f"  {test}" + (f"  -- {why}" if why else ""))
+    if expect:
+        failures, fixed = check(out, known(expect))
+        for t in fixed:
+            print(f"\nnow passes, remove from {expect}: {t}")
+        if failures:
+            print("\nFAIL")
+            for f in failures:
+                print(f"  {f}")
+            sys.exit(1)
 
 
 if __name__ == "__main__":

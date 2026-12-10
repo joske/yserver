@@ -169,6 +169,44 @@ jobs:
             done
             YSERVER_ALLOW_SOFTWARE_VULKAN=1 cargo test --workspace --locked --features xdmcp --no-fail-fast -- --ignored
           '
+  xit:
+    # xorg-integration-tests (tools/xit/) against the real Xorg (dummy +
+    # inputtest drivers) and headless yserver on lavapipe, in an Arch
+    # container. Fails on a divergence not in tools/xit/known-divergences.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run xorg-integration-tests on Xorg and yserver
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src archlinux:latest bash -euc '
+            pacman -Syu --noconfirm --needed base-devel rustup git meson ninja libxshmfence \
+              libxkbcommon libinput shaderc systemd-libs fontconfig pkgconf mesa vulkan-swrast \
+              xorg-fonts-misc xorg-server xorg-server-devel xf86-video-dummy evemu \
+              xf86-input-wacom libxi libxtst libxrandr libxfixes libxext pixman libevdev \
+              xorg-xdpyinfo >/dev/null
+            useradd -m -u "$(stat -c %u /src)" xit
+            su xit -c "
+              set -eu
+              rustup default stable >/dev/null
+              export XIT_SRC=\$PWD/target/xit/src
+              git clone -q --branch yserver https://gitlab.freedesktop.org/jos.dehaes/xorg-integration-tests.git \$XIT_SRC
+              git -C \$XIT_SRC checkout -q \$(cat tools/xit/XIT_COMMIT)
+              sh tools/xit/build.sh
+              cargo build --locked --release --features xit --bin yserver --target-dir target/xit/cargo
+              filter=\$(cat tools/xit/ci-filter)
+              tools/xit/run.sh xorg \"\$filter\" || true
+              YSERVER_ALLOW_SOFTWARE_VULKAN=1 YSERVER_BIN=\$PWD/target/xit/cargo/release/yserver \
+                tools/xit/run.sh yserver \"\$filter\" || true
+              python3 tools/xit/compare.py --expect tools/xit/known-divergences
+            "
+          '
+      - name: Keep the XIT results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xit-results
+          path: target/xit/results/
   freebsd:
     runs-on: ubuntu-latest
     steps:

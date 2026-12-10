@@ -1,0 +1,6 @@
+# XIT tests that pass on Xorg and fail on yserver today. CI fails on any
+# divergence not listed here; remove a line in the PR that fixes it.
+GrabModeTest.PointerSyncKeyboardAsync/1
+PointerGrabTypeTest.DifferentGrabTypesProhibited/2
+PointerGrabTypeTest.DifferentGrabTypesProhibited/6
+PointerSingleGrabTypeTest.OverwriteGrab/1
