@@ -24,6 +24,7 @@ pub mod pointer_fanout;
 pub mod poll_tokens;
 pub mod process_disconnect;
 pub mod process_request;
+pub(crate) mod randr_notify;
 pub mod record;
 pub mod reset;
 pub mod run;
