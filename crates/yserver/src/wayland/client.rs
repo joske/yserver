@@ -3,7 +3,8 @@
 //!
 //! [`Client`] owns the connection and its one event queue, binds the globals
 //! every window needs (`wl_compositor`, `wl_shm`, `wl_seat`, `xdg_wm_base`,
-//! the outputs and their `zxdg_output_v1`, `wp_cursor_shape_manager_v1`),
+//! the outputs and their `zxdg_output_v1`, `wp_cursor_shape_manager_v1`,
+//! `zxdg_decoration_manager_v1`),
 //! and keeps what the protocol makes a client keep: the configure
 //! handshake, each surface's `wl_shm` buffers and which of them the
 //! compositor still reads, the seat's serials and focus, the cursor. What
@@ -64,6 +65,10 @@ use wayland_protocols::{
         },
     },
     xdg::{
+        decoration::zv1::client::{
+            zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+            zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
+        },
         shell::client::{
             xdg_popup::{self, XdgPopup},
             xdg_positioner::{self, XdgPositioner},
@@ -141,6 +146,8 @@ pub(super) struct ToplevelOptions {
     pub(super) parent: Option<SurfaceId>,
     pub(super) min_size: (u32, u32),
     pub(super) max_size: (u32, u32),
+    /// The compositor is asked to draw its frame (server-side decorations).
+    pub(super) decorated: bool,
 }
 
 /// One screen as the compositor described it.
@@ -427,6 +434,9 @@ enum Role {
         xdg: XdgSurface,
         toplevel: XdgToplevel,
         size: WindowSize,
+        /// Its `zxdg_toplevel_decoration_v1`, when the compositor has the
+        /// manager; destroyed before the toplevel.
+        decoration: Option<ZxdgToplevelDecorationV1>,
     },
 }
 
@@ -585,6 +595,7 @@ pub(super) struct State {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
+    decorations: Option<ZxdgDecorationManagerV1>,
     cursor_shape: Option<WpCursorShapeManagerV1>,
     xdg_outputs: Option<ZxdgOutputManagerV1>,
     outputs: Vec<OutputState>,
@@ -630,6 +641,76 @@ impl Client {
             destroyed: Vec::new(),
         };
         (client, compositor)
+    }
+
+    /// [`Client::for_test`], with the compositor's `globals` (interface,
+    /// version) announced and bound, and what binding them sent read.
+    pub(super) fn with_globals(globals: &[(&str, u32)]) -> (Self, std::os::unix::net::UnixStream) {
+        use std::io::Write as _;
+        let (mut client, mut compositor) = Self::for_test();
+        for (name, (interface, version)) in (1u32..).zip(globals) {
+            let mut text = interface.as_bytes().to_vec();
+            text.push(0);
+            let length = u32::try_from(text.len()).unwrap();
+            text.resize(text.len().next_multiple_of(4), 0);
+            let mut arguments = name.to_ne_bytes().to_vec();
+            arguments.extend_from_slice(&length.to_ne_bytes());
+            arguments.extend_from_slice(&text);
+            arguments.extend_from_slice(&version.to_ne_bytes());
+            let size = u32::try_from(8 + arguments.len()).unwrap();
+            // wl_registry.global; the registry is object 2.
+            let mut message = 2u32.to_ne_bytes().to_vec();
+            message.extend_from_slice(&(size << 16).to_ne_bytes());
+            message.extend_from_slice(&arguments);
+            compositor.write_all(&message).unwrap();
+        }
+        client.dispatch().unwrap();
+        let _ = client.sent(&mut compositor);
+        (client, compositor)
+    }
+
+    /// The requests sent since the last call: each one's object, opcode and
+    /// arguments.
+    pub(super) fn sent(
+        &self,
+        compositor: &mut std::os::unix::net::UnixStream,
+    ) -> Vec<(u32, u16, Vec<u8>)> {
+        use std::io::Read as _;
+        self.flush().unwrap();
+        compositor.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(read @ 1..) = compositor.read(&mut chunk) {
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let (mut at, mut out) = (0, Vec::new());
+        while at + 8 <= bytes.len() {
+            let head = word(at + 4);
+            let size = usize::try_from(head >> 16).unwrap();
+            out.push((
+                word(at),
+                u16::try_from(head & 0xffff).unwrap(),
+                bytes[at + 8..at + size].to_vec(),
+            ));
+            at += size;
+        }
+        out
+    }
+
+    /// A window's `xdg_toplevel` and decoration, by protocol id.
+    pub(super) fn decoration_of(&self, window: SurfaceId) -> Option<(u32, Option<u32>)> {
+        match &self.state.surfaces.get(&window)?.role {
+            Role::Toplevel {
+                toplevel,
+                decoration,
+                ..
+            } => Some((
+                toplevel.id().protocol_id(),
+                decoration.as_ref().map(|d| d.id().protocol_id()),
+            )),
+            Role::Popup { .. } => None,
+        }
     }
 }
 
@@ -852,6 +933,12 @@ impl Client {
         if options.min_size != (0, 0) || options.max_size != (0, 0) {
             size_limits(&toplevel, options.min_size, options.max_size);
         }
+        // Before any buffer is attached, which the protocol requires.
+        let decoration = self.state.decorations.as_ref().map(|manager| {
+            let decoration = manager.get_toplevel_decoration(&toplevel, &self.qh, id);
+            decoration.set_mode(decoration_mode(options.decorated));
+            decoration
+        });
         surface.commit();
         self.state.surfaces.insert(
             id,
@@ -861,6 +948,7 @@ impl Client {
                     xdg,
                     toplevel,
                     size: WindowSize::new(options.size),
+                    decoration,
                 },
                 configured: None,
                 slots: Vec::new(),
@@ -933,6 +1021,22 @@ impl Client {
     pub(super) fn set_title(&self, window: SurfaceId, title: &str) {
         if let Some(toplevel) = self.toplevel_of(window) {
             toplevel.set_title(title.to_owned());
+        }
+    }
+
+    /// Ask the compositor to draw a window's frame, or not (its
+    /// `_MOTIF_WM_HINTS` changed). Anything but a window is left alone.
+    pub(super) fn set_decorated(&self, window: SurfaceId, decorated: bool) {
+        if let Some(Surface {
+            role:
+                Role::Toplevel {
+                    decoration: Some(decoration),
+                    ..
+                },
+            ..
+        }) = self.state.surfaces.get(&window)
+        {
+            decoration.set_mode(decoration_mode(decorated));
         }
     }
 
@@ -1048,7 +1152,16 @@ impl Client {
                 popup.destroy();
                 xdg.destroy();
             }
-            Role::Toplevel { xdg, toplevel, .. } => {
+            Role::Toplevel {
+                xdg,
+                toplevel,
+                decoration,
+                ..
+            } => {
+                // Before its toplevel: the protocol's `orphaned` error.
+                if let Some(decoration) = decoration {
+                    decoration.destroy();
+                }
                 toplevel.destroy();
                 xdg.destroy();
             }
@@ -1577,6 +1690,9 @@ impl Dispatch<WlRegistry, ()> for State {
                     }
                     "xdg_wm_base" if state.wm_base.is_none() => {
                         state.wm_base = Some(registry.bind(name, version.min(WM_BASE), qh, ()));
+                    }
+                    "zxdg_decoration_manager_v1" if state.decorations.is_none() => {
+                        state.decorations = Some(registry.bind(name, 1, qh, ()));
                     }
                     "wp_cursor_shape_manager_v1" if state.cursor_shape.is_none() => {
                         let manager: WpCursorShapeManagerV1 = registry.bind(name, 1, qh, ());
@@ -2188,7 +2304,35 @@ macro_rules! quiet {
     )*};
 }
 
+/// The compositor's answer to a decoration mode asked for: when it insists
+/// on client-side, the window is shown undecorated (the host draws no
+/// frame).
+impl Dispatch<ZxdgToplevelDecorationV1, SurfaceId> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        surface: &SurfaceId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            log::debug!("wayland: {surface:?} is decorated {mode:?}");
+        }
+    }
+}
+
+/// The mode to ask for: the compositor's frame, or none.
+fn decoration_mode(decorated: bool) -> zxdg_toplevel_decoration_v1::Mode {
+    if decorated {
+        zxdg_toplevel_decoration_v1::Mode::ServerSide
+    } else {
+        zxdg_toplevel_decoration_v1::Mode::ClientSide
+    }
+}
+
 quiet!(
+    ZxdgDecorationManagerV1,
     WlCompositor,
     WlShm,
     WlShmPool,
@@ -2440,6 +2584,101 @@ mod tests {
             at += usize::try_from(head >> 16).unwrap();
         }
         out
+    }
+
+    /// A window with these options, on a compositor with a shell and,
+    /// when `manager`, the decoration manager.
+    fn made_window(
+        decorated: bool,
+        manager: bool,
+    ) -> (Client, std::os::unix::net::UnixStream, SurfaceId) {
+        let mut globals = vec![("wl_compositor", 6), ("xdg_wm_base", 3)];
+        if manager {
+            globals.push(("zxdg_decoration_manager_v1", 1));
+        }
+        let (mut client, compositor) = Client::with_globals(&globals);
+        let options = ToplevelOptions {
+            title: String::new(),
+            app_id: String::new(),
+            size: (100, 100),
+            parent: None,
+            min_size: (0, 0),
+            max_size: (0, 0),
+            decorated,
+        };
+        let window = client.toplevel(&options).unwrap();
+        (client, compositor, window)
+    }
+
+    /// The `set_mode`s sent on `decoration`: 1 client-side, 2 server-side.
+    fn modes(sent: &[(u32, u16, Vec<u8>)], decoration: u32) -> Vec<u32> {
+        sent.iter()
+            .filter(|(object, opcode, _)| *object == decoration && *opcode == 1)
+            .map(|(_, _, arguments)| u32::from_ne_bytes(arguments[..4].try_into().unwrap()))
+            .collect()
+    }
+
+    /// A window asks the compositor for its frame before its first commit,
+    /// or for none when X's window wants none, and follows a change.
+    #[test]
+    fn a_window_asks_the_compositor_for_its_frame() {
+        let (client, mut compositor, window) = made_window(true, true);
+        let (_, decoration) = client.decoration_of(window).unwrap();
+        let decoration = decoration.expect("a decoration");
+        let sent = client.sent(&mut compositor);
+        assert_eq!(modes(&sent, decoration), [2], "server-side");
+        let surface = client.surface(window).unwrap().id().protocol_id();
+        let at = |wanted: (u32, u16)| sent.iter().position(|(o, c, _)| (*o, *c) == wanted);
+        assert!(at((decoration, 1)) < at((surface, 6)), "before the commit");
+
+        client.set_decorated(window, false);
+        assert_eq!(modes(&client.sent(&mut compositor), decoration), [1]);
+
+        let (client, mut compositor, window) = made_window(false, true);
+        let (_, decoration) = client.decoration_of(window).unwrap();
+        assert_eq!(
+            modes(&client.sent(&mut compositor), decoration.unwrap()),
+            [1]
+        );
+    }
+
+    /// Without the manager a window is made as before, with no decoration.
+    #[test]
+    fn a_window_without_the_manager_has_no_decoration() {
+        let (client, _compositor, window) = made_window(true, false);
+        assert_eq!(client.decoration_of(window).map(|(_, d)| d), Some(None));
+        client.set_decorated(window, false);
+    }
+
+    /// A window's decoration is destroyed before its toplevel, which the
+    /// protocol requires; a popup has none.
+    #[test]
+    fn a_decoration_is_destroyed_before_its_toplevel() {
+        let (mut client, mut compositor, window) = made_window(true, true);
+        let (toplevel, decoration) = client.decoration_of(window).unwrap();
+        let decoration = decoration.unwrap();
+        let placement = Placement {
+            size: (10, 10),
+            anchor_rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        };
+        let popup = client.popup(window, &placement).unwrap();
+        assert_eq!(client.decoration_of(popup), None);
+        let _ = client.sent(&mut compositor);
+        client.destroy(popup);
+        client.destroy(window);
+        let sent: Vec<(u32, u16)> = client
+            .sent(&mut compositor)
+            .into_iter()
+            .map(|(object, opcode, _)| (object, opcode))
+            .collect();
+        let at = |wanted| sent.iter().position(|request| *request == wanted);
+        assert!(at((decoration, 0)).is_some(), "destroyed: {sent:?}");
+        assert!(at((decoration, 0)) < at((toplevel, 0)), "{sent:?}");
     }
 
     /// A seat that loses its pointer and keyboard and has them again: the

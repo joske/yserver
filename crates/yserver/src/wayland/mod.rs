@@ -34,8 +34,9 @@
 //! changed since the last frame shown. A window is paced by its frame
 //! callbacks (`FrameEvent::Ready`).
 //!
-//! A top-level is shown without its X border, which the compositor's frame
-//! takes the place of, as a reparenting window manager's would: its native
+//! The compositor is asked to draw a top-level's frame (`xdg-decoration`,
+//! server-side) unless its `_MOTIF_WM_HINTS` asks for no decorations. A top-level is shown without its X border, which the compositor's
+//! frame takes the place of, as a reparenting window manager's would: its native
 //! window is its content, the backing cropped by the border (and pointer
 //! positions and the compositor's sizes moved by it). An override-redirect
 //! window is shown whole, border included, since no window manager frames
@@ -57,8 +58,8 @@ use std::{
 use yserver_core::{
     backend::{ActiveCursorImage, Backend},
     rootless::{
-        Geometry, HostOutput, HostRequest, HostSerial, InfoFields, ResizeEdge, RootlessEvent,
-        ToplevelId, ToplevelKind, WindowInfo, WmRequest,
+        Decorations, Geometry, HostOutput, HostRequest, HostSerial, InfoFields, ResizeEdge,
+        RootlessEvent, ToplevelId, ToplevelKind, WindowInfo, WmRequest,
     },
     server::ServerState,
 };
@@ -319,6 +320,7 @@ impl WaylandHost {
                     parent: parent.map(|(_, surface)| surface),
                     min_size,
                     max_size,
+                    decorated: decorated(&spec.info),
                 };
                 self.client
                     .toplevel(&options)
@@ -461,6 +463,10 @@ impl WaylandHost {
         };
         if changed.contains(InfoFields::TITLE) {
             self.client.set_title(surface, &title(&win.spec.info));
+        }
+        if changed.contains(InfoFields::DECORATIONS) {
+            self.client
+                .set_decorated(surface, decorated(&win.spec.info));
         }
         if changed.contains(InfoFields::CLASS) {
             self.client.set_app_id(surface, &app_id(&win.spec.info));
@@ -995,6 +1001,13 @@ fn popup_descendants(windows: &HashMap<ToplevelId, Win>, id: ToplevelId) -> Vec<
     out
 }
 
+/// Whether the compositor is to frame a window: unless its `_MOTIF_WM_HINTS`
+/// has `MWM_HINTS_DECORATIONS` set with no decoration at all, as
+/// xwayland-satellite asks (any `MWM_DECOR_*` bit is server-side).
+fn decorated(info: &WindowInfo) -> bool {
+    info.decorations != Decorations::None
+}
+
 /// How much of the backing's edge a window's native window leaves out: a
 /// top-level's X border, which the compositor's frame stands in for;
 /// nothing of a popup's.
@@ -1518,6 +1531,75 @@ mod tests {
         win.surface = Some(SurfaceId::for_test(6));
         win.shown = true;
         assert_eq!(reopens_on(&host, p2), Some(p1));
+    }
+
+    /// A window is framed by the compositor unless its `_MOTIF_WM_HINTS`
+    /// asks for no decorations at all.
+    #[test]
+    fn motif_hints_say_whether_the_compositor_frames_a_window() {
+        let with = |decorations| WindowInfo {
+            decorations,
+            ..WindowInfo::default()
+        };
+        assert!(decorated(&with(Decorations::Full)));
+        assert!(!decorated(&with(Decorations::None)));
+        assert!(decorated(&with(Decorations::Subset(1 << 1))), "border");
+        assert!(decorated(&with(Decorations::Subset(1 << 3))), "title");
+        assert!(decorated(&with(Decorations::Subset(1 << 4))), "menu only");
+    }
+
+    /// An X window that wants no frame is made client-side (undecorated),
+    /// and its hints changing while it is shown change the mode.
+    #[test]
+    fn a_windows_motif_hints_set_its_decoration_mode() {
+        let (client, mut compositor) = Client::with_globals(&[
+            ("wl_compositor", 6),
+            ("xdg_wm_base", 3),
+            ("zxdg_decoration_manager_v1", 1),
+        ]);
+        let mut host = WaylandHost {
+            client,
+            windows: HashMap::new(),
+            order: Vec::new(),
+            seat: input::Seat::default(),
+            clipboard: None,
+            work: HostWork::default(),
+            next_serial: 1,
+            screen_said: None,
+        };
+        let id = ToplevelId::fake(0x40_0001);
+        let undecorated = WindowInfo {
+            decorations: Decorations::None,
+            ..WindowInfo::default()
+        };
+        let spec = Spec {
+            kind: ToplevelKind::Managed,
+            geometry: Geometry {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                border: 0,
+            },
+            info: undecorated,
+        };
+        host.mapped(id, spec);
+        let surface = host.windows[&id].surface.expect("made");
+        let (_, decoration) = host.client.decoration_of(surface).unwrap();
+        let decoration = decoration.unwrap();
+        let modes = |host: &WaylandHost, compositor: &mut std::os::unix::net::UnixStream| {
+            host.client
+                .sent(compositor)
+                .into_iter()
+                .filter(|(object, opcode, _)| *object == decoration && *opcode == 1)
+                .map(|(_, _, arguments)| u32::from_ne_bytes(arguments[..4].try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(modes(&host, &mut compositor), [1], "client-side");
+        host.info_changed(id, WindowInfo::default(), InfoFields::DECORATIONS);
+        assert_eq!(modes(&host, &mut compositor), [2], "server-side");
+        host.info_changed(id, WindowInfo::default(), InfoFields::TITLE);
+        assert_eq!(modes(&host, &mut compositor), Vec::<u32>::new());
     }
 
     #[test]
