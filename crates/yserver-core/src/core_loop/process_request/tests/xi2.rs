@@ -149,7 +149,7 @@ fn fp1616(v: f64) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn xi_warp_body(
+pub(super) fn xi_warp_body(
     src: u32,
     dst: u32,
     src_x: f64,
@@ -407,7 +407,7 @@ fn core_warp_pointer_source_rectangle_matches_xorg() {
     );
 }
 
-fn xi_set_focus_body(focus: u32, time: u32, deviceid: u16) -> Vec<u8> {
+pub(super) fn xi_set_focus_body(focus: u32, time: u32, deviceid: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(12);
     b.extend_from_slice(&focus.to_le_bytes());
     b.extend_from_slice(&time.to_le_bytes());

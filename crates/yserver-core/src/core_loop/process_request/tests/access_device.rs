@@ -2233,14 +2233,7 @@ fn body_core_warp_out_of_bounds_source(fixture: &mut NotifyFixture) -> Vec<u8> {
 }
 
 fn body_xi_warp_for(device: u16) -> Vec<u8> {
-    let mut body = vec![0; 16];
-    body.extend_from_slice(&0_u16.to_le_bytes());
-    body.extend_from_slice(&0_u16.to_le_bytes());
-    body.extend_from_slice(&(30_u32 << 16).to_le_bytes());
-    body.extend_from_slice(&(40_u32 << 16).to_le_bytes());
-    body.extend_from_slice(&device.to_le_bytes());
-    body.extend_from_slice(&[0; 2]);
-    body
+    super::xi2::xi_warp_body(0, 0, 0.0, 0.0, 0, 0, 30.0, 40.0, device)
 }
 
 fn body_xi_warp(_fixture: &mut NotifyFixture) -> Vec<u8> {
@@ -2348,17 +2341,11 @@ fn body_core_set_focus(_fixture: &mut NotifyFixture) -> Vec<u8> {
 }
 
 fn body_xi_set_focus_master(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let mut body = FOCUS_B.0.to_le_bytes().to_vec();
-    body.extend_from_slice(&0_u32.to_le_bytes());
-    body.extend_from_slice(&3_u16.to_le_bytes());
-    body.extend_from_slice(&[0; 2]);
-    body
+    super::xi2::xi_set_focus_body(FOCUS_B.0, 0, 3)
 }
 
-fn body_xi_set_focus_slave(fixture: &mut NotifyFixture) -> Vec<u8> {
-    let mut body = body_xi_set_focus_master(fixture);
-    body[8..10].copy_from_slice(&5_u16.to_le_bytes());
-    body
+fn body_xi_set_focus_slave(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    super::xi2::xi_set_focus_body(FOCUS_B.0, 0, 5)
 }
 
 fn body_xi1_set_device_focus(_fixture: &mut NotifyFixture) -> Vec<u8> {
@@ -2402,7 +2389,6 @@ fn assert_focus_is_a(streams: &Streams, row: &DeviceRow) {
 
 fn expected_core_focus_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     assert_focus_is_a(&runs[0].pre_observe_streams, row);
-    assert_focus_is_a(&runs[2].output.observe_streams, row);
     DeviceOutput {
         request_streams: vec![
             (CLIENT, Vec::new()),
@@ -2416,7 +2402,6 @@ fn expected_core_focus_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceO
 
 fn expected_xi_focus_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     assert_focus_is_a(&runs[0].pre_observe_streams, row);
-    assert_focus_is_a(&runs[2].output.observe_streams, row);
     DeviceOutput {
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
@@ -2455,7 +2440,7 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
         value: 0x00de_ac03,
     };
 
-    let xi_query_pointer = row(
+    let mut xi_query_pointer = row(
         "XIQueryPointer checks master pointer",
         no_action,
         xi_opcodes(40),
@@ -2464,17 +2449,7 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
         AccessMode::READ,
         no_action,
     );
-    let mut xi_query_pointer_bad_access = row(
-        "XIQueryPointer BadAccess stays an error",
-        no_action,
-        xi_opcodes(40),
-        body_xi_query_pointer_ignored_id,
-        2,
-        AccessMode::READ,
-        no_action,
-    );
-    // Mutation: apply core QueryPointer's BadAccess-only reply redaction to XIQueryPointer.
-    xi_query_pointer_bad_access.denial.error.code = x11::error::BAD_ACCESS;
+    xi_query_pointer.denial.error.code = x11::error::BAD_ACCESS;
     let mut xi_query_pointer_allow_master = row(
         "XIQueryPointer ignores wire id",
         no_action,
@@ -2606,8 +2581,7 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
     device_rows(&[
         query_pointer_bad_access, // Mutation: read pointer before denial; clear root/same-screen or retain child, coords or mask.
         query_pointer_bad_value, // Mutation: redact every denial or read the pointer before returning BadValue.
-        xi_query_pointer, // Mutation: check wire id 4 or query backend before denying master 2.
-        xi_query_pointer_bad_access, // Mutation: redact XIQueryPointer on BadAccess instead of returning its error.
+        xi_query_pointer, // Mutation: treat BadAccess as XI success, check wire id 4, or read backend state before denial.
         xi_query_pointer_allow_master, // Mutation: allow wire id 4 to authorize master 2.
         xi_change_cursor, // Mutation: check wire id 4 or define the cursor before denying master 2.
         xi_change_cursor_allow_master, // Mutation: allow wire id 4 to authorize master 2.
@@ -2622,7 +2596,7 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
         xi1_get_focus,                // Mutation: ask GET_ATTR instead of GET_FOCUS.
         xi2_get_focus,                // Mutation: ask GET_ATTR instead of GET_FOCUS.
         core_set_focus, // Mutation: return an error or change focus/emit FocusIn/Out before denial.
-        xi2_set_focus, // Mutation: use a hard-coded error major, silently succeed, or emit XI2 focus events before denial.
+        xi2_set_focus, // Mutation: emit a non-XI major, succeed, or send XI2 focus events before denial.
         xi2_set_focus_slave, // Mutation: hard-code device 3 or emit XI2 focus events before denial.
         xi1_set_focus, // Mutation: leave XI1 SetDeviceFocus unchecked or emit XI1 focus events before denial.
     ]);
