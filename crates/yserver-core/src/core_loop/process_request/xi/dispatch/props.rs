@@ -19,7 +19,7 @@ use yserver_protocol::{
 };
 
 // Keep the policy's X error code and value unchanged for each XI minor.
-fn emit_device_access_denial(
+pub(super) fn emit_device_access_denial(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,

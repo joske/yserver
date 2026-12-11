@@ -275,25 +275,11 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             byte_order,
             access_request,
         ),
-        3 => handle_xi1_open_device(
-            state,
-            client_id,
-            sequence,
-            body,
-            byte_order,
-            minor,
-            access_request,
-        ),
-        4 => handle_xi1_close_device(state, client_id, sequence, body, minor, access_request),
-        5 => handle_xi1_set_device_mode(
-            state,
-            client_id,
-            sequence,
-            body,
-            byte_order,
-            minor,
-            access_request,
-        ),
+        3 => handle_xi1_open_device(state, client_id, sequence, body, byte_order, access_request),
+        4 => handle_xi1_close_device(state, client_id, sequence, body, access_request),
+        5 => {
+            handle_xi1_set_device_mode(state, client_id, sequence, body, byte_order, access_request)
+        }
         7 => handle_xi1_get_selected_extension_events(
             state,
             client_id,
@@ -326,7 +312,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         11 => {
@@ -360,17 +345,9 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
-        23 => handle_xi1_change_feedback_control(
-            state,
-            client_id,
-            sequence,
-            body,
-            minor,
-            access_request,
-        ),
+        23 => handle_xi1_change_feedback_control(state, client_id, sequence, body, access_request),
         24 => handle_xi1_get_device_key_mapping(
             state,
             backend,
@@ -379,7 +356,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         25 => handle_xi1_change_device_key_mapping(
@@ -389,7 +365,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         26 => handle_xi1_get_device_modifier_mapping(
@@ -400,7 +375,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         27 => handle_xi1_set_device_modifier_mapping(
@@ -411,7 +385,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         28 => handle_xi1_get_device_button_mapping(
@@ -420,7 +393,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         29 => handle_xi1_set_device_button_mapping(
@@ -429,7 +401,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         30 => handle_xi1_query_device_state(
@@ -438,7 +409,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         31 => handle_xi1_send_extension_event(
@@ -451,14 +421,13 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             minor,
             access_request,
         ),
-        32 => handle_xi1_device_bell(state, client_id, sequence, body, minor, access_request),
+        32 => handle_xi1_device_bell(state, client_id, sequence, body, access_request),
         33 => handle_xi1_set_device_valuators(
             state,
             client_id,
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         34 => handle_xi1_get_device_control(
@@ -467,7 +436,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         35 => handle_xi1_change_device_control(
@@ -476,7 +444,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         50 => handle_xi_get_focus(state, client_id, sequence, body, byte_order, minor),

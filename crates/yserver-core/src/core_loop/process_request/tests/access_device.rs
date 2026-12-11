@@ -1,5 +1,7 @@
 use super::{
-    access_notify_support::{NotifyFixture, Streams},
+    access_notify_support::{
+        NOTIFY_RECEIVER_ALLOWED, NOTIFY_RECEIVER_DENIED, NotifyFixture, Streams,
+    },
     extensions::{ExtensionHook, RecordedExtensionCheck},
     route_t3_config_request, seed_pointer_for_t3,
 };
@@ -266,6 +268,7 @@ fn effects(fixture: &NotifyFixture) -> String {
         "{:?}",
         (
             fixture.backend.calls(),
+            fixture.backend.change_keyboard_mapping_calls,
             &fixture.backend.started_device_configs,
             fixture.backend.warped_to
         )
@@ -657,10 +660,6 @@ fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
     }
 }
 
-fn no_denial_output(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    runs[0].output.clone()
-}
-
 fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     // Mutation: let the invalid ChangeKeyboardControl request reach backend synchronization.
     assert_eq!(
@@ -1007,6 +1006,10 @@ fn body_xi1_set_button_mapping(_fixture: &mut NotifyFixture) -> Vec<u8> {
     vec![4, 3, 0, 0, 3, 2, 1, 0]
 }
 
+fn body_xi1_set_button_mapping_keyboard(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 3, 0, 0, 3, 2, 1, 0]
+}
+
 fn body_xi1_set_valuators(_fixture: &mut NotifyFixture) -> Vec<u8> {
     [vec![2, 0, 1, 0], 17_i32.to_le_bytes().to_vec()].concat()
 }
@@ -1057,11 +1060,15 @@ fn setup_device_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
 }
 
 fn select_xi1_mapping_event(fixture: &mut NotifyFixture, device: u16) {
+    select_xi1_mapping_event_for(fixture, CLIENT, device);
+}
+
+fn select_xi1_mapping_event_for(fixture: &mut NotifyFixture, client: ClientId, device: u16) {
     let event_type = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_MAPPING_NOTIFY_OFFSET;
     fixture
         .state
         .clients
-        .get_mut(&CLIENT.0)
+        .get_mut(&client.0)
         .expect("fixture client")
         .xi1_event_classes
         .insert((u32::from(device) << 8) | u32::from(event_type));
@@ -1071,9 +1078,11 @@ fn setup_device_button_mapping(fixture: &mut NotifyFixture, device: u16) {
     select_xi1_mapping_event(fixture, device);
 }
 
-fn setup_key_mapping_change(fixture: &mut NotifyFixture, device: u16) {
+fn setup_key_mapping_change(fixture: &mut NotifyFixture, _device: u16) {
     fixture.state.keymap_overrides.insert(8, vec![0x42]);
-    select_xi1_mapping_event(fixture, device);
+    for client in [CLIENT, NOTIFY_RECEIVER_DENIED, NOTIFY_RECEIVER_ALLOWED] {
+        select_xi1_mapping_event_for(fixture, client, 5);
+    }
 }
 
 fn setup_device_control(fixture: &mut NotifyFixture, device: u16) {
@@ -1180,19 +1189,29 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
         vec![expected_call(3, AccessMode::MANAGE, xi_opcodes(27))];
     set_device_modifier_mapping_xkb_denial.denial.device_mode = Some((3, AccessMode::MANAGE));
 
-    let mut set_device_modifier_mapping_master = row(
+    let set_device_modifier_mapping_master = row(
         "SetDeviceModifierMapping on master",
         setup_modifier_mapping_change_master,
         xi_opcodes(27),
         body_xi1_set_modifier_mapping_master,
-        u16::MAX,
+        3,
         AccessMode::MANAGE,
         observe_xi1_modifier_mapping,
     );
-    set_device_modifier_mapping_master.expected_calls =
-        vec![expected_call(3, AccessMode::MANAGE, xi_opcodes(27))];
-    set_device_modifier_mapping_master.denial.device_mode = Some((u16::MAX, AccessMode::MANAGE));
-    set_device_modifier_mapping_master.expected_denial = Some(no_denial_output);
+
+    let mut device_bell = row(
+        "DeviceBell lookup order",
+        no_action,
+        xi_opcodes(32),
+        body_xi1_device_bell_invalid,
+        5,
+        AccessMode::BELL,
+        no_action,
+    );
+    device_bell.denial.error = DenyError {
+        code: x11::error::BAD_ACCESS,
+        value: DENIAL.value,
+    };
 
     device_rows(&[
         row(
@@ -1213,6 +1232,24 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             AccessMode::READ,
             no_action,
         ), // Mutation: use GET_ATTR for the device state read.
+        row(
+            "GetDeviceButtonMapping before class rejection",
+            no_action,
+            xi_opcodes(28),
+            body_xi1_device5,
+            5,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: move GET_ATTR after the keyboard's button-class BadMatch.
+        row(
+            "SetDeviceButtonMapping before class rejection",
+            no_action,
+            xi_opcodes(29),
+            body_xi1_set_button_mapping_keyboard,
+            5,
+            AccessMode::MANAGE,
+            no_action,
+        ), // Mutation: move MANAGE after the keyboard's button-class BadMatch.
         row(
             "GetDeviceButtonMapping",
             no_action,
@@ -1302,7 +1339,8 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             3,
             AccessMode::MANAGE,
             observe_xi1_key_mapping,
-        ), // Mutation: use the wire slave id instead of keyboard master 3.
+        ), // Mutation: use wire slave 5 instead of shared keyboard master 3.
+        // Mutation: emit the XI1 mapping notify or call the backend before denying.
         row(
             "GetFeedbackControl keyboard",
             no_action,
@@ -1339,15 +1377,7 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             AccessMode::MANAGE,
             observe_xi1_pointer_feedback,
         ), // Mutation: check after changing shared pointer feedback.
-        row(
-            "DeviceBell lookup order",
-            no_action,
-            xi_opcodes(32),
-            body_xi1_device_bell_invalid,
-            5,
-            AccessMode::BELL,
-            no_action,
-        ), // Mutation: validate percent before asking BELL at device lookup.
+        device_bell, // Mutation: return BadValue for invalid percent instead of the policy error.
         row(
             "GetDeviceModifierMapping per-device",
             setup_device_modifier_mapping,
@@ -1356,7 +1386,7 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             5,
             AccessMode::GET_ATTR,
             no_action,
-        ), // Mutation: always check the wire id, including a per-device map.
+        ), // Mutation: always check shared master 3 despite the per-device map on 5.
         row(
             "GetDeviceModifierMapping shared fallback",
             no_action,
@@ -1365,10 +1395,10 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             3,
             AccessMode::GET_ATTR,
             no_action,
-        ), // Mutation: always check the wire id instead of shared keyboard 3.
+        ), // Mutation: check wire id 5 instead of shared master 3 for the fallback map.
         set_device_modifier_mapping, // Mutation: ignore denial from the fallback-map GET_ATTR check.
         set_device_modifier_mapping_read_denial, // Mutation: ignore denial from the modifier-map busy-test READ.
-        set_device_modifier_mapping_master, // Mutation: request redundant READ/GET_ATTR checks when the target already is master 3.
+        set_device_modifier_mapping_master, // Mutation: request fallback GET_ATTR 3 after MANAGE 3.
         set_device_modifier_mapping_xkb_denial, // Mutation: check the wire device instead of the XKB-owned shared write target.
     ]);
 }

@@ -400,6 +400,8 @@ type GammaTriplet = (Vec<u16>, Vec<u16>, Vec<u16>);
 pub struct RecordingBackend {
     pub calls: Mutex<Vec<RecordedCall>>,
     pub(crate) sync_floating_keyboard_states_calls: usize,
+    /// Count keymap writes so request tests can detect them before denial.
+    pub change_keyboard_mapping_calls: usize,
     /// Number of `get_image` calls, kept separate from the general call log
     /// so tests can assert denied readbacks without changing existing log snapshots.
     pub get_image_calls: usize,
@@ -796,6 +798,7 @@ impl RecordingBackend {
         Self {
             calls: Mutex::new(Vec::new()),
             sync_floating_keyboard_states_calls: 0,
+            change_keyboard_mapping_calls: 0,
             get_image_calls: 0,
             grab_cursor_calls: Vec::new(),
             get_image_reply: None,
@@ -3141,6 +3144,16 @@ impl Backend for RecordingBackend {
     ) -> io::Result<(u8, Vec<u32>)> {
         // Two keysyms per code, all set to NoSymbol.
         Ok((2, vec![0; usize::from(count) * 2]))
+    }
+
+    fn change_keyboard_mapping(
+        &mut self,
+        _first_keycode: u8,
+        _keysyms_per_keycode: u8,
+        _keysyms: &[u32],
+    ) -> Option<crate::backend::KeyboardMappingChange> {
+        self.change_keyboard_mapping_calls += 1;
+        None
     }
 
     fn set_modifier_mapping(

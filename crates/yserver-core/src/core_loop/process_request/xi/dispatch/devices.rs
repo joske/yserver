@@ -417,44 +417,39 @@ pub(super) fn handle_xi1_open_device(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         // Xorg Xi/opendev.c: unknown IDs and master devices yield
         // BadDevice. XOpenDevice opens the listed slave devices,
         // including each live physical facet.
-        {
-            let deviceid = u16::from(*body.first().unwrap_or(&0));
-            if !xi1_device_valid(&state.xi_devices, deviceid)
-                || xi1_device_is_master(&state.xi_devices, deviceid)
-            {
-                return emit_x11_error_with_minor(
-                    state,
-                    client_id,
-                    sequence,
-                    XI1_ERROR_BAD_DEVICE,
-                    u32::from(deviceid),
-                    u16::from(minor),
-                    XI2_MAJOR_OPCODE,
-                );
-            }
-        }
-        // Xorg uses `DixUseAccess` (`Xi/opendev.c:102`). Preserve
-        // yserver's existing master-device BadDevice precedence above.
         let deviceid = u16::from(*body.first().unwrap_or(&0));
-        if let Decision::Deny(error) =
-            state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
+        if !xi1_device_valid(&state.xi_devices, deviceid)
+            || xi1_device_is_master(&state.xi_devices, deviceid)
         {
             return emit_x11_error_with_minor(
                 state,
                 client_id,
                 sequence,
-                error.code,
-                error.value,
+                XI1_ERROR_BAD_DEVICE,
+                u32::from(deviceid),
                 u16::from(minor),
                 XI2_MAJOR_OPCODE,
+            );
+        }
+        // Xorg uses `DixUseAccess` (`Xi/opendev.c:102`). Preserve
+        // yserver's existing master-device BadDevice precedence above.
+        if let Decision::Deny(error) =
+            state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         // Mirror Xorg's OpenDevice reply layout (verified in
@@ -497,7 +492,6 @@ pub(super) fn handle_xi1_open_device(
         // Key/Feedback/Focus/Other (verified against mate-xorg.xtrace
         // OpenDevice replies). Returning pointer classes for a keyboard
         // contradicts ListInputDevices and trips clients' device model.
-        let deviceid = u16::from(*body.first().unwrap_or(&0));
         let is_keyboard = xi1_device_has_keys(&state.xi_devices, deviceid);
         let entries: [u8; 8] = if is_keyboard {
             [
@@ -560,9 +554,9 @@ pub(super) fn handle_xi1_close_device(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
         if !xi1_device_valid(&state.xi_devices, dev) {
@@ -579,7 +573,13 @@ pub(super) fn handle_xi1_close_device(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
         {
-            return xi1_error(state, client_id, sequence, error.code, error.value, minor);
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         debug!(
             "client {} #{} XI1 CloseDevice device={dev}",
@@ -597,9 +597,9 @@ pub(super) fn handle_xi1_set_device_mode(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -617,7 +617,13 @@ pub(super) fn handle_xi1_set_device_mode(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
         {
-            return xi1_error(state, client_id, sequence, error.code, error.value, minor);
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         if !xi1_device_has_valuators(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
