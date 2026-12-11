@@ -3055,6 +3055,8 @@ fn xi_list_properties_bad_device() {
         wire[1], XI2_FIRST_ERROR,
         "BadDevice = XI2_FIRST_ERROR (157)"
     );
+    // Mutation: BadDevice no longer echoes the requested device id.
+    assert_eq!(u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]), 99);
     // sequence at bytes 2-3.
     assert_eq!(u16::from_le_bytes([wire[2], wire[3]]), 7);
 }
