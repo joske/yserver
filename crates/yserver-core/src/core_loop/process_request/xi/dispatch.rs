@@ -26,6 +26,7 @@ mod grabs;
 mod props;
 
 pub(in crate::core_loop::process_request) use grabs::deactivate_xi2_device_grab;
+pub(in crate::core_loop::process_request) use props::emit_device_access_denial;
 
 use crate::{
     access::RequestOpcodes,

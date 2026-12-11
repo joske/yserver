@@ -6,7 +6,7 @@ use crate::{
         process_request::{
             FOCUS_CHANGE_MASK, RequestOutcome, XI2_MAJOR_OPCODE, emit_x11_error,
             emit_x11_error_with_minor, write_to_client,
-            xi::{XI1_ERROR_BAD_DEVICE, xi1_error},
+            xi::{XI1_ERROR_BAD_DEVICE, emit_xi_device_access_denial, xi1_error},
         },
     },
     resources::ROOT_WINDOW,
@@ -57,15 +57,7 @@ pub(super) fn handle_xi_warp_pointer(
         AccessMode::WRITE,
         Some(access_request),
     ) {
-        return emit_x11_error_with_minor(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            u16::from(access_request.minor),
-            access_request.major,
-        );
+        return emit_xi_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let req = WarpRequest {
         src: ResourceId(u32_at(0)),
@@ -587,8 +579,9 @@ pub(super) fn handle_warp_pointer(
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     if body.len() >= 20 {
-        // Xorg `dix/events.c:3714` asks WRITE once before window lookups
-        // and the source-visibility return.
+        // Xorg `dix/events.c:3714` asks WRITE inside its attached-device
+        // loop, before window lookups and the source-visibility return.
+        // Yserver applies its one-effective-device rule once to master 2.
         if let Decision::Deny(error) = state.check_device(
             client_id,
             crate::xinput::DEVICEID_MASTER_POINTER,

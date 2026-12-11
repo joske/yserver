@@ -2207,15 +2207,86 @@ fn body_core_warp(_fixture: &mut NotifyFixture) -> Vec<u8> {
     body
 }
 
-fn body_xi_warp(_fixture: &mut NotifyFixture) -> Vec<u8> {
+fn body_core_warp_missing_window(fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body_core_warp(fixture);
+    body[4..8].copy_from_slice(&0x00de_ad10_u32.to_le_bytes());
+    body
+}
+
+fn setup_warp_source(fixture: &mut NotifyFixture, _device: u16) {
+    create_notify_window(fixture, CLIENT, FOCUS_A, 100, 80);
+    fixture
+        .state
+        .resources
+        .window_mut(FOCUS_A)
+        .unwrap()
+        .map_state = crate::resources::MapState::Viewable;
+    fixture.state.pointer_root = (50, 40);
+}
+
+fn body_core_warp_out_of_bounds_source(fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body_core_warp(fixture);
+    body[..4].copy_from_slice(&FOCUS_A.0.to_le_bytes());
+    body[12..14].copy_from_slice(&10_u16.to_le_bytes());
+    body[14..16].copy_from_slice(&10_u16.to_le_bytes());
+    body
+}
+
+fn body_xi_warp_for(device: u16) -> Vec<u8> {
     let mut body = vec![0; 16];
     body.extend_from_slice(&0_u16.to_le_bytes());
     body.extend_from_slice(&0_u16.to_le_bytes());
     body.extend_from_slice(&(30_u32 << 16).to_le_bytes());
     body.extend_from_slice(&(40_u32 << 16).to_le_bytes());
-    body.extend_from_slice(&2_u16.to_le_bytes());
+    body.extend_from_slice(&device.to_le_bytes());
     body.extend_from_slice(&[0; 2]);
     body
+}
+
+fn body_xi_warp(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    body_xi_warp_for(2)
+}
+
+fn body_xi_warp_missing_window(fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body_xi_warp(fixture);
+    body[4..8].copy_from_slice(&0x00de_ad10_u32.to_le_bytes());
+    body
+}
+
+fn body_xi_warp_out_of_bounds_source(fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body_xi_warp(fixture);
+    body[..4].copy_from_slice(&FOCUS_A.0.to_le_bytes());
+    body[16..18].copy_from_slice(&10_u16.to_le_bytes());
+    body[18..20].copy_from_slice(&10_u16.to_le_bytes());
+    body
+}
+
+fn body_xi_warp_bad_device(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    body_xi_warp_for(4)
+}
+
+fn core_warp_row(name: &'static str, body: BodyBuilder) -> DeviceRow {
+    row(
+        name,
+        setup_warp_source,
+        core_opcodes(41),
+        body,
+        2,
+        AccessMode::WRITE,
+        no_action,
+    )
+}
+
+fn xi_warp_row(name: &'static str, body: BodyBuilder, device: u16) -> DeviceRow {
+    row(
+        name,
+        setup_warp_source,
+        xi_opcodes(41),
+        body,
+        device,
+        AccessMode::WRITE,
+        no_action,
+    )
 }
 
 fn setup_focus_windows(fixture: &mut NotifyFixture, _device: u16) {
@@ -2233,19 +2304,35 @@ fn setup_focus_windows(fixture: &mut NotifyFixture, _device: u16) {
         revert_to: 0,
         time: 0,
     };
-    let client = fixture.state.clients.get_mut(&CLIENT.0).unwrap();
-    client.event_masks.insert(
-        FOCUS_A,
-        crate::core_loop::process_request::FOCUS_CHANGE_MASK,
-    );
-    client.event_masks.insert(
-        FOCUS_B,
-        crate::core_loop::process_request::FOCUS_CHANGE_MASK,
-    );
+    let mask = crate::core_loop::process_request::FOCUS_CHANGE_MASK;
+    for id in [CLIENT, NOTIFY_RECEIVER_DENIED] {
+        let client = fixture.state.clients.get_mut(&id.0).unwrap();
+        for window in [FOCUS_A, FOCUS_B] {
+            client.event_masks.insert(window, mask);
+            if id == NOTIFY_RECEIVER_DENIED {
+                client.xi2_masks.insert((window, 0), (1 << 9) | (1 << 10));
+            }
+        }
+    }
 }
 
 fn setup_slave_focus(fixture: &mut NotifyFixture, device: u16) {
     setup_focus_windows(fixture, device);
+    let first = crate::server::XI_FIRST_EVENT;
+    let peer = fixture
+        .state
+        .clients
+        .get_mut(&NOTIFY_RECEIVER_DENIED.0)
+        .expect("focus notification peer");
+    for window in [FOCUS_A, FOCUS_B] {
+        let classes = peer.xi1_window_event_classes.entry(window).or_default();
+        for offset in [
+            crate::xinput::XI_DEVICE_FOCUS_IN_OFFSET,
+            crate::xinput::XI_DEVICE_FOCUS_OUT_OFFSET,
+        ] {
+            classes.insert((u32::from(device) << 8) | u32::from(first + offset));
+        }
+    }
     fixture.state.xi1_device_focus.insert(
         device,
         crate::server::Xi1DeviceFocus {
@@ -2268,6 +2355,12 @@ fn body_xi_set_focus_master(_fixture: &mut NotifyFixture) -> Vec<u8> {
     body
 }
 
+fn body_xi_set_focus_slave(fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body_xi_set_focus_master(fixture);
+    body[8..10].copy_from_slice(&5_u16.to_le_bytes());
+    body
+}
+
 fn body_xi1_set_device_focus(_fixture: &mut NotifyFixture) -> Vec<u8> {
     let mut body = FOCUS_B.0.to_le_bytes().to_vec();
     body.extend_from_slice(&0_u32.to_le_bytes());
@@ -2287,6 +2380,11 @@ fn body_xi1_get_device_focus(_fixture: &mut NotifyFixture) -> Vec<u8> {
 fn observe_xi1_focus(fixture: &mut NotifyFixture, _device: u16) {
     let body = body_xi1_get_device_focus(fixture);
     fixture.dispatch(CLIENT, 5, XI_MAJOR, 20, &body);
+}
+
+fn observe_xi2_focus(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_get_device_focus(fixture);
+    fixture.dispatch(CLIENT, 5, XI_MAJOR, 50, &body);
 }
 
 fn assert_focus_is_a(streams: &Streams, row: &DeviceRow) {
@@ -2366,6 +2464,17 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
         AccessMode::READ,
         no_action,
     );
+    let mut xi_query_pointer_bad_access = row(
+        "XIQueryPointer BadAccess stays an error",
+        no_action,
+        xi_opcodes(40),
+        body_xi_query_pointer_ignored_id,
+        2,
+        AccessMode::READ,
+        no_action,
+    );
+    // Mutation: apply core QueryPointer's BadAccess-only reply redaction to XIQueryPointer.
+    xi_query_pointer_bad_access.denial.error.code = x11::error::BAD_ACCESS;
     let mut xi_query_pointer_allow_master = row(
         "XIQueryPointer ignores wire id",
         no_action,
@@ -2399,23 +2508,30 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
     xi_change_cursor_allow_master.denial.device_mode = Some((4, AccessMode::SET_ATTR));
     xi_change_cursor_allow_master.expected_denial = Some(expected_denial_did_not_match);
 
-    let core_warp = row(
-        "WarpPointer checks once before warp",
-        no_action,
-        core_opcodes(41),
-        body_core_warp,
-        2,
-        AccessMode::WRITE,
-        no_action,
+    let core_warp = core_warp_row("core WarpPointer", body_core_warp);
+    let core_warp_missing_window = core_warp_row(
+        "core WarpPointer missing window",
+        body_core_warp_missing_window,
     );
-    let xi_warp = row(
-        "XIWarpPointer checks after device id and before warp",
-        no_action,
-        xi_opcodes(41),
-        body_xi_warp,
+    let core_warp_out_of_bounds_source = core_warp_row(
+        "core WarpPointer outside source",
+        body_core_warp_out_of_bounds_source,
+    );
+    let xi_warp = xi_warp_row("XI WarpPointer", body_xi_warp, 2);
+    let xi_warp_missing_window = xi_warp_row(
+        "XI WarpPointer missing window",
+        body_xi_warp_missing_window,
         2,
-        AccessMode::WRITE,
-        no_action,
+    );
+    let xi_warp_out_of_bounds_source = xi_warp_row(
+        "XI WarpPointer outside source",
+        body_xi_warp_out_of_bounds_source,
+        2,
+    );
+    let xi_warp_bad_device = xi_warp_row(
+        "XI WarpPointer bad device",
+        body_xi_warp_bad_device,
+        u16::MAX,
     );
 
     let get_core_focus = row(
@@ -2476,21 +2592,38 @@ fn focus_pointer_and_cursor_requests_use_device_policy() {
         AccessMode::SET_FOCUS,
         observe_xi1_focus,
     );
+    let mut xi2_set_focus_slave = row(
+        "XISetFocus checks concrete slave keyboard under policy",
+        setup_slave_focus,
+        xi_opcodes(49),
+        body_xi_set_focus_slave,
+        5,
+        AccessMode::SET_FOCUS,
+        observe_xi2_focus,
+    );
+    xi2_set_focus_slave.expected_denial = Some(expected_xi_focus_denial);
 
     device_rows(&[
         query_pointer_bad_access, // Mutation: read pointer before denial; clear root/same-screen or retain child, coords or mask.
         query_pointer_bad_value, // Mutation: redact every denial or read the pointer before returning BadValue.
         xi_query_pointer, // Mutation: check wire id 4 or query backend before denying master 2.
+        xi_query_pointer_bad_access, // Mutation: redact XIQueryPointer on BadAccess instead of returning its error.
         xi_query_pointer_allow_master, // Mutation: allow wire id 4 to authorize master 2.
         xi_change_cursor, // Mutation: check wire id 4 or define the cursor before denying master 2.
         xi_change_cursor_allow_master, // Mutation: allow wire id 4 to authorize master 2.
         core_warp,        // Mutation: check once per attached device or after the warp.
-        xi_warp,          // Mutation: check after device validation but after window/wrap work.
-        get_core_focus,   // Mutation: ask GET_ATTR instead of GET_FOCUS.
-        xi1_get_focus,    // Mutation: ask GET_ATTR instead of GET_FOCUS.
-        xi2_get_focus,    // Mutation: ask GET_ATTR instead of GET_FOCUS.
+        core_warp_out_of_bounds_source, // Mutation: put WRITE inside the core source-visibility success path.
+        core_warp_missing_window,       // Mutation: move WRITE below the core window lookups.
+        xi_warp, // Mutation: check after device validation but after the warp.
+        xi_warp_out_of_bounds_source, // Mutation: put WRITE inside the XI source-visibility success path.
+        xi_warp_missing_window,       // Mutation: move WRITE below XI window lookup.
+        xi_warp_bad_device,           // Mutation: move WRITE above XIWarpPointer's BadDevice gate.
+        get_core_focus,               // Mutation: ask GET_ATTR instead of GET_FOCUS.
+        xi1_get_focus,                // Mutation: ask GET_ATTR instead of GET_FOCUS.
+        xi2_get_focus,                // Mutation: ask GET_ATTR instead of GET_FOCUS.
         core_set_focus, // Mutation: return an error or change focus/emit FocusIn/Out before denial.
-        xi2_set_focus, // Mutation: silently succeed or change focus before returning the denial error.
-        xi1_set_focus, // Mutation: leave XI1 SetDeviceFocus unchecked or change focus before returning the error.
+        xi2_set_focus, // Mutation: use a hard-coded error major, silently succeed, or emit XI2 focus events before denial.
+        xi2_set_focus_slave, // Mutation: hard-code device 3 or emit XI2 focus events before denial.
+        xi1_set_focus, // Mutation: leave XI1 SetDeviceFocus unchecked or emit XI1 focus events before denial.
     ]);
 }

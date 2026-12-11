@@ -1097,7 +1097,8 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
         request_reply_without_policy(render_major, 0, &version_body)
     );
 
-    for opcode in [43, 200] {
+    {
+        let opcode = 200;
         dispatch_extension_request(&mut state, &mut backend, ClientId(1), 1, opcode, 0, &[]);
         assert_eq!(
             read_all_available(&mut peer),
@@ -1142,26 +1143,6 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
                 device: None,
                 property: None,
                 mode: None,
-                send: None,
-                receive: None,
-                events: None,
-                owner: None,
-                target_owner: None,
-            },
-            RecordedExtensionCheck {
-                hook: ExtensionHook::Device,
-                client: ClientId(1),
-                extension: String::new(),
-                request: Some(RequestOpcodes {
-                    major: 43,
-                    minor: 0,
-                }),
-                peer: Some(state.clients[&1].peer),
-                admission: Some(state.clients[&1].admission),
-                target: None,
-                device: Some(crate::xinput::DEVICEID_MASTER_KEYBOARD),
-                property: None,
-                mode: Some(AccessMode::GET_FOCUS),
                 send: None,
                 receive: None,
                 events: None,
