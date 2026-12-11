@@ -445,7 +445,7 @@ pub(crate) fn apply_convert_selection(
     // host that made it, which has no connection for the SelectionRequest.
     if let Some(owner) = state.selections.get(&selection).copied().filter(|owner| {
         owner.client == Some(crate::resources::SERVER_OWNER)
-            && crate::rootless::selection::is_selection_bridge_window(state, owner.window)
+            && crate::rootless::selection::is_selection_bridge_owner(state, owner.window)
     }) {
         let denied = state.policies_installed()
             && matches!(
@@ -564,8 +564,13 @@ fn answer_selection_failure(
         // The bridge's own typed conversion is answered on the host queue.
         // Socket conversions always go to their issuer, even when their
         // requestor window is the bridge's.
-        let _queued =
-            crate::rootless::selection::note_refusal(state, requestor, selection, target_atom);
+        let _queued = crate::rootless::selection::note_refusal(
+            state,
+            requestor,
+            time_val,
+            selection,
+            target_atom,
+        );
     } else {
         send_selection_failure(
             state,
@@ -708,7 +713,7 @@ pub(super) fn handle_send_event(
         let _queued = crate::rootless::selection::note_selection_notify(
             state,
             req.destination,
-            [word(12), word(16), word(20)],
+            [word(4), word(12), word(16), word(20)],
         );
         debug!(
             "client {} #{} SendEvent SelectionNotify to the server's window 0x{:x}",

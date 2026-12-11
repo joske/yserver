@@ -17,7 +17,9 @@
 //! the selections it watches ([`watch_selection`]) each time that changes,
 //! so it never has to look.
 //!
-//! Only the bridge's own window ([`selection_window`]) is the host's: the
+//! Only the bridge's own windows are the host's: its selection window
+//! ([`selection_window`]), which owns selections, and the requestor windows
+//! it asks owners from, one per conversion ([`create_requestor`]). The
 //! server's other windows (the window manager's check window, which owns
 //! `WM_S0`) hear nothing, as a window whose client is gone.
 //!
@@ -34,8 +36,10 @@ use yserver_protocol::x11::{AtomId, ClientByteOrder, ResourceId, SequenceNumber}
 use crate::{
     access::{Decision, EventBatch, EventDescription, EventSubject},
     backend::Backend,
-    resources::{ROOTLESS_SELECTION_WINDOW, SERVER_OWNER},
-    server::{SelectionOwner, ServerState},
+    resources::{ROOT_WINDOW, ROOTLESS_SELECTION_WINDOW, SERVER_OWNER},
+    server::{
+        ROOTLESS_REQUESTOR_XID_FIRST, ROOTLESS_REQUESTOR_XID_LAST, SelectionOwner, ServerState,
+    },
 };
 
 /// A selection event for the server's selection window.
@@ -58,6 +62,12 @@ pub enum SelectionEvent {
     /// The `SelectionNotify` a selection's owner sent the server's window
     /// that asked for it, or the server sent itself when nothing owned it.
     Notify {
+        /// The window that asked ([`convert_selection`]'s `requestor`).
+        requestor: ResourceId,
+        /// The answer's time. ICCCM §2.2 has the owner answer with its
+        /// request's ([`convert_selection`]'s `time`), so an answer with
+        /// another time is to another request.
+        time: u32,
         selection: AtomId,
         /// The type asked for.
         target: AtomId,
@@ -115,6 +125,8 @@ pub(crate) struct SelectionBridge {
     watched: HashSet<ResourceId>,
     /// The selections whose owner changes the host hears.
     selections: HashSet<AtomId>,
+    /// Where the search for the next requestor window's id starts.
+    next_requestor: u32,
 }
 
 /// The server's selection window, made the first time it is asked for (and
@@ -231,10 +243,28 @@ fn is_bridge_window(state: &ServerState, window: ResourceId) -> bool {
         && state.resources.window_owner(window) == Some(SERVER_OWNER)
 }
 
+/// `window` is one of the bridge's requestor windows ([`create_requestor`]).
+fn is_requestor_window(state: &ServerState, window: ResourceId) -> bool {
+    (ROOTLESS_REQUESTOR_XID_FIRST..=ROOTLESS_REQUESTOR_XID_LAST).contains(&window.0)
+        && state.resources.window_owner(window) == Some(SERVER_OWNER)
+}
+
+/// `window` is one the bridge asks owners from: its selection window or a
+/// requestor window.
+fn is_bridge_destination(state: &ServerState, window: ResourceId) -> bool {
+    is_bridge_window(state, window) || is_requestor_window(state, window)
+}
+
 /// Whether a `SendEvent` addressed to `window` will be received by the host
 /// selection bridge. The request handler asks access policies before it
 /// queues the bridge's notification.
 pub(crate) fn is_selection_bridge_window(state: &ServerState, window: ResourceId) -> bool {
+    state.rootless.is_some() && is_bridge_destination(state, window)
+}
+
+/// Whether `window`, a selection's owner, is the bridge's selection window,
+/// whose `SelectionRequest`s the host answers.
+pub(crate) fn is_selection_bridge_owner(state: &ServerState, window: ResourceId) -> bool {
     state.rootless.is_some() && is_bridge_window(state, window)
 }
 
@@ -294,15 +324,18 @@ pub(crate) fn note_selection_clear(
 pub(crate) fn note_refusal(
     state: &mut ServerState,
     requestor: ResourceId,
+    time: u32,
     selection: AtomId,
     target: AtomId,
 ) -> bool {
-    if state.rootless.is_none() || !is_bridge_window(state, requestor) {
+    if state.rootless.is_none() || !is_bridge_destination(state, requestor) {
         return false;
     }
     push(
         state,
         SelectionEvent::Notify {
+            requestor,
+            time,
             selection,
             target,
             property: AtomId(0),
@@ -312,19 +345,22 @@ pub(crate) fn note_refusal(
 }
 
 /// `SendEvent` hook: a `SelectionNotify` for the server's window, the
-/// answer to a [`convert_selection`]. Whether it was taken here.
+/// answer to a [`convert_selection`]: its time, selection, target and
+/// property. Whether it was taken here.
 pub(crate) fn note_selection_notify(
     state: &mut ServerState,
     destination: ResourceId,
-    words: [u32; 3],
+    words: [u32; 4],
 ) -> bool {
     if !is_selection_bridge_window(state, destination) {
         return false;
     }
-    let [selection, target, property] = words;
+    let [time, selection, target, property] = words;
     push(
         state,
         SelectionEvent::Notify {
+            requestor: destination,
+            time,
             selection: AtomId(selection),
             target: AtomId(target),
             property: AtomId(property),
@@ -346,11 +382,7 @@ pub(crate) fn note_property_notify(
         let Some(rootless) = state.rootless.as_ref() else {
             return;
         };
-        if window == ROOTLESS_SELECTION_WINDOW {
-            is_bridge_window(state, window)
-        } else {
-            rootless.selection.watched.contains(&window)
-        }
+        is_bridge_destination(state, window) || rootless.selection.watched.contains(&window)
     };
     if !heard {
         return;
@@ -413,28 +445,112 @@ pub fn set_selection_owner(
     Ok(())
 }
 
-/// Ask for `selection` as `target`, to be put in `property` on the server's
-/// selection window, as a client's `ConvertSelection` at `CurrentTime`
-/// would. The answer is a [`SelectionEvent::Notify`].
+/// A new requestor window of the bridge's, for one conversion: an unmapped
+/// `InputOnly` child of the root, made as a client's `CreateWindow` would
+/// (root's `SubstructureNotify` listeners hear `CreateNotify`). Destroyed
+/// with [`destroy_requestor`], after which an owner's late answer to it is
+/// `BadWindow`. `None` when every id of its range is in use.
+pub fn create_requestor(state: &mut ServerState) -> Option<ResourceId> {
+    // Round the range from past the last one made, skipping live ids: an id
+    // comes back only after 61,440 more, so a late owner's property write
+    // (which no timestamp guards) could reach a newer requestor only then.
+    let span = ROOTLESS_REQUESTOR_XID_LAST - ROOTLESS_REQUESTOR_XID_FIRST + 1;
+    let start = state
+        .rootless
+        .as_ref()
+        .map_or(0, |rootless| rootless.selection.next_requestor);
+    let window = (0..span)
+        .map(|step| ResourceId(ROOTLESS_REQUESTOR_XID_FIRST + (start + step) % span))
+        .find(|id| state.resources.window(*id).is_none())?;
+    if let Some(rootless) = state.rootless.as_mut() {
+        rootless.selection.next_requestor = (window.0 - ROOTLESS_REQUESTOR_XID_FIRST + 1) % span;
+    }
+    super::wm::create_input_only_as_server(state, window);
+    if let Some(geometry) =
+        state
+            .resources
+            .window(window)
+            .map(|w| yserver_protocol::x11::Geometry {
+                root: ROOT_WINDOW,
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                border_width: w.border_width,
+                depth: w.depth,
+            })
+    {
+        let descriptions = [EventDescription::core(16)];
+        let _dropped = crate::core_loop::fanout::emit_window_event_to_state_with_receive(
+            state,
+            ROOT_WINDOW,
+            0x0008_0000, // SubstructureNotify
+            &EventBatch::new(&descriptions),
+            |buf, seq, order| {
+                yserver_protocol::x11::encode_create_notify_event(
+                    buf,
+                    seq,
+                    order,
+                    ROOT_WINDOW,
+                    window,
+                    geometry,
+                    true,
+                );
+            },
+        );
+    }
+    Some(window)
+}
+
+/// Destroy a requestor window [`create_requestor`] made, as a client's
+/// `DestroyWindow` would, with its properties. Any other window is left.
+pub fn destroy_requestor(state: &mut ServerState, backend: &mut dyn Backend, window: ResourceId) {
+    if !is_requestor_window(state, window) {
+        return;
+    }
+    if let Err(error) =
+        crate::core_loop::process_request::destroy_window_subtree(state, backend, None, window)
+    {
+        log::warn!(
+            "rootless: destroying selection requestor 0x{:x}: {error}",
+            window.0
+        );
+    }
+}
+
+/// Ask for `selection` as `target`, to be put in `property` on `requestor`,
+/// the server's selection window or one of its requestor windows, as a
+/// client's `ConvertSelection` at `time` would. The answer is a
+/// [`SelectionEvent::Notify`], which has the time the owner answered with:
+/// its request's (ICCCM §2.2), so a host that asks each time with a time of
+/// its own knows which request an answer is to.
 ///
 /// # Errors
 ///
-/// `selection`, `target` or `property` is not an atom.
+/// `requestor` is not one of the bridge's windows, or `selection`, `target`
+/// or `property` is not an atom.
 pub fn convert_selection(
     state: &mut ServerState,
+    requestor: ResourceId,
     selection: AtomId,
     target: AtomId,
     property: AtomId,
+    time: u32,
 ) -> Result<(), SelectionError> {
+    if requestor == ROOTLESS_SELECTION_WINDOW {
+        let _ = selection_window(state);
+    }
+    if !is_bridge_destination(state, requestor) {
+        return Err(SelectionError::BadWindow(requestor));
+    }
     atoms_exist(state, &[selection, target, property])?;
-    let requestor = selection_window(state);
     crate::core_loop::process_request::apply_convert_selection(
         state,
         SERVER_OWNER,
         SequenceNumber(0),
         requestor,
         [selection, target, property],
-        0,
+        time,
     );
     Ok(())
 }

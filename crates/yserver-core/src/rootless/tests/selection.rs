@@ -2,7 +2,7 @@
 
 use yserver_protocol::x11::{AtomId, ResourceId};
 
-use super::{RecordingHost, assert_no_error};
+use super::{RecordingHost, assert_no_error, error_code};
 use crate::{
     resources::{ROOT_WINDOW, ROOTLESS_SELECTION_WINDOW, ROOTLESS_WM_CHECK_WINDOW},
     rootless::{SelectionError, SelectionEvent, selection},
@@ -47,18 +47,28 @@ fn a_selection_the_server_owns_is_asked_of_the_host() {
 }
 
 /// The server's ConvertSelection of a selection nothing owns is refused to
-/// the host; an owner's SelectionNotify for the server's window is the
-/// host's.
+/// the host, at the request's time; an owner's SelectionNotify for the
+/// server's window is the host's, with the time the owner gave it.
 #[test]
 fn the_server_hears_the_answer_to_its_own_convert_selection() {
     let mut host = RecordingHost::new();
     let primary = AtomId(host.atom("PRIMARY"));
     let utf8 = AtomId(host.atom("UTF8_STRING"));
     let property = AtomId(host.atom("_YSERVER_SELECTION"));
-    selection::convert_selection(&mut host.state, primary, utf8, property).expect("convert");
+    selection::convert_selection(
+        &mut host.state,
+        ROOTLESS_SELECTION_WINDOW,
+        primary,
+        utf8,
+        property,
+        77,
+    )
+    .expect("convert");
     assert_eq!(
         selection::take_selection_events(&mut host.state),
         [SelectionEvent::Notify {
+            requestor: ROOTLESS_SELECTION_WINDOW,
+            time: 77,
             selection: primary,
             target: utf8,
             property: AtomId(0),
@@ -67,6 +77,7 @@ fn the_server_hears_the_answer_to_its_own_convert_selection() {
     // SendEvent (25) of a SelectionNotify to the server's window.
     let mut event = [0u8; 32];
     event[0] = 31;
+    event[4..8].copy_from_slice(&0x1234_u32.to_le_bytes());
     event[8..12].copy_from_slice(&ROOTLESS_SELECTION_WINDOW.0.to_le_bytes());
     event[12..16].copy_from_slice(&primary.0.to_le_bytes());
     event[16..20].copy_from_slice(&utf8.0.to_le_bytes());
@@ -78,11 +89,46 @@ fn the_server_hears_the_answer_to_its_own_convert_selection() {
     assert_eq!(
         selection::take_selection_events(&mut host.state),
         [SelectionEvent::Notify {
+            requestor: ROOTLESS_SELECTION_WINDOW,
+            time: 0x1234,
             selection: primary,
             target: utf8,
             property,
         }]
     );
+}
+
+/// The owner of a selection the server asks for is sent the
+/// SelectionRequest at the server's request's time, which it answers with.
+#[test]
+fn the_owner_is_asked_at_the_servers_requests_time() {
+    let mut host = RecordingHost::new();
+    host.create_window(1, WINDOW, ROOT_WINDOW.0, (0, 0), (10, 10), 0, false);
+    let clipboard = AtomId(host.atom("CLIPBOARD"));
+    let utf8 = AtomId(host.atom("UTF8_STRING"));
+    let property = AtomId(host.atom("_YSERVER_SELECTION"));
+    let out = host.request(1, 22, 0, &words(&[WINDOW, clipboard.0, 0]));
+    assert_no_error(&out, "SetSelectionOwner");
+    host.read(1);
+    for time in [5000, 5001] {
+        selection::convert_selection(
+            &mut host.state,
+            ROOTLESS_SELECTION_WINDOW,
+            clipboard,
+            utf8,
+            property,
+            time,
+        )
+        .expect("convert");
+    }
+    let out = host.read(1);
+    let requests: Vec<&[u8]> = out.chunks(32).filter(|e| e[0] == 30).collect();
+    let word = |event: &[u8], at: usize| u32::from_le_bytes(event[at..at + 4].try_into().unwrap());
+    assert_eq!(requests.len(), 2, "{out:?}");
+    assert_eq!(word(requests[0], 4), 5000);
+    assert_eq!(word(requests[1], 4), 5001);
+    assert_eq!(word(requests[1], 12), ROOTLESS_SELECTION_WINDOW.0);
+    assert!(selection::take_selection_events(&mut host.state).is_empty());
 }
 
 /// The server's SetSelectionOwner takes the selection from a client as
@@ -121,7 +167,14 @@ fn the_server_names_no_atom_or_window_that_is_not_there() {
     );
     assert!(!host.state.selections.contains_key(&missing));
     assert_eq!(
-        selection::convert_selection(&mut host.state, utf8, missing, utf8),
+        selection::convert_selection(
+            &mut host.state,
+            ROOTLESS_SELECTION_WINDOW,
+            utf8,
+            missing,
+            utf8,
+            0
+        ),
         Err(SelectionError::BadAtom(missing))
     );
     assert_eq!(
@@ -569,4 +622,115 @@ fn the_host_hears_a_set_selection_owner_at_the_same_time_and_not_an_earlier_one(
         .filter(|e| e[0] & 0x7f == crate::nested::XFIXES_FIRST_EVENT)
         .count();
     assert_eq!(xfixes, heard.len(), "as many as the XFIXES subscriber");
+}
+
+/// The bridge asks each conversion from a requestor window of its own: the
+/// owner's answer names it, and once it is destroyed the owner's late
+/// ChangeProperty and SendEvent to it are BadWindow, and the host hears
+/// nothing. Root's SubstructureNotify listeners see it come and go.
+#[test]
+fn a_requestor_window_answers_until_destroyed() {
+    let mut host = RecordingHost::new();
+    host.create_window(1, WINDOW, ROOT_WINDOW.0, (0, 0), (10, 10), 0, false);
+    // ChangeWindowAttributes (2): SubstructureNotify on root, as client 1.
+    let out = host.request(1, 2, 0, &words(&[ROOT_WINDOW.0, 0x800, 0x0008_0000]));
+    assert_no_error(&out, "select SubstructureNotify");
+    let clipboard = AtomId(host.atom("CLIPBOARD"));
+    let utf8 = AtomId(host.atom("UTF8_STRING"));
+    let property = AtomId(host.atom("_YSERVER_SELECTION"));
+    let out = host.request(1, 22, 0, &words(&[WINDOW, clipboard.0, 0]));
+    assert_no_error(&out, "SetSelectionOwner");
+    host.read(1);
+
+    let first = selection::create_requestor(&mut host.state).expect("a requestor");
+    let second = selection::create_requestor(&mut host.state).expect("another");
+    assert_ne!(first, second);
+    for requestor in [first, second] {
+        assert!(
+            (crate::server::ROOTLESS_REQUESTOR_XID_FIRST
+                ..=crate::server::ROOTLESS_REQUESTOR_XID_LAST)
+                .contains(&requestor.0)
+        );
+    }
+    let out = host.read(1);
+    assert_eq!(
+        out.chunks(32).filter(|e| e[0] == 16).count(),
+        2,
+        "CreateNotify"
+    );
+
+    selection::convert_selection(&mut host.state, first, clipboard, utf8, property, 900)
+        .expect("convert");
+    let out = host.read(1);
+    let request = out
+        .chunks(32)
+        .find(|e| e[0] == 30)
+        .expect("SelectionRequest");
+    assert_eq!(
+        u32::from_le_bytes(request[12..16].try_into().unwrap()),
+        first.0
+    );
+
+    // The owner's answer to the live requestor reaches the host.
+    let notify_body = |requestor: ResourceId| {
+        let mut event = [0u8; 32];
+        event[0] = 31;
+        event[4..8].copy_from_slice(&900_u32.to_le_bytes());
+        event[8..12].copy_from_slice(&requestor.0.to_le_bytes());
+        event[12..16].copy_from_slice(&clipboard.0.to_le_bytes());
+        event[16..20].copy_from_slice(&utf8.0.to_le_bytes());
+        event[20..24].copy_from_slice(&property.0.to_le_bytes());
+        let mut body = words(&[requestor.0, 0]);
+        body.extend_from_slice(&event);
+        body
+    };
+    let reply = host.request(1, 25, 0, &notify_body(first));
+    assert!(reply.is_empty(), "{reply:?}");
+    assert_eq!(
+        selection::take_selection_events(&mut host.state),
+        [SelectionEvent::Notify {
+            requestor: first,
+            time: 900,
+            selection: clipboard,
+            target: utf8,
+            property,
+        }]
+    );
+
+    // Destroyed: a late answer is the owner's BadWindow, the host's nothing.
+    selection::destroy_requestor(&mut host.state, &mut host.backend, first);
+    assert!(host.state.resources.window(first).is_none());
+    let out = host.read(1);
+    assert_eq!(
+        out.chunks(32).filter(|e| e[0] == 17).count(),
+        1,
+        "DestroyNotify"
+    );
+    // ChangeProperty (18): mode Replace, window, property, type, format, length, data.
+    let mut change = words(&[first.0, property.0, utf8.0, 8, 4]);
+    change.extend_from_slice(b"late");
+    assert_eq!(error_code(&host.request(1, 18, 0, &change)), 3, "BadWindow");
+    assert_eq!(error_code(&host.request(1, 25, 0, &notify_body(first))), 3);
+    assert!(selection::take_selection_events(&mut host.state).is_empty());
+
+    // Only the bridge's requestor windows are destroyed.
+    selection::destroy_requestor(&mut host.state, &mut host.backend, ResourceId(WINDOW));
+    selection::destroy_requestor(
+        &mut host.state,
+        &mut host.backend,
+        ROOTLESS_SELECTION_WINDOW,
+    );
+    assert!(host.state.resources.window(ResourceId(WINDOW)).is_some());
+    assert!(host.state.resources.window(second).is_some());
+}
+
+/// A destroyed requestor's id is not made again until the range comes
+/// round: the next one is past it.
+#[test]
+fn a_destroyed_requestors_id_is_not_reused_at_once() {
+    let mut host = RecordingHost::new();
+    let first = selection::create_requestor(&mut host.state).expect("a requestor");
+    selection::destroy_requestor(&mut host.state, &mut host.backend, first);
+    let next = selection::create_requestor(&mut host.state).expect("another");
+    assert_eq!(next.0, first.0 + 1);
 }

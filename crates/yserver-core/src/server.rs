@@ -32,6 +32,10 @@ pub const PER_CLIENT_MASK: u32 = 0x000F_FFFF;
 /// fixed RANDR ids of the surface and nested backends.
 pub const SERVER_FIXED_XID_FIRST: u32 = 0x0000_0001;
 pub const SERVER_FIXED_XID_LAST: u32 = 0x0000_0FFF;
+/// The rootless selection bridge's requestor windows, one per conversion
+/// (`rootless/selection.rs`).
+pub const ROOTLESS_REQUESTOR_XID_FIRST: u32 = 0x0000_1000;
+pub const ROOTLESS_REQUESTOR_XID_LAST: u32 = 0x0000_FFFF;
 /// RANDR providers, outputs, CRTCs and modes a backend allocates (KMS).
 pub const RANDR_BACKEND_XID_FIRST: u32 = 0x0001_0000;
 pub const RANDR_BACKEND_XID_LAST: u32 = 0x0007_FFFF;
@@ -41,7 +45,9 @@ pub const RANDR_USER_MODE_XID_LAST: u32 = 0x000F_FFFF;
 
 const _: () = {
     assert!(SERVER_FIXED_XID_FIRST <= SERVER_FIXED_XID_LAST);
-    assert!(SERVER_FIXED_XID_LAST < RANDR_BACKEND_XID_FIRST);
+    assert!(SERVER_FIXED_XID_LAST < ROOTLESS_REQUESTOR_XID_FIRST);
+    assert!(ROOTLESS_REQUESTOR_XID_FIRST <= ROOTLESS_REQUESTOR_XID_LAST);
+    assert!(ROOTLESS_REQUESTOR_XID_LAST < RANDR_BACKEND_XID_FIRST);
     assert!(RANDR_BACKEND_XID_FIRST <= RANDR_BACKEND_XID_LAST);
     assert!(RANDR_BACKEND_XID_LAST < RANDR_USER_MODE_XID_FIRST);
     assert!(RANDR_USER_MODE_XID_FIRST <= RANDR_USER_MODE_XID_LAST);

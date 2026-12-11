@@ -1167,6 +1167,8 @@ fn no_policy_rootless_interceptions_keep_their_queue_and_event_bytes() {
     assert_eq!(
         rootless::selection::take_selection_events(&mut fixture.state),
         [SelectionEvent::Notify {
+            requestor: ROOTLESS_SELECTION_WINDOW,
+            time: 0,
             selection: yserver_protocol::x11::AtomId(0x100),
             target: yserver_protocol::x11::AtomId(0x101),
             property: yserver_protocol::x11::AtomId(0x102),

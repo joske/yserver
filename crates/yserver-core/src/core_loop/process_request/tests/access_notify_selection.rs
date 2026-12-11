@@ -928,12 +928,21 @@ fn no_owner_bridge_conversion_queues_refusal() {
         .atoms
         .intern("ACCESS_NO_OWNER_PROPERTY", false);
 
-    rootless::selection::convert_selection(&mut fixture.state, selection, target, property)
-        .expect("typed bridge ConvertSelection");
+    rootless::selection::convert_selection(
+        &mut fixture.state,
+        ROOTLESS_SELECTION_WINDOW,
+        selection,
+        target,
+        property,
+        77,
+    )
+    .expect("typed bridge ConvertSelection");
 
     assert_eq!(
         rootless::selection::take_selection_events(&mut fixture.state),
         [SelectionEvent::Notify {
+            requestor: ROOTLESS_SELECTION_WINDOW,
+            time: 77,
             selection,
             target,
             property: AtomId(0),
@@ -1181,8 +1190,15 @@ fn receive_denied_owner_for_bridge_conversion_queues_refusal() {
             Decision::Allow
         }
     });
-    rootless::selection::convert_selection(&mut fixture.state, selection, target, property)
-        .expect("typed bridge ConvertSelection");
+    rootless::selection::convert_selection(
+        &mut fixture.state,
+        ROOTLESS_SELECTION_WINDOW,
+        selection,
+        target,
+        property,
+        77,
+    )
+    .expect("typed bridge ConvertSelection");
     assert!(fixture.drain(A).is_empty());
     assert!(fixture.drain(B).is_empty());
     assert!(fixture.drain(C).is_empty());
@@ -1198,6 +1214,8 @@ fn receive_denied_owner_for_bridge_conversion_queues_refusal() {
     assert_eq!(
         rootless::selection::take_selection_events(&mut fixture.state),
         [SelectionEvent::Notify {
+            requestor: ROOTLESS_SELECTION_WINDOW,
+            time: 77,
             selection,
             target,
             property: AtomId(0),
