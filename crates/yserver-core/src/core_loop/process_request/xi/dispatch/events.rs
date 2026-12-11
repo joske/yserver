@@ -240,7 +240,7 @@ pub(super) fn handle_xi_select_events(
         // Xorg ProcXISelectEvents checks every mask before
         // setting any, so a rejected request changes nothing.
         let mut masks: Vec<(u16, u64, usize)> = Vec::with_capacity(num_masks);
-        let mut checked_devices = HashSet::new();
+        let mut checked_devices = None;
         let mut pos = 8;
         for _ in 0..num_masks {
             if pos + 4 > body.len() {
@@ -270,7 +270,7 @@ pub(super) fn handle_xi_select_events(
                     client_id,
                     deviceid,
                     access_request,
-                    &mut checked_devices,
+                    checked_devices.get_or_insert_with(HashSet::new),
                 )
             {
                 return super::props::emit_device_access_denial(
@@ -1201,7 +1201,7 @@ pub(super) fn handle_xi1_send_extension_event(
         // and expects the BadClass.
         let classes_off = 12 + num_events * 32;
         let policies_installed = state.policies_installed();
-        let mut checked_devices = HashSet::new();
+        let mut checked_devices = None;
         // The XI swap table for minor 31 marks everything past the
         // header as `OpaqueTail` because the per-event payload
         // (the sender's byte order, like core SendEvent's xEvent
@@ -1240,7 +1240,7 @@ pub(super) fn handle_xi1_send_extension_event(
                     client_id,
                     device,
                     access_request,
-                    &mut checked_devices,
+                    checked_devices.get_or_insert_with(HashSet::new),
                 )
             {
                 return super::props::emit_device_access_denial(

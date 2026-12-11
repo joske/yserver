@@ -345,19 +345,28 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     (row.setup)(&mut fixture, row.device);
     let clients = peers(&fixture);
     let _ = drain_streams(&mut fixture, &clients);
-    let (pre_observe_streams, before_effects) = if policy {
-        (Vec::new(), String::new())
+    let (pre_observe_streams, before_effects, pre_observer_call_start) = if policy {
+        (Vec::new(), String::new(), 0)
     } else {
+        let call_start = fixture.backend.calls.lock().unwrap().len();
         (row.observe)(&mut fixture, row.device);
-        (drain_streams(&mut fixture, &clients), effects(&fixture))
+        (
+            drain_streams(&mut fixture, &clients),
+            effects(&fixture),
+            call_start,
+        )
     };
 
     if !policy {
+        let mut call_index = 0;
         fixture.backend.calls.lock().unwrap().retain(|call| {
-            !matches!(
-                call,
-                RecordedCall::GetKeyboardMapping { .. } | RecordedCall::GetModifierMapping
-            )
+            let keep = call_index < pre_observer_call_start
+                || !matches!(
+                    call,
+                    RecordedCall::GetKeyboardMapping { .. } | RecordedCall::GetModifierMapping
+                );
+            call_index += 1;
+            keep
         });
     }
 
