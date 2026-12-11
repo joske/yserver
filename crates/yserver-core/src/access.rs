@@ -212,8 +212,6 @@ impl<'a> EventBatch<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestOpcodes {
     pub major: u8,
-    /// Core requests store their data byte here.
-    /// Extension requests store their minor opcode here.
     pub minor: u8,
 }
 
