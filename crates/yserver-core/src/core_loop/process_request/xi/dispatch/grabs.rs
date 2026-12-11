@@ -391,9 +391,10 @@ pub(super) fn handle_xi_grab_device(
                 // `DoFocusEvents(oldWin, grab window, NotifyGrab)` to window
                 // selectors, core and XI2 alike; oldWin is the replaced
                 // grab's window, else the focus. Re-grabbing the same window
-                // sends nothing.
-                if prev_keyboard_grab_window != Some(ResourceId(grab_window)) {
-                    let from_raw = prev_keyboard_grab_window.map_or(state.core_focus.raw, |w| w.0);
+                // sends nothing, and so does a grab from focus None
+                // (`NoneWin` is a null oldWin).
+                let from_raw = prev_keyboard_grab_window.map_or(state.core_focus.raw, |w| w.0);
+                if prev_keyboard_grab_window != Some(ResourceId(grab_window)) && from_raw != 0 {
                     crate::core_loop::process_request::emit_core_focus_transition(
                         state,
                         from_raw,

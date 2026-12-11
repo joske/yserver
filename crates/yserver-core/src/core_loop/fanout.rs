@@ -550,6 +550,8 @@ pub fn emit_xi2_focus_event_to_state(
     )];
     let batch = EventBatch::new(&events);
     let mods = crate::core_loop::xkb_layout::xi2_mods_now(state);
+    // Xorg stamps them with the current server time (`dix/enterleave.c:791`).
+    let time = state.timestamp_now();
     fanout_event_to_clients_with_receive(
         state,
         &targets,
@@ -563,7 +565,7 @@ pub fn emit_xi2_focus_event_to_state(
                 xi2_major_opcode,
                 evtype,
                 3,
-                0,
+                time,
                 window,
                 root_x,
                 root_y,
