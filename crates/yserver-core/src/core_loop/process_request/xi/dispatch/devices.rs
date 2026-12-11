@@ -418,6 +418,7 @@ pub(super) fn handle_xi1_open_device(
     body: &[u8],
     byte_order: ClientByteOrder,
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -439,6 +440,22 @@ pub(super) fn handle_xi1_open_device(
                     XI2_MAJOR_OPCODE,
                 );
             }
+        }
+        // Xorg uses `DixUseAccess` (`Xi/opendev.c:102`). Preserve
+        // yserver's existing master-device BadDevice precedence above.
+        let deviceid = u16::from(*body.first().unwrap_or(&0));
+        if let Decision::Deny(error) =
+            state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
+        {
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                error.code,
+                error.value,
+                u16::from(minor),
+                XI2_MAJOR_OPCODE,
+            );
         }
         // Mirror Xorg's OpenDevice reply layout (verified in
         // mate-asahi-xorg.xtrace line 142667): four XInputClassInfo
@@ -544,6 +561,7 @@ pub(super) fn handle_xi1_close_device(
     sequence: SequenceNumber,
     body: &[u8],
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -556,6 +574,12 @@ pub(super) fn handle_xi1_close_device(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg uses `DixUseAccess` (`Xi/closedev.c:145`).
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
+        {
+            return xi1_error(state, client_id, sequence, error.code, error.value, minor);
         }
         debug!(
             "client {} #{} XI1 CloseDevice device={dev}",
@@ -574,6 +598,7 @@ pub(super) fn handle_xi1_set_device_mode(
     body: &[u8],
     byte_order: ClientByteOrder,
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -587,6 +612,12 @@ pub(super) fn handle_xi1_set_device_mode(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg uses `DixSetAttrAccess` (`Xi/setmode.c:102`).
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
+        {
+            return xi1_error(state, client_id, sequence, error.code, error.value, minor);
         }
         if !xi1_device_has_valuators(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);

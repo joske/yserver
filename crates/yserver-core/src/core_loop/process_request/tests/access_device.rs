@@ -657,6 +657,10 @@ fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
     }
 }
 
+fn no_denial_output(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    runs[0].output.clone()
+}
+
 fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     // Mutation: let the invalid ChangeKeyboardControl request reach backend synchronization.
     assert_eq!(
@@ -952,6 +956,420 @@ fn core_controls_and_mappings_use_device_policy() {
         change_keyboard_control, // Mutation: let the dispatcher reject percent=101 before MANAGE.
         bell,         // Mutation: use MANAGE rather than BELL for Bell.
         get_motion_events, // Mutation: use GET_ATTR rather than READ for motion history.
+    ]);
+}
+
+fn xi1_device_body(device: u8) -> Vec<u8> {
+    vec![device, 0, 0, 0]
+}
+
+fn body_motion_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [0_u32.to_le_bytes(), u32::MAX.to_le_bytes(), [4, 0, 0, 0]].concat()
+}
+
+fn body_xi1_device5(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_body(5)
+}
+
+fn body_xi1_device6(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_body(6)
+}
+
+fn body_xi1_device4(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_body(4)
+}
+
+fn body_xi1_device2(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_body(2)
+}
+
+fn body_xi1_keymap(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 8, 1, 0]
+}
+
+fn body_xi1_change_keymap(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 8, 1, 1, 0x41, 0, 0, 0]
+}
+
+fn body_xi1_modifier_mapping(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 0, 0, 0]
+}
+
+fn body_xi1_set_modifier_mapping(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 1, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn body_xi1_set_modifier_mapping_master(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![3, 1, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn body_xi1_set_button_mapping(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![4, 3, 0, 0, 3, 2, 1, 0]
+}
+
+fn body_xi1_set_valuators(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [vec![2, 0, 1, 0], 17_i32.to_le_bytes().to_vec()].concat()
+}
+
+fn body_xi1_set_device_mode(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![6, 1, 0, 0]
+}
+
+fn body_xi1_device_control(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![1, 0, 6, 0]
+}
+
+fn body_xi1_change_device_control(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [
+        vec![1, 0, 6, 0, 1, 0, 12, 0, 0, 1, 0, 0],
+        0_i32.to_le_bytes().to_vec(),
+    ]
+    .concat()
+}
+
+fn body_xi1_change_keyboard_feedback(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = vec![0; 28];
+    body[0] = 1;
+    body[4] = 5;
+    body[14] = 50;
+    body
+}
+
+fn body_xi1_change_pointer_feedback(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = vec![0; 20];
+    body[0] = 1;
+    body[4] = 6;
+    body[5] = 1;
+    body[14..16].copy_from_slice(&5_i16.to_le_bytes());
+    body
+}
+
+fn body_xi1_device_bell_invalid(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![5, 0, 0, 101]
+}
+
+fn setup_device_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture
+        .state
+        .xi1_modifier_map
+        .insert(5, (1, vec![8, 0, 0, 0, 0, 0, 0, 0]));
+    select_xi1_mapping_event(fixture, 5);
+}
+
+fn select_xi1_mapping_event(fixture: &mut NotifyFixture, device: u16) {
+    let event_type = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_MAPPING_NOTIFY_OFFSET;
+    fixture
+        .state
+        .clients
+        .get_mut(&CLIENT.0)
+        .expect("fixture client")
+        .xi1_event_classes
+        .insert((u32::from(device) << 8) | u32::from(event_type));
+}
+
+fn setup_device_button_mapping(fixture: &mut NotifyFixture, device: u16) {
+    select_xi1_mapping_event(fixture, device);
+}
+
+fn setup_key_mapping_change(fixture: &mut NotifyFixture, device: u16) {
+    fixture.state.keymap_overrides.insert(8, vec![0x42]);
+    select_xi1_mapping_event(fixture, device);
+}
+
+fn setup_device_control(fixture: &mut NotifyFixture, device: u16) {
+    setup_physical_pointer(fixture, device);
+    fixture.state.xi1_resolution.insert(6, vec![[5, 0, 0]; 4]);
+}
+
+fn setup_modifier_mapping_change(fixture: &mut NotifyFixture, device: u16) {
+    fixture.state.modifier_mapping_override = Some((1, vec![8, 0, 0, 0, 0, 0, 0, 0]));
+    select_xi1_mapping_event(fixture, device);
+}
+
+fn setup_modifier_mapping_change_master(fixture: &mut NotifyFixture, _device: u16) {
+    setup_modifier_mapping_change(fixture, 3);
+}
+
+fn setup_modifier_mapping_change_xkb(fixture: &mut NotifyFixture, device: u16) {
+    setup_xkb_modifier_mapping(fixture, device);
+    select_xi1_mapping_event(fixture, 5);
+}
+
+fn observe_xi1_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_modifier_mapping(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 26, &body);
+}
+
+fn observe_xi1_button_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 28, &xi1_device_body(4));
+}
+
+fn observe_xi1_key_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_keymap(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 24, &body);
+}
+
+fn observe_xi1_keyboard_feedback(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_device5(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 22, &body);
+}
+
+fn observe_xi1_pointer_feedback(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_device6(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 22, &body);
+}
+
+fn observe_xi1_pointer_control(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_device_control(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 34, &body);
+}
+
+fn observe_xi1_state_device2(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_device2(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 30, &body);
+}
+
+fn observe_xi1_state_device6(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_device6(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 30, &body);
+}
+
+#[test]
+fn xi1_device_state_controls_and_mappings_use_device_policy() {
+    let mut set_device_modifier_mapping = row(
+        "SetDeviceModifierMapping shared map",
+        setup_modifier_mapping_change,
+        xi_opcodes(27),
+        body_xi1_set_modifier_mapping,
+        5,
+        AccessMode::GET_ATTR,
+        observe_xi1_modifier_mapping,
+    );
+    set_device_modifier_mapping.expected_calls = vec![
+        expected_call(5, AccessMode::MANAGE, xi_opcodes(27)),
+        expected_call(3, AccessMode::READ, xi_opcodes(27)),
+        expected_call(3, AccessMode::GET_ATTR, xi_opcodes(27)),
+    ];
+    set_device_modifier_mapping.denial.device_mode = Some((3, AccessMode::GET_ATTR));
+
+    let mut set_device_modifier_mapping_read_denial = row(
+        "SetDeviceModifierMapping busy-test read denial",
+        setup_device_modifier_mapping,
+        xi_opcodes(27),
+        body_xi1_set_modifier_mapping,
+        5,
+        AccessMode::READ,
+        observe_xi1_modifier_mapping,
+    );
+    set_device_modifier_mapping_read_denial.expected_calls = vec![
+        expected_call(5, AccessMode::MANAGE, xi_opcodes(27)),
+        expected_call(3, AccessMode::READ, xi_opcodes(27)),
+    ];
+    set_device_modifier_mapping_read_denial.denial.device_mode = Some((3, AccessMode::READ));
+
+    let mut set_device_modifier_mapping_xkb_denial = row(
+        "SetDeviceModifierMapping shared XKB store",
+        setup_modifier_mapping_change_xkb,
+        xi_opcodes(27),
+        body_xi1_set_modifier_mapping,
+        5,
+        AccessMode::MANAGE,
+        observe_xi1_modifier_mapping,
+    );
+    set_device_modifier_mapping_xkb_denial.expected_calls =
+        vec![expected_call(3, AccessMode::MANAGE, xi_opcodes(27))];
+    set_device_modifier_mapping_xkb_denial.denial.device_mode = Some((3, AccessMode::MANAGE));
+
+    let mut set_device_modifier_mapping_master = row(
+        "SetDeviceModifierMapping on master",
+        setup_modifier_mapping_change_master,
+        xi_opcodes(27),
+        body_xi1_set_modifier_mapping_master,
+        u16::MAX,
+        AccessMode::MANAGE,
+        observe_xi1_modifier_mapping,
+    );
+    set_device_modifier_mapping_master.expected_calls =
+        vec![expected_call(3, AccessMode::MANAGE, xi_opcodes(27))];
+    set_device_modifier_mapping_master.denial.device_mode = Some((u16::MAX, AccessMode::MANAGE));
+    set_device_modifier_mapping_master.expected_denial = Some(no_denial_output);
+
+    device_rows(&[
+        row(
+            "GetDeviceMotionEvents",
+            no_action,
+            xi_opcodes(10),
+            body_motion_events,
+            2,
+            AccessMode::READ,
+            no_action,
+        ), // Mutation: check the wire slave instead of the shared motion store.
+        row(
+            "QueryDeviceState",
+            no_action,
+            xi_opcodes(30),
+            body_xi1_device5,
+            5,
+            AccessMode::READ,
+            no_action,
+        ), // Mutation: use GET_ATTR for the device state read.
+        row(
+            "GetDeviceButtonMapping",
+            no_action,
+            xi_opcodes(28),
+            body_xi1_device4,
+            4,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: check the pointer master instead of concrete button state.
+        row(
+            "SetDeviceButtonMapping",
+            setup_device_button_mapping,
+            xi_opcodes(29),
+            body_xi1_set_button_mapping,
+            4,
+            AccessMode::MANAGE,
+            observe_xi1_button_mapping,
+        ), // Mutation: check MANAGE after the button map write.
+        row(
+            "SetDeviceValuators",
+            no_action,
+            xi_opcodes(33),
+            body_xi1_set_valuators,
+            2,
+            AccessMode::SET_ATTR,
+            observe_xi1_state_device2,
+        ), // Mutation: ask MANAGE rather than SET_ATTR for valuator writes.
+        row(
+            "GetDeviceControl",
+            setup_physical_pointer,
+            xi_opcodes(34),
+            body_xi1_device_control,
+            6,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: use MANAGE rather than GET_ATTR for device controls.
+        row(
+            "ChangeDeviceControl",
+            setup_device_control,
+            xi_opcodes(35),
+            body_xi1_change_device_control,
+            6,
+            AccessMode::MANAGE,
+            observe_xi1_pointer_control,
+        ), // Mutation: check MANAGE after the resolution update.
+        row(
+            "OpenDevice",
+            no_action,
+            xi_opcodes(3),
+            body_xi1_device5,
+            5,
+            AccessMode::USE,
+            no_action,
+        ), // Mutation: omit USE on OpenDevice.
+        row(
+            "CloseDevice",
+            no_action,
+            xi_opcodes(4),
+            body_xi1_device5,
+            5,
+            AccessMode::USE,
+            no_action,
+        ), // Mutation: omit USE on CloseDevice.
+        row(
+            "SetDeviceMode",
+            setup_physical_pointer,
+            xi_opcodes(5),
+            body_xi1_set_device_mode,
+            6,
+            AccessMode::SET_ATTR,
+            observe_xi1_state_device6,
+        ), // Mutation: check after setting the mode.
+        row(
+            "GetDeviceKeyMapping shared map",
+            no_action,
+            xi_opcodes(24),
+            body_xi1_keymap,
+            3,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: authorize the slave keymap request on its wire id 5.
+        row(
+            "ChangeDeviceKeyMapping shared map",
+            setup_key_mapping_change,
+            xi_opcodes(25),
+            body_xi1_change_keymap,
+            3,
+            AccessMode::MANAGE,
+            observe_xi1_key_mapping,
+        ), // Mutation: use the wire slave id instead of keyboard master 3.
+        row(
+            "GetFeedbackControl keyboard",
+            no_action,
+            xi_opcodes(22),
+            body_xi1_device5,
+            3,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: authorize the shared keyboard feedback on slave 5.
+        row(
+            "GetFeedbackControl pointer",
+            setup_physical_pointer,
+            xi_opcodes(22),
+            body_xi1_device6,
+            2,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: authorize pointer feedback on physical slave 6.
+        row(
+            "ChangeFeedbackControl keyboard",
+            no_action,
+            xi_opcodes(23),
+            body_xi1_change_keyboard_feedback,
+            3,
+            AccessMode::MANAGE,
+            observe_xi1_keyboard_feedback,
+        ), // Mutation: check after changing shared keyboard feedback.
+        row(
+            "ChangeFeedbackControl pointer",
+            setup_physical_pointer,
+            xi_opcodes(23),
+            body_xi1_change_pointer_feedback,
+            2,
+            AccessMode::MANAGE,
+            observe_xi1_pointer_feedback,
+        ), // Mutation: check after changing shared pointer feedback.
+        row(
+            "DeviceBell lookup order",
+            no_action,
+            xi_opcodes(32),
+            body_xi1_device_bell_invalid,
+            5,
+            AccessMode::BELL,
+            no_action,
+        ), // Mutation: validate percent before asking BELL at device lookup.
+        row(
+            "GetDeviceModifierMapping per-device",
+            setup_device_modifier_mapping,
+            xi_opcodes(26),
+            body_xi1_modifier_mapping,
+            5,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: always check the wire id, including a per-device map.
+        row(
+            "GetDeviceModifierMapping shared fallback",
+            no_action,
+            xi_opcodes(26),
+            body_xi1_modifier_mapping,
+            3,
+            AccessMode::GET_ATTR,
+            no_action,
+        ), // Mutation: always check the wire id instead of shared keyboard 3.
+        set_device_modifier_mapping, // Mutation: ignore denial from the fallback-map GET_ATTR check.
+        set_device_modifier_mapping_read_denial, // Mutation: ignore denial from the modifier-map busy-test READ.
+        set_device_modifier_mapping_master, // Mutation: request redundant READ/GET_ATTR checks when the target already is master 3.
+        set_device_modifier_mapping_xkb_denial, // Mutation: check the wire device instead of the XKB-owned shared write target.
     ]);
 }
 
