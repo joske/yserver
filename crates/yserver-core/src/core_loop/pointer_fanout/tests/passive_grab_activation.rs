@@ -4242,7 +4242,9 @@ fn xi_async_paired_device_ignores_foreign_target_grab_time() {
         XI_KEYS,
         KEYBOARD_GRAB_TIME,
     );
-    assert_xi_keyboard_grab_success(&mut f.client_b, XI_MASTER_KEYBOARD, ROOT_WINDOW.0);
+    // Focus is already on the grab window and B selects no focus events: Xorg's
+    // DoFocusEvents(root, root, NotifyGrab) reaches no selector of B.
+    assert_xi_grab_success_reply(&mut f.client_b);
     assert!(read_all_capture_available(&mut f.client_a).is_empty());
     assert_eq!(f.state.last_keyboard_grab_time, KEYBOARD_GRAB_TIME);
     assert_eq!(

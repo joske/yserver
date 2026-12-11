@@ -7,8 +7,8 @@ with `--features xit` on lavapipe.
 
 | Selection | Cases | Pass on both | Diverge | Unsupported on yserver | Oracle failure | Did not run |
 |---|---:|---:|---:|---:|---:|---:|
-| [CI filter](../tools/xit/ci-filter) | 27 | 26 | 1 | 0 | 0 | 0 |
-| Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 26 | 1 | 33 | 0 | 0 |
+| [CI filter](../tools/xit/ci-filter) | 27 | 27 | 0 | 0 | 0 | 0 |
+| Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 27 | 0 | 33 | 0 | 0 |
 
 Xorg passed every case in both selections. The exploratory run adds 32
 `BarrierNotify` cases that request `AccelerationProfile` and one
@@ -17,16 +17,18 @@ creates a touch device. Both capabilities are outside the current adapter's scop
 
 ## Known divergences
 
-| Test | yserver result |
-|---|---|
-| `GrabModeTest.PointerSyncKeyboardAsync/1` | Receives XI2 FocusIn where the test expects ButtonPress. |
+None: yserver matches Xorg on every case of both selections. Fixed since the
+first baseline:
 
-The same case diverges in both runs. Fixed since the first baseline:
-`PointerGrabTypeTest.DifferentGrabTypesProhibited/2` and `/6` (a grab of another
-type answers `AlreadyGrabbed`) and `PointerSingleGrabTypeTest.OverwriteGrab/1` (an
-XI1 grab delivers only the event classes it asked for). CI checks the results against
-[`tools/xit/known-divergences`](../tools/xit/known-divergences). Remove a case
-from that list and update this baseline when its fix lands.
+| Test | Fix |
+|---|---|
+| `PointerGrabTypeTest.DifferentGrabTypesProhibited/2` and `/6` | A grab of another type answers `AlreadyGrabbed`. |
+| `PointerSingleGrabTypeTest.OverwriteGrab/1` | An XI1 grab delivers only the event classes it asked for. |
+| `GrabModeTest.PointerSyncKeyboardAsync/1` | Keyboard grab focus events go to window selectors, not to the grab owner. |
+
+CI checks the results against
+[`tools/xit/known-divergences`](../tools/xit/known-divergences). A new divergence
+fails CI; list it there only while its fix is pending.
 
 ## Reproduce the CI selection
 

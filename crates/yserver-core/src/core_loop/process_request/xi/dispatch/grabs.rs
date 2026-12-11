@@ -301,11 +301,10 @@ pub(super) fn handle_xi_grab_device(
             );
             // Master-pointer grabs send their NotifyGrab chain to window
             // selectors (core + XI2), as Xorg does; slave-pointer grabs
-            // send theirs in XI2 form only. Keyboard grabs still
-            // synthesize their XI2 notifications directly to the grab
-            // owner; Xorg's keyboard-grab FocusIn
-            // goes through the selected window path
-            // (`dix/enterleave.c:817`). Without these GTK3 popup state
+            // send theirs in XI2 form only. Master keyboard grabs send
+            // their focus chain to window selectors too
+            // (`dix/enterleave.c:817`); slave keyboards still synthesize
+            // theirs directly to the grab owner. Without these GTK3 popup state
             // machines never engage their hover/click tracking — the
             // menu is visible but items don't highlight or activate
             // on click. Captured in `mate-xorg.xtrace` as the pair
@@ -387,9 +386,24 @@ pub(super) fn handle_xi_grab_device(
                     },
                 );
             };
-            if is_keyboard {
-                // Keyboard grab → focus transitions (Xorg
-                // `ActivateKeyboardGrab` → `DoFocusEvents`). Unchanged.
+            if is_keyboard && is_master {
+                // Xorg `ActivateKeyboardGrab` (`dix/events.c:1749-1763`):
+                // `DoFocusEvents(oldWin, grab window, NotifyGrab)` to window
+                // selectors, core and XI2 alike; oldWin is the replaced
+                // grab's window, else the focus. Re-grabbing the same window
+                // sends nothing.
+                if prev_keyboard_grab_window != Some(ResourceId(grab_window)) {
+                    let from_raw = prev_keyboard_grab_window.map_or(state.core_focus.raw, |w| w.0);
+                    crate::core_loop::process_request::emit_core_focus_transition(
+                        state,
+                        from_raw,
+                        grab_window,
+                        1, // NotifyGrab
+                    );
+                }
+            } else if is_keyboard {
+                // A slave keyboard still synthesizes its focus pair to the
+                // owner; Xorg sends the slave's own DeviceFocusEvents chain.
                 if let Some(prev) = prev_keyboard_grab_window
                     && prev != ResourceId(grab_window)
                 {
@@ -532,10 +546,9 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
     is_master: bool,
 ) {
     // Capture grab_window BEFORE clearing: the `NotifyUngrab` events below
-    // need it. Pointer chains go to window selectors; keyboard grabs
-    // still send theirs directly to the owner. Xorg's
-    // keyboard focus events go through window selections
-    // (`dix/enterleave.c:817`).
+    // need it. Pointer and master keyboard chains go to window selectors
+    // (`dix/enterleave.c:817`); slave keyboards still send theirs directly
+    // to the owner.
     let grab_window_for_event: Option<ResourceId> = if is_keyboard && is_master {
         state
             .active_keyboard_grab
@@ -658,8 +671,18 @@ pub(in crate::core_loop::process_request) fn deactivate_xi2_device_grab(
                     },
                 );
             };
-        if is_keyboard {
-            // Keyboard ungrab → focus restore. Unchanged.
+        if is_keyboard && is_master {
+            // Xorg `DeactivateKeyboardGrab` (`dix/events.c:1804-1814`):
+            // `DoFocusEvents(grab window, focus, NotifyUngrab)` to window
+            // selectors.
+            crate::core_loop::process_request::emit_core_focus_transition(
+                state,
+                grab_window.0,
+                state.core_focus.raw,
+                2, // NotifyUngrab
+            );
+        } else if is_keyboard {
+            // Slave keyboard: still the owner-only FocusOut (see the grab).
             emit_xi_crossing(state, 10, grab_window, 3); // XI_FocusOut
         } else {
             // Pointer ungrab → Xorg `DeactivatePointerGrab` →
