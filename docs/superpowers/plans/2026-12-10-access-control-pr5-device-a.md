@@ -4,7 +4,7 @@
 
 **Goal:** The device hook exists and is asked, with Xorg's mode, by every core, XI1, XI2 and XTEST request that reads, changes, selects, focuses or warps an input device, except grabs, barriers and hierarchy (plan 1b).
 
-**Architecture:** `AccessPolicy` gains `device`; `ServerState::check_device` mirrors `check_resource` (no policy → `Allow` without a call; `SERVER_OWNER` → `Allow`). Each handler asks it for the **effective device** (spec **Device.** first bullet) after its existing validation and before any read, mutation, backend call or reply; a denial is the policy's `DenyError` except at the sites the spec's denial table names. With no policy installed nothing new runs: no lookup, scan, allocation or redaction.
+**Architecture:** `AccessPolicy` gains `device`; `ServerState::check_device` mirrors `check_resource` (no policy → `Allow` without a call; `SERVER_OWNER` → `Allow`). Each handler asks it for the **effective device** (spec **Device.** first bullet) at the point Global Constraints §Order names, before any read, mutation, backend call or reply; a denial is the policy's `DenyError` except at the sites the spec's denial table names. With no policy installed nothing new runs: no lookup, scan, allocation or redaction.
 
 **Tech Stack:** Rust, `yserver-core`; tests in `core_loop/process_request/tests/`.
 
@@ -13,51 +13,52 @@
 ## Global Constraints
 
 - **Effective device.** Core requests check the master they act on: pointer `2` (`DEVICEID_MASTER_POINTER`), keyboard `3` (`DEVICEID_MASTER_KEYBOARD`). A request that ignores its wire id checks the master it acts on. A request that reads or writes a store shared by a master and its slaves checks the master that owns it: keyboard `3` for the keymap and keyboard feedback/controls, pointer `2` for pointer feedback/controls and motion history. A request that selects per-device state checks that concrete device. Never check a wire id the server ignores. This is a yserver rule; never describe it as Xorg behaviour.
-- **One check per effective device per request.** Where Xorg asks twice about the same device (core `WarpPointer` per attached device, `ChangeKeyboardMapping`'s slave pass, the XI focus lookup and its final focus step, the repeated `XISelectEvents` lookup), yserver asks once.
-- **Order.** Existing validation (length, `BadDevice`, `BadMatch`/class, `BadValue`, existing resource and window checks) keeps its order and precedence; the device check comes after the device id is validated and before the first effect (state read for the reply, mutation, backend call, notification). Where Xorg's device check precedes a window check of the same request, keep yserver's existing order and say so in the report.
+- **One check per effective device and purpose.** Where Xorg asks again for the same purpose on the same device (core `WarpPointer` per attached device, `ChangeKeyboardMapping`'s slave pass, the XI focus lookup and its final focus step, the repeated `XISelectEvents` lookup), yserver asks once. Checks for different purposes on the same device stay separate: `XIQueryDevice` `GET_ATTR` and `READ`; `SendExtensionEvent` `WRITE` and `USE`; `SetDeviceModifierMapping` `MANAGE` and the busy-test reads.
+- **Order.** Length and `BadDevice` (unknown id) always come first. Then the check sits where Xorg's hook sits relative to the request's remaining validation, cited at the site: at the device lookup when Xorg checks there (`DeviceBell` before percent and feedback validation, `Xi/devbell.c:100`; XI focus setters before their window checks, `Xi/xisetdevfocus.c:78`; device properties before format/mode/value validation, `Xi/xiproperty.c`); after yserver's existing class/`BadMatch` validation where Xorg's hook is later. In every case it comes before the first effect: a state read for the reply, a mutation, an atom intern, a subscription change, a backend call, a pending config request, a notification. Validation that itself reads device state (the modifier-map busy test) is preceded by the checks that authorize those reads (Task 2).
 - **Denial outcomes** (spec table): whole request → the policy's `DenyError`, code and value as returned, never rewritten to `BadDevice`/`BadClass` and never turned into a mapping or grab status. Exceptions: `QueryKeymap` and core `QueryPointer` redact only when the error is `BadAccess` (zeroed bitmap; child, coordinates and mask cleared, root and same-screen kept), any other error is returned; `GetModifierMapping` → an empty map; the final focus change of core `SetInputFocus` → `Success`, focus unchanged; XI focus setters ask at their lookup and return the error; wildcard `XIQueryDevice`, `ListInputDevices`, `XIGetSelectedEvents` omit denied devices; `XIQueryDevice` `READ` denial keeps class metadata, clears held buttons, sets each valuator to its advertised minimum.
 - **Modes.** Add to `AccessMode`, continuing the existing bit sequence: `GRAB`, `FREEZE`, `FORCE`, `GET_FOCUS`, `SET_FOCUS`, `BELL` (plan 1b uses the first three). Request context: `RequestOpcodes::for_request` of the request being run.
 - **No-policy parity:** with no policy, every reply, error, event, frame order and backend call is byte-identical to today; nothing in this plan allocates, scans or looks up on that path (`state.policies_installed()` gate around any per-device loop or redaction).
-- **Xorg citation:** each site's doc comment cites Xorg 21.1.24 `file:line` from the survey (XLibre only where Xorg has no site, e.g. `QueryDeviceState`). Out of scope: grabs, ungrab, allow-events, barriers, hierarchy, XKB, client checks, `XISetClientPointer` device stages (spec: stays out).
+- **Device ids in tests:** masters 2 (pointer) and 3 (keyboard); XTEST slaves **4 = pointer, 5 = keyboard**; physical pointer 6. Keyboard rows use 5, pointer rows 4 or 6 (or 2 where the handler rejects 4, e.g. `SetDeviceValuators`).
+- **Xorg citation:** each site's doc comment cites Xorg 21.1.24 `file:line` from the survey for the mode (`QueryDeviceState`: Xorg `Xi/queryst.c:90` `DixReadAccess`; XLibre `Xext/xinput/queryst.c:75` only for the safe denial outcome). Out of scope: grabs, ungrab, allow-events, barriers, hierarchy, XKB, client checks, `XISetClientPointer` device stages (spec: stays out).
 - **Tests (test-size rule).** Each task has a decision → check table; each check is one table-driven transcript through the dispatcher (`NotifyFixture::request`, `tests/access_input_support.rs::request`/`send_with_reply`), comparing no policy, allow-all and the scripted denial; literals only where that comparison cannot catch the mutation, with a comment naming it. Test lines ≤ 3× the task's production lines, including fixture changes; over budget → reduce before review. Reuse `RecordingExtensionPolicy` (`tests/extensions.rs`) and `access_input_support.rs`; no new parser or fixture where one exists. A reviewer may add a check only by naming a mutation no current check catches.
-- Reuse first; no new `YSERVER_*` env vars. Commits signed (`-S`) with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and the implementer's `Implemented-By:` line; no URLs. Gate per task: `cargo +nightly fmt --all`, `cargo build --bin yserver` alone, `cargo clippy --all-targets -- -D warnings`, `cargo test -p yserver-core --lib`. Task 4 adds the full workspace `--features xdmcp` suite, the lavapipe `-- --ignored` suite, `-p yserver --test render_acceptance -- --ignored`, FreeBSD clippy and `just man`.
+- Reuse first; no new `YSERVER_*` env vars. Commits signed (`-S`) with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and the implementer's `Implemented-By:` line; no URLs. Gate per task: `cargo +nightly fmt --all`, `cargo build --bin yserver` alone, `cargo clippy --all-targets -- -D warnings`, `cargo test -p yserver-core --lib`. Task 5 adds the full workspace `--features xdmcp` suite, the lavapipe `-- --ignored` suite, `-p yserver --test render_acceptance -- --ignored`, FreeBSD clippy and `just man`.
 
 ## Review Focus
 
-1. A slave id that authorizes an operation on a shared master store (XI1 `GetDeviceKeyMapping`/`ChangeDeviceKeyMapping` on slave 4 with keyboard 3 denied) → denied.
+1. A slave id that authorizes an operation on a shared master store (XI1 `GetDeviceKeyMapping`/`ChangeDeviceKeyMapping` on slave 5 with keyboard 3 denied) → denied.
 2. A device check placed after the reply's state was read or after a mutation/notification (any setter: the denied run must leave readback and notification streams equal to before).
 3. The `BadAccess`-only redaction applied to every error (a `BadValue` denial on `QueryKeymap` must come back as the error).
-4. A wildcard query that errors instead of omitting, or a concrete query that omits instead of erroring (`XIQueryDevice` with id 0 vs id 4).
+4. A wildcard query that errors instead of omitting, or a concrete query that omits instead of erroring (`XIQueryDevice` with id 0 vs id 5).
 5. A no-policy path that now allocates or scans (the per-device omission and redaction loops are behind `policies_installed()`).
 
 ---
 
 ### Task 1: device hook and the eight device-property requests
 
-**Files:** Modify `crates/yserver-core/src/access.rs` (modes, `device` hook), `crates/yserver-core/src/server.rs` (`check_device`), `core_loop/process_request/xi/dispatch/props.rs`, `core_loop/process_request/tests/extensions.rs` (record the device hook). Create `core_loop/process_request/tests/access_device.rs` (registered in `tests/mod.rs`), shared by all tasks of plans 1a/1b.
+**Files:** Modify `crates/yserver-core/src/access.rs` (modes, `device` hook), `crates/yserver-core/src/server.rs` (`check_device`), `core_loop/process_request/xi/dispatch/props.rs`, `core_loop/process_request/tests/extensions.rs` (record the device hook) and every existing `RecordedExtensionCheck` literal the new field breaks (e.g. `tests/access_input_support.rs:1908`). Create `core_loop/process_request/tests/access_device.rs` (registered in `tests/mod.rs`), shared by all tasks of plans 1a/1b.
 
 **Interfaces:**
-- Produces: `AccessMode::{GRAB, FREEZE, FORCE, GET_FOCUS, SET_FOCUS, BELL}`; `AccessPolicy::device(&self, ctx: &AccessContext<'_>, client: ClientId, device: u16, mode: AccessMode) -> Decision` (default `Allow`); `ServerState::check_device(&self, client: ClientId, device: u16, mode: AccessMode, request: Option<RequestOpcodes>) -> Decision` (`pub(crate)`, same shortcuts as `check_resource`); `ExtensionHook::Device` and `RecordedExtensionCheck.device: Option<u16>` in the test recorder; in `access_device.rs` a row runner `device_rows(rows: &[DeviceRow])` that, per row, runs the row's requests under no policy, allow-all and the row's denial script, and asserts (a) no-policy bytes == allow-all bytes, (b) the recorded device calls equal the row's expected `(client, device, mode, request)` list, (c) the denied run's reply/error bytes and the row's readback equal the row's expectation. Later tasks add rows only.
+- Produces: `AccessMode::{GRAB, FREEZE, FORCE, GET_FOCUS, SET_FOCUS, BELL}`; `AccessPolicy::device(&self, ctx: &AccessContext<'_>, client: ClientId, device: u16, mode: AccessMode) -> Decision` (default `Allow`); `ServerState::check_device(&self, client: ClientId, device: u16, mode: AccessMode, request: Option<RequestOpcodes>) -> Decision` (`pub(crate)`, same shortcuts as `check_resource`); `ExtensionHook::Device` and `RecordedExtensionCheck.device: Option<u16>` in the test recorder; in `access_device.rs` a row runner `device_rows(rows: &[DeviceRow])` that, per row, builds a fresh fixture three times (no policy, allow-all, the row's denial script), runs the row's `setup`, then its requests, then its `observe`, and asserts (a) no-policy output == allow-all output, (b) the recorded device calls (allow-all and denied runs) equal the row's expected `(client, device, mode, request)` lists, (c) the denied run's output equals the row's expectation (by default: the no-policy run with the request's reply replaced by the expected error and every effect absent). `DeviceRow` carries: `setup` (seed state: held keys, a modifier map, selections, pointer position, a `RecordingBackend` configuration), `requests`, the denial script, `observe` (readback requests run with no policy plus the backend call log, `warped_to` and the client's event stream, concatenated into the compared output) and the expectations. A request answered by `PendingXiConfig` is routed through the existing config router (`tests/mod.rs:668` `route_t3_config_request`) in the allowed runs; in the denied run the runner asserts no pending request was produced. Later tasks add rows and, where a row needs it, a `setup`/`observe` helper; they do not change the runner.
+
+The no-policy path is not a test row: with no policy `first_denial` returns before any call, so a zero-call assertion catches nothing. Instead `check_device` returns `Allow` as its first statement when `!policies_installed()`, and every per-device loop, scan, lookup or redaction a task adds sits behind `policies_installed()`; reviewers check this by reading the fast path (Review Focus 5).
 
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Hook asked with request context, skipped with no policy | `device_rows` (a)+(b) on every row | `check_device` not gated by `policies_installed()` is invisible to bytes; pin it by the no-policy run recording zero calls |
-| List / get / change / delete modes (XI1 minors 36–39, XI2 56–59) | one row per request on slave 4 and master 3: `LIST_PROP`, `GET_PROP`, `SET_PROP`, `SET_PROP` | delete asking `GET_PROP`; list asking `GET_PROP` |
+| Hook asked with request context | `device_rows` (b) on every row | request context missing or wrong |
+| List / get / change / delete modes (XI1 minors 36–39, XI2 56–59) | one row per request on slave 5 and master 3: `LIST_PROP`, `GET_PROP`, `SET_PROP`, `SET_PROP` | delete asking `GET_PROP`; list asking `GET_PROP` |
 | Read with delete asks `SET_PROP` alone (`Xi/xiproperty.c:956`) | XI1 and XI2 `GetProperty` with `delete=1` | asking `GET_PROP \| SET_PROP` |
-| Denied before data, backend configuration or notification | deny the `ChangeProperty` row on a device property that drives backend configuration (the `xi_config.rs` accel property): error bytes, backend call list and property readback unchanged, no `DevicePropertyNotify` | check after the backend call |
-| `BadDevice` precedence | row with an unknown id: `BadDevice`, zero device calls | check before validation |
+| Denied before data, backend configuration or notification | deny `ChangeProperty` of the `xi_config.rs` accel property on a physical pointer: error bytes; no pending config request; backend call list, property readback and event stream unchanged | check after the config lane was entered |
+| `BadDevice` precedence | row with an unknown id: `BadDevice`, zero device calls | check before the id lookup |
 
-- [ ] **Step 1 (RED):** the hook, recorder field and runner, then the rows above. Budget: production ≈ 95–155 lines, tests ≤ 3×.
+- [ ] **Step 1 (RED):** the hook, recorder field and runner, then the rows above. Budget: production ≈ 95–155 lines; tests (runner included) ≤ 3× the actual production lines.
 - [ ] **Step 2:** implement the modes, hook, `check_device` and the eight property sites, each citing `Xi/xiproperty.c:862,899,929,956` (XI1) and `:1103,1140,1171,1198` (XI2).
 - [ ] **Step 3:** GREEN; per-task gate. Commit `feat(access): device hook and XI device-property checks`.
 
-### Task 2: core and XI1 controls, mappings, device state and modes
+### Task 2: core controls and mappings, and the shared modifier-map helper
 
-**Files:** Modify `core_loop/process_request/input_ctl.rs`, `misc.rs` (`GetMotionEvents`), `xi/dispatch/control.rs`, `xi/dispatch/devices.rs` (Open/Close/SetDeviceMode). Rows in `tests/access_device.rs`.
+**Files:** Modify `core_loop/process_request/input_ctl.rs` (core handlers and the shared modifier-map helper at `:580`, also used by XI1 `SetDeviceModifierMapping`), `misc.rs` (`GetMotionEvents`), `backend/trait_def.rs` (doc line only, below), `backend/recording.rs` (a switch that gives the recording backend an XKB keymap, so a dispatcher row reaches the shared-write branch). Rows in `tests/access_device.rs`.
 
-**Interfaces:** Consumes Task 1's `check_device` and `device_rows`.
-
-Sites (device = effective device; survey §"Core pointer, keyboard and controls" and §"XI1 discovery, device state and selection"):
+**Interfaces:** Consumes Task 1's `check_device` and `device_rows`. Produces the modifier-map helper's checks, which Task 3's `SetDeviceModifierMapping` row exercises.
 
 | Request | Device | Mode |
 |---|---|---|
@@ -69,71 +70,100 @@ Sites (device = effective device; survey §"Core pointer, keyboard and controls"
 | `SetModifierMapping`, `ChangeKeyboardMapping`, `ChangeKeyboardControl` | 3 | `MANAGE`, once |
 | `Bell` | 3 | `BELL` |
 | `GetMotionEvents` | 2 | `READ` |
-| XI1 `GetDeviceMotionEvents` | 2 (shared motion history) | `READ` |
-| XI1 `QueryDeviceState`, `Get/SetDeviceButtonMapping`, `SetDeviceValuators`, `Get/ChangeDeviceControl`, `OpenDevice`, `CloseDevice`, `SetDeviceMode`, `DeviceBell` | the concrete device | `READ`; `GET_ATTR`/`MANAGE`; `SET_ATTR`; `GET_ATTR`/`MANAGE`; `USE`; `USE`; `SET_ATTR`; `BELL` |
-| XI1 `GetDeviceKeyMapping`, `ChangeDeviceKeyMapping` | 3 (shared keymap) | `GET_ATTR`, `MANAGE` |
-| XI1 `GetFeedbackControl`, `ChangeFeedbackControl` | the master owning each feedback store the request reads or writes (3 keyboard, 2 pointer), once per master | `GET_ATTR`, `MANAGE` |
-| XI1 `GetDeviceModifierMapping` | the device whose map it returns: the concrete id when its per-device map exists, else 3 | `GET_ATTR` |
-| XI1 `SetDeviceModifierMapping` | `MANAGE` on the device it writes (concrete id on the nested per-device fallback, else 3); when that device is not 3 and the busy test reads keyboard 3, also `READ` on 3, and `GET_ATTR` on 3 when it consults the shared map | as listed |
 
-Ruling for the implementer: where the handler's existing class/`BadMatch` validation runs before the state read, the check goes after it; `DeviceBell`'s existing `BadValue` stays where it is relative to the check as Xorg orders `devbell.c:100`.
+**Modifier-map write target, decided before any write.** Today the helper learns whether the backend owns the map from `backend.set_modifier_mapping`'s return, after the KMS keymap has already changed. With a policy installed, the helper decides the target first, without side effects: the backend owns the shared map iff `backend.keymap_auto_repeats().is_some()`. Both methods are implemented only by a backend with an XKB keymap (KMS); add one doc line to `set_modifier_mapping` in `trait_def.rs` saying the two must stay paired. Target = keyboard 3 when the backend owns the map; otherwise the per-device map of the XI device (`xi1_modifier_map`), or keyboard 3 for the core request (`modifier_mapping_override`). The predicate runs only behind `policies_installed()`.
+
+**Modifier-map order** (Xorg `dix/inpututils.c:263` `change_modmap`: duplicate keycodes → `BadValue`, then `check_modmap_change` `:137` asks `DixManageAccess` before its range and held-key tests). (1) The duplicate-keycode test. (2) `MANAGE` on the target. (3) When the target is not keyboard 3: `READ` on 3 (the busy test reads 3's held keys), and `GET_ATTR` on 3 when the busy test consults the shared map (no per-device map for that device yet). (4) The existing range/held-key loop, unchanged, then the write.
 
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Every row's device and mode | one row per table line, slave 4 / master 3 / pointer 2 as listed; expected call list | checking the wire slave id for a shared store |
-| Setters deny before effect | each setter row's denial: readback request bytes, MappingNotify/XKB streams and backend calls unchanged | gate after the map mutation |
-| `QueryKeymap` BadAccess-only redaction; `GetModifierMapping` empty | two denial scripts on `QueryKeymap` (`BadAccess` → zeroed reply; `BadValue` → error); one on `GetModifierMapping` (empty map, `Success`) | redacting every error; erroring on GetModifierMapping |
-| `SetDeviceModifierMapping` extra reads | nested-fallback row on slave 4: calls `MANAGE 4`, `READ 3`; KMS row on 3: one `MANAGE 3` | asking the extra reads on keyboard 3 itself |
-| One check per effective device | `ChangeKeyboardMapping` and `GetFeedbackControl` on a two-feedback device: calls listed once per master | a per-slave or per-feedback repeat |
+| Every row's device and mode | one row per table line; expected call list | wrong master or mode |
+| Setters deny before effect | each setter row's denial: readback, MappingNotify/XKB event streams and backend calls unchanged | gate after the map mutation |
+| `QueryKeymap` BadAccess-only redaction; `GetModifierMapping` empty | `setup` seeds held keys and a nonempty modifier map; `QueryKeymap` under `BadAccess` (zeroed reply) and `BadValue` (error); `GetModifierMapping` denial (empty map, `Success`) | always redacting; redacting every error; ignoring the denial |
+| Shared-write target checked before the write | core `SetModifierMapping` with the recording backend's XKB switch on: denial leaves the backend call log without `set_modifier_mapping` and no MappingNotify | MANAGE asked after `set_modifier_mapping` returned |
+| One check per effective device | `ChangeKeyboardMapping` row: `MANAGE 3` once in its call list | a per-slave repeat |
 
-- [ ] **Step 1 (RED):** rows. Budget: production ≈ 95–170 lines, tests ≤ 3×.
+- [ ] **Step 1 (RED):** rows. Budget: production ≈ 70–120 lines; tests ≤ 3× actual production, fixture switch included.
 - [ ] **Step 2:** implement the sites with their Xorg citations (survey).
-- [ ] **Step 3:** GREEN; gate. Commit `feat(access): device checks on controls, mappings and XI1 device state`.
+- [ ] **Step 3:** GREEN; gate. Commit `feat(access): device checks on core controls and mappings`.
 
-### Task 3: discovery, selection, XI1 send and XTEST
+### Task 3: XI1 device state, controls and per-device mappings
 
-**Files:** Modify `xi/dispatch/devices.rs` (`XIQueryDevice`, `ListInputDevices`), `xinput/query.rs` callers only as needed for redaction, `xi/dispatch/events.rs` (`XISelectEvents`, `XIGetSelectedEvents`, `SelectExtensionEvent`, `ChangeDeviceDontPropagateList`, `SendExtensionEvent`), `process_request/xtest.rs`. Rows in `tests/access_device.rs`.
+**Files:** Modify `xi/dispatch/control.rs`, `xi/dispatch/devices.rs` (Open/Close/SetDeviceMode), `xi/dispatch/mod.rs` (`access_request` context, if the XI router does not pass it yet). Rows in `tests/access_device.rs`.
+
+**Interfaces:** Consumes Task 1's `check_device`/`device_rows` and Task 2's modifier-map helper and recording-backend switch.
+
+| Request | Device | Mode |
+|---|---|---|
+| `GetDeviceMotionEvents` | 2 (shared motion history) | `READ` |
+| `QueryDeviceState`, `Get/SetDeviceButtonMapping`, `SetDeviceValuators`, `Get/ChangeDeviceControl`, `OpenDevice`, `CloseDevice`, `SetDeviceMode`, `DeviceBell` | the concrete device | `READ`; `GET_ATTR`/`MANAGE`; `SET_ATTR`; `GET_ATTR`/`MANAGE`; `USE`; `USE`; `SET_ATTR`; `BELL` |
+| `GetDeviceKeyMapping`, `ChangeDeviceKeyMapping` | 3 (shared keymap) | `GET_ATTR`, `MANAGE` |
+| `GetFeedbackControl`, `ChangeFeedbackControl` | the master owning the feedback store the request reads or writes: 3 for a keyboard device, 2 for a pointer device | `GET_ATTR`, `MANAGE` |
+| `GetDeviceModifierMapping` | the device whose map it returns: the concrete id when its per-device map exists, else 3 | `GET_ATTR` |
+| `SetDeviceModifierMapping` | Task 2's helper | as Task 2 orders |
+
+| Decision | The one check | Mutation it must catch |
+|---|---|---|
+| Every row's device and mode | one row per table line: keyboard rows on slave 5, pointer rows on 4 or 6, `SetDeviceValuators` on 2 (the handler rejects 4 before any change); `GetFeedbackControl` and `ChangeFeedbackControl` one keyboard row (5 → 3) and one pointer row (6 → 2) | checking the wire slave id for a shared store |
+| Setters deny before effect | each setter's denial: readback, event streams and backend calls unchanged | gate after the mutation |
+| `DeviceBell` checks at lookup | denial with an invalid percent: the policy's error, not `BadValue` (`Xi/devbell.c:100`) | check moved after the percent test |
+| `GetDeviceModifierMapping` target | `setup` seeds a per-device map for 5: call `GET_ATTR 5`; unseeded: `GET_ATTR 3` | always checking the wire id |
+| `SetDeviceModifierMapping` targets | on 5 with the recording backend's XKB switch off and no per-device map: calls `MANAGE 5, READ 3, GET_ATTR 3`; with a per-device map seeded for 5: `MANAGE 5, READ 3`; with the switch on: `MANAGE 3` alone | extra reads asked on 3 itself; the shared-map read never asked |
+
+- [ ] **Step 1 (RED):** rows. Budget: production ≈ 60–110 lines; tests ≤ 3× actual production.
+- [ ] **Step 2:** implement the sites with their Xorg citations (survey).
+- [ ] **Step 3:** GREEN; gate. Commit `feat(access): device checks on XI1 device state, controls and mappings`.
+
+### Task 4: discovery, selection, XI1 send and XTEST
+
+**Files:** Modify `xi/dispatch/devices.rs` (`XIQueryDevice`, `ListInputDevices`), `xinput/query.rs` (`encode_reply` takes the per-device redaction decision; the `DeviceChanged` path passes "no redaction"), `xi/dispatch/events.rs` (`XISelectEvents`, `XIGetSelectedEvents`, `SelectExtensionEvent`, `ChangeDeviceDontPropagateList`, `SendExtensionEvent`), `process_request/xtest.rs`. Rows in `tests/access_device.rs`.
 
 **Interfaces:** Consumes Task 1.
 
+**XIQueryDevice order** (Xorg `Xi/xiquerydevice.c:83,181,578`): the concrete query checks `GET_ATTR` at its lookup and errors, before any atom is interned or any device state read. The wildcard query first decides `GET_ATTR` for every device the selector lists (0 = all, 1 = masters only, `xinput/registry.rs:302`), in listing order, then runs the `READ` pass over the devices it kept. A `READ` denial reaches `encode_reply` as that device's redaction flag. The encoder substitutes each slave's live button and scroll values for the common class data, so post-processing its output cannot redact. Redaction keeps the class metadata, clears held buttons and sets each valuator to its advertised minimum.
+
+**SelectExtensionEvent preflight.** Today the handler installs the `DevicePresence` selection before the loop that validates ordinary classes. With a policy installed, a preflight runs first. It walks the ordinary classes in request order and asks `USE` once for each distinct device of a valid class. It stops at the first invalid class, leaving the existing path to install presence and return `BadClass` as it does today. A denial returns before anything is installed. `ChangeDeviceDontPropagateList` asks the same preflight before changing the suppression list.
+
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Concrete `XIQueryDevice` `GET_ATTR` → error; wildcard 0/1 and `ListInputDevices` omit (`GET_ATTR`) in today's order | one row: deny device 4; query 4 → error; query 0, 1 and `ListInputDevices` → replies equal no-policy minus device 4's record, counts adjusted | omitting on the concrete query; erroring on the wildcard |
-| `READ` redaction keeps metadata, clears held buttons, valuator = advertised minimum (`Xi/xiquerydevice.c:282,376,578`) | row with a held button and a nonzero valuator on a pointer whose axis minimum is nonzero: allow `GET_ATTR`, deny `READ`; literal expected classes (comment: no-policy comparison cannot catch minimum vs zero) | redacting to zero; replacing `READ` with `GET_ATTR` |
-| `XISelectEvents` `USE` preflight on every concrete id, before any mask change; wildcard masks stored unchecked | one request with masks for 4 and 5, deny 5: error, `XIGetSelectedEvents` readback unchanged, calls `USE 4, USE 5`; a 0/1 mask row asks nothing | committing 4's mask before 5's denial |
-| `XIGetSelectedEvents` asks nothing for 0–2, omits denied ids above 2 | selections on 1, 2 and 4, deny 4: reply has 1 and 2 only; calls `GET_ATTR 4` only | checking id 2 |
-| `SelectExtensionEvent`, `ChangeDeviceDontPropagateList`: `USE` once per distinct class device before any change | classes for 4 (twice) and 5, deny 5: error, selection unchanged, calls `USE 4, USE 5` | per-class repeat; change before denial |
-| `SendExtensionEvent`: `WRITE` on the request device, `USE` per distinct class device, all before sending; existing Send check unchanged | deny `WRITE`: error, no frame to the target, no Send call | send-then-check |
+| Concrete `GET_ATTR` errors; wildcards and `ListInputDevices` omit | deny 5: query 5 → error; query 0 and `ListInputDevices` → replies equal no-policy minus device 5's record, counts adjusted; deny 3: query 1 → masters reply without 3 | omitting on the concrete query; erroring on the wildcard; the selector-1 omission path |
+| All `GET_ATTR` before any `READ` | query 0 allow-all: the recorded call list is every `GET_ATTR` in listing order, then the `READ`s | interleaving per device |
+| `READ` redaction (`Xi/xiquerydevice.c:282,376,578`) | `setup`: a held button and a nonzero valuator on a pointer whose axis minimum is nonzero; allow `GET_ATTR`, deny `READ`; literal expected classes (comment: no-policy comparison cannot catch minimum vs zero) | redacting to zero; redacting after the encoder's slave substitution; replacing `READ` with `GET_ATTR` |
+| `XISelectEvents` `USE` preflight on every concrete id, before any mask change; wildcard masks unchecked | masks for 4 and 5, deny 5: error, `XIGetSelectedEvents` readback unchanged, calls `USE 4, USE 5`; a 0/1 mask row asks nothing | committing 4's mask before 5's denial |
+| `XIGetSelectedEvents` asks nothing for 0–2, omits denied ids above 2 | selections on 1, 2 and 4, deny 4: reply has 1 and 2 only; calls `GET_ATTR 4` only, in reply order | checking id 2 |
+| `SelectExtensionEvent` preflight before presence | classes for `DevicePresence`, 4 (twice) and 5, deny 5: error; selection readback unchanged (no presence entry); calls `USE 4, USE 5` | check inside the existing loop after the presence write; per-class repeat |
+| `ChangeDeviceDontPropagateList` preflight | same classes, deny 5: error; `GetDeviceDontPropagateList` readback unchanged | partial suppression change |
+| `SendExtensionEvent`: `WRITE` on the request device, `USE` per distinct class device, before sending; existing Send check unchanged | allow `WRITE`, deny `USE`: error, no frame to the target, no Send call | `USE` asked but its result ignored; send-then-check |
 | XTEST: XI `FakeInput` asks `WRITE` on its masked device id before injection; core form asks no device hook | XI form denied: error, no injected input observed; core form: zero device calls | checking the core form; checking after injection |
 
-- [ ] **Step 1 (RED):** rows. Budget: production ≈ 95–170 lines, tests ≤ 3×.
-- [ ] **Step 2:** implement; omission and redaction only behind `policies_installed()`; the redaction happens in the request handler, not in the shared class encoder (DeviceChanged reuses it).
+- [ ] **Step 1 (RED):** rows. Budget: production ≈ 95–170 lines; tests ≤ 3× actual production.
+- [ ] **Step 2:** implement; omission, preflights and redaction only behind `policies_installed()`.
 - [ ] **Step 3:** GREEN; gate. Commit `feat(access): device checks on discovery, selection, XI1 send and XTEST`.
 
-### Task 4: focus, pointer query/warp, cursor; plan closure
+### Task 5: focus, pointer query/warp, cursor; plan closure
 
-**Files:** Modify `process_request/focus_pointer.rs`, `xi/mod.rs` (XI focus routing), `xi/dispatch/focus.rs`; `docs/status.md`. Rows in `tests/access_device.rs`.
+**Files:** Modify `process_request/focus_pointer.rs`, `xi/mod.rs` (XI focus routing), `xi/dispatch/focus.rs`, `backend/recording.rs` (a settable pointer position and button mask for `query_pointer`, which returns `(0, 0)` today); `docs/status.md`. Rows in `tests/access_device.rs`.
 
 | Request | Device | Mode, outcome |
 |---|---|---|
 | core `QueryPointer` | 2 | `READ`; BadAccess → redacted reply (child, coordinates, mask cleared; root, same-screen kept); other errors returned |
 | `XIQueryPointer`, `XIChangeCursor` | 2 (wire id ignored) | `READ`, `SET_ATTR`; error |
-| core `WarpPointer` | 2, once | `WRITE`; error before warp |
-| `XIWarpPointer` | 2 (only id it accepts, after its existing validation) | `WRITE`; error |
+| core `WarpPointer` | 2, once, before the window lookups and the source-visibility return (Xorg `dix/events.c:3714`) | `WRITE`; error |
+| `XIWarpPointer` | 2 (the only id it accepts, after its id validation) | `WRITE`; error |
 | `GetInputFocus` / XI1 `GetDeviceFocus` / `XIGetFocus` | 3 / concrete / concrete | `GET_FOCUS`; error |
-| core `SetInputFocus` | 3 | `SET_FOCUS` at the final change, after window/revert validation and before timestamp handling; denial → `Success`, focus unchanged |
+| core `SetInputFocus` | 3 | `SET_FOCUS` in `handle_set_input_focus`, after window/revert validation, before it calls `apply_core_input_focus`; denial → `Success`, focus unchanged. Not inside `apply_core_input_focus`: `XISetFocus` on 3 and the rootless seat call it too |
 | XI1 `SetDeviceFocus`, `XISetFocus` | the concrete device, once at the lookup | `SET_FOCUS`; error |
 
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Core `QueryPointer` redaction BadAccess-only | pointer at nonzero coordinates over a child: `BadAccess` denial → literal redacted reply (comment: comparison cannot pin which fields survive); `BadValue` denial → error | clearing root/same-screen; redacting every error |
+| Core `QueryPointer` redaction BadAccess-only | `setup`: backend pointer at nonzero coordinates over a child, nonzero mask; `BadAccess` denial → literal redacted reply (comment: comparison cannot pin which fields survive); `BadValue` denial → error | clearing root/same-screen; redacting every error |
 | Ignored wire id → master 2 | `XIQueryPointer` and `XIChangeCursor` with device 4, deny 2: error; allow 2 deny 4: success | checking the wire id |
-| Warp checked once, before the warp | deny: pointer position readback unchanged; calls `WRITE 2` once | per-device repeat; warp-then-check |
-| Core set-focus silent success vs XI error | existing focus on window A, set to B: core denial → `Success`, `GetInputFocus` (no policy) returns A, no FocusIn/Out; `XISetFocus` denial → error | erroring on core; succeeding on XI |
+| Warp checked once, before the warp | core `WarpPointer` and `XIWarpPointer` denied: `observe` shows `warped_to` unchanged; calls `WRITE 2` once each | per-device repeat; warp-then-check |
+| Core set-focus silent success vs XI error | focus on window A, set to B: core denial → `Success`, `GetInputFocus` (no policy) returns A, no FocusIn/Out; `XISetFocus` and XI1 `SetDeviceFocus` denial → error, focus A | erroring on core; succeeding on XI; XI1 setter unchecked |
 | Getters | one row per getter | asking `GET_ATTR` instead of `GET_FOCUS` |
 
-- [ ] **Step 1 (RED):** rows. Budget: production ≈ 75–125 lines, tests ≤ 3×.
+- [ ] **Step 1 (RED):** rows. Budget: production ≈ 75–125 lines; tests ≤ 3× actual production, recording-backend change included.
 - [ ] **Step 2:** implement with citations.
-- [ ] **Step 3:** sweep: list every handler in `input_ctl.rs`, `focus_pointer.rs`, `xi/dispatch/{control,devices,events,focus,props}.rs`, `xtest.rs` that reads or changes a device and is not checked by plan 1a; each must be a plan-1b/plan-2/plan-3 site or named non-goal. Put the list in the report.
+- [ ] **Step 3:** sweep: list every handler in `input_ctl.rs`, `misc.rs`, `focus_pointer.rs`, `xi/mod.rs`, `xi/dispatch/{control,devices,events,focus,props}.rs`, `xtest.rs` that reads or changes a device and is not checked by plan 1a. Each must be a plan-1b/plan-2/plan-3 site or a named exclusion. Named exclusions: the XI1 selection getters (`GetSelectedExtensionEvents`, `GetDeviceDontPropagateList`) and `ChangeKeyboardDevice`/`ChangePointerDevice`, which have no device hook in Xorg. Put the list in the report.
 - [ ] **Step 4:** `docs/status.md`: PR 5 plan 1a entry (hook, modes, effective-device rule, denial outcomes, out-of-scope items) with gate numbers.
 - [ ] **Step 5:** full gate. Commit `docs(status): access control PR 5 plan 1a`.
