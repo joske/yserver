@@ -187,10 +187,20 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
         ),
         47 => handle_xi_query_version(state, client_id, sequence, body, byte_order),
         48 => handle_xi_query_device(state, client_id, sequence, body, byte_order),
-        56 => handle_xi_list_properties(state, client_id, sequence, body, byte_order),
-        57 => handle_xi_change_property(state, backend, client_id, sequence, body, byte_order),
-        58 => handle_xi_delete_property(state, client_id, sequence, body),
-        59 => handle_xi_get_property(state, client_id, sequence, body, byte_order),
+        56 => {
+            handle_xi_list_properties(state, client_id, sequence, body, byte_order, access_request)
+        }
+        57 => handle_xi_change_property(
+            state,
+            backend,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            access_request,
+        ),
+        58 => handle_xi_delete_property(state, client_id, sequence, body, access_request),
+        59 => handle_xi_get_property(state, client_id, sequence, body, byte_order, access_request),
         60 => handle_xi_get_selected_events(
             state,
             client_id,
@@ -239,12 +249,32 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             minor,
             access_request,
         ),
-        36 => handle_xi1_list_device_properties(state, client_id, sequence, body, byte_order),
-        37 => {
-            handle_xi1_change_device_property(state, backend, client_id, sequence, body, byte_order)
-        }
-        38 => handle_xi1_delete_device_property(state, client_id, sequence, body),
-        39 => handle_xi1_get_device_property(state, client_id, sequence, body, byte_order),
+        36 => handle_xi1_list_device_properties(
+            state,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            access_request,
+        ),
+        37 => handle_xi1_change_device_property(
+            state,
+            backend,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            access_request,
+        ),
+        38 => handle_xi1_delete_device_property(state, client_id, sequence, body, access_request),
+        39 => handle_xi1_get_device_property(
+            state,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            access_request,
+        ),
         3 => handle_xi1_open_device(state, client_id, sequence, body, byte_order, minor),
         4 => handle_xi1_close_device(state, client_id, sequence, body, minor),
         5 => handle_xi1_set_device_mode(state, client_id, sequence, body, byte_order, minor),

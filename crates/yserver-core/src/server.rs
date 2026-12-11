@@ -1874,6 +1874,28 @@ impl ServerState {
         })
     }
 
+    /// Ask installed policies whether a client may perform `mode` on a device.
+    /// With no policies or for `SERVER_OWNER`, this returns without invoking a hook.
+    /// Device checks do not perform an XI device lookup.
+    /// Each caller owns device validation and chooses the device id to authorize.
+    pub(crate) fn check_device(
+        &self,
+        client: ClientId,
+        device: u16,
+        mode: crate::access::AccessMode,
+        request: Option<crate::access::RequestOpcodes>,
+    ) -> crate::access::Decision {
+        if !self.policies_installed() {
+            return crate::access::Decision::Allow;
+        }
+        if client == crate::resources::SERVER_OWNER {
+            return crate::access::Decision::Allow;
+        }
+        self.first_denial(request, |policy, context| {
+            policy.device(context, client, device, mode)
+        })
+    }
+
     /// Ask installed policies whether a client may perform `mode` on a property.
     pub(crate) fn check_property(
         &self,

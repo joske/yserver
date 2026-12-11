@@ -598,7 +598,7 @@ fn kill_client_on_a_colormap_keeps_bad_value_with_a_policy() {
 
 #[test]
 fn server_owner_is_never_checked() {
-    // Mutation: remove either SERVER_OWNER fast path; its matching Allow assertion must fail.
+    // Mutation: remove a SERVER_OWNER bypass; its matching Allow assertion must fail.
     let mut state = ServerState::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     state.install_access_policy(Arc::new(RecordingExtensionPolicy::new(
@@ -631,6 +631,10 @@ fn server_owner_is_never_checked() {
             AccessMode::SET_PROP,
             Some(REQUEST),
         ),
+        Decision::Allow
+    );
+    assert_eq!(
+        state.check_device(server, 3, AccessMode::GET_ATTR, Some(REQUEST),),
         Decision::Allow
     );
     assert!(calls.lock().unwrap().is_empty());
@@ -1087,6 +1091,7 @@ fn expected_resource_checks_rejects_unexpected_receive() {
             peer: None,
             admission: None,
             target: Some(target),
+            device: None,
             property: None,
             mode: Some(AccessMode::READ),
             send: None,
@@ -1103,6 +1108,7 @@ fn expected_resource_checks_rejects_unexpected_receive() {
             peer: None,
             admission: None,
             target: None,
+            device: None,
             property: None,
             mode: None,
             send: None,
