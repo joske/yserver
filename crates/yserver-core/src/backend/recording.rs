@@ -399,6 +399,7 @@ type GammaTriplet = (Vec<u16>, Vec<u16>, Vec<u16>);
 /// counter so create-then-destroy round trips read back the same xid.
 pub struct RecordingBackend {
     pub calls: Mutex<Vec<RecordedCall>>,
+    pub(crate) sync_floating_keyboard_states_calls: usize,
     /// Number of `get_image` calls, kept separate from the general call log
     /// so tests can assert denied readbacks without changing existing log snapshots.
     pub get_image_calls: usize,
@@ -794,6 +795,7 @@ impl RecordingBackend {
     pub fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            sync_floating_keyboard_states_calls: 0,
             get_image_calls: 0,
             grab_cursor_calls: Vec::new(),
             get_image_reply: None,
@@ -1058,6 +1060,10 @@ impl crate::backend::SyncobjHandle for RecordingSyncobjHandle {
 }
 
 impl Backend for RecordingBackend {
+    fn sync_floating_keyboard_states(&mut self, _state: &crate::server::ServerState) {
+        self.sync_floating_keyboard_states_calls += 1;
+    }
+
     fn set_grab_cursor(
         &mut self,
         _origin: Option<OriginContext>,

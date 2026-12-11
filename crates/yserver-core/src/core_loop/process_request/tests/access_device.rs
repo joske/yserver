@@ -68,6 +68,7 @@ struct DeviceRun {
     pre_observe_streams: Streams,
     before_effects: String,
     calls: Vec<RecordedExtensionCheck>,
+    floating_keyboard_syncs: usize,
 }
 fn expected_call(device: u16, mode: AccessMode, opcodes: RequestOpcodes) -> DeviceCall {
     (CLIENT, device, mode, Some(opcodes))
@@ -369,6 +370,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         None
     };
 
+    let syncs_before_requests = fixture.backend.sync_floating_keyboard_states_calls;
     for (index, request) in row.requests.iter().enumerate() {
         let body = (request.body)(&mut fixture);
         let outcome = dispatch_request(
@@ -386,6 +388,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
             run_config_request(&mut fixture, request);
         }
     }
+    let syncs_after_requests = fixture.backend.sync_floating_keyboard_states_calls;
     let request_streams = drain_streams(&mut fixture, &clients);
     fixture.state.host_access.policies.clear();
     (row.observe)(&mut fixture, row.device);
@@ -400,6 +403,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         pre_observe_streams,
         before_effects,
         calls: calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone()),
+        floating_keyboard_syncs: syncs_after_requests - syncs_before_requests,
     }
 }
 /// The shared row runner for plans 1a/1b. Device calls are checked separately
@@ -654,6 +658,16 @@ fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
 }
 
 fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: let the invalid ChangeKeyboardControl request reach backend synchronization.
+    assert_eq!(
+        (
+            runs[0].floating_keyboard_syncs,
+            runs[1].floating_keyboard_syncs,
+            runs[2].floating_keyboard_syncs,
+        ),
+        (1, 1, 0),
+        "only the allowed valid update synchronizes floating keyboards",
+    );
     // Mutation: update repeat state and emit ControlsNotify before honoring denial.
     assert!(
         runs[1].output.request_streams[0]

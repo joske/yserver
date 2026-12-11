@@ -215,24 +215,6 @@ pub(super) fn handle_change_keyboard_control(
             header.opcode,
         );
     }
-    // Yserver asks once on the effective master keyboard before validating
-    // control values. Xorg `ProcChangeKeyboardControl`, `dix/devices.c:2229`,
-    // checks each eligible device before applying its control changes.
-    if let Decision::Deny(error) = state.check_device(
-        client_id,
-        crate::xinput::DEVICEID_MASTER_KEYBOARD,
-        AccessMode::MANAGE,
-        Some(RequestOpcodes::for_request(header)),
-    ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            header.opcode,
-        );
-    }
     let bad_value = |state: &mut ServerState, value: u32| {
         emit_x11_error(
             state,
@@ -243,11 +225,6 @@ pub(super) fn handle_change_keyboard_control(
             header.opcode,
         )
     };
-    if let Some(value) = x11::request_lengths::invalid_value_mask(header.opcode, body)
-        .or_else(|| x11::request_lengths::invalid_value(header.opcode, header.data, body))
-    {
-        return bad_value(state, value);
-    }
     let mut ctrl = state.keyboard_control.clone();
     // Sentinel: "no KBLed/KBKey given" → led-mode / auto-repeat-mode
     // apply to all leds / the global flag (Xorg DO_ALL).

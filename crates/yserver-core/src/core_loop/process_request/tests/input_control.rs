@@ -313,12 +313,17 @@ fn change_keyboard_control_bad_value_does_not_commit() {
     // mask-bit order: key-click(0x01)=101 (out of range) errors and
     // nothing commits.
     let body = kbctrl_body(0x03, &[101, 80]);
-    let _ = handle_change_keyboard_control(
+    let mut backend = crate::backend::recording::RecordingBackend::new();
+    let mut header = kbctrl_header();
+    header.length_units = 4;
+    let _ = process_request(
         &mut state,
+        &mut backend,
         ClientId(1),
         SequenceNumber(1),
-        kbctrl_header(),
+        header,
         &body,
+        None,
     );
     let bytes = read_all_available(&mut peer);
     assert_eq!(bytes[0], 0);

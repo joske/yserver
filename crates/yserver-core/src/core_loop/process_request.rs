@@ -441,11 +441,28 @@ fn process_request_inner(
             header.opcode,
         );
     }
-    // ChangeKeyboardControl runs both value checks in its handler after
-    // MANAGE; the other masked requests are checked here.
-    if header.opcode != 102
-        && let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body)
+    // ChangeKeyboardControl asks MANAGE after exact request sizing, then
+    // shares these dispatcher checks so BadValue exits before the
+    // post-dispatch floating-keyboard synchronization. Xorg checks it in
+    // `ProcChangeKeyboardControl` (`dix/devices.c:2229`).
+    if header.opcode == 102
+        && let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::MANAGE,
+            Some(access_request),
+        )
     {
+        return emit_x11_error(
+            state,
+            client_id,
+            sequence,
+            error.code,
+            error.value,
+            header.opcode,
+        );
+    }
+    if let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body) {
         return emit_x11_error(
             state,
             client_id,
@@ -457,9 +474,7 @@ fn process_request_inner(
     }
     // Per-opcode scalar value-range validation (Group A: fixed-position
     // fields like grab modes, owner_events bool, CopyPlane single-bit).
-    if header.opcode != 102
-        && let Some(bad) = x11::request_lengths::invalid_value(header.opcode, header.data, body)
-    {
+    if let Some(bad) = x11::request_lengths::invalid_value(header.opcode, header.data, body) {
         return emit_x11_error(
             state,
             client_id,
