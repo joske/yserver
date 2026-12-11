@@ -482,6 +482,9 @@ pub struct RecordingBackend {
     /// pointer button — e.g. `Button1Mask = 0x0100` — so the
     /// XIQueryPointer reply's button state can be asserted).
     pub query_pointer_mask: u16,
+    /// Root-relative coordinates returned by `query_pointer`; tests can
+    /// seed a point over a child window for QueryPointer reply checks.
+    pub query_pointer_position: (i16, i16),
     /// Toggled by tests that want to exercise the ynest path
     /// (kms_capable=false) — default true.
     pub dpms_capable: bool,
@@ -826,6 +829,7 @@ impl RecordingBackend {
             redirect_activation_supported: false,
             composite_opcode: None,
             query_pointer_mask: 0,
+            query_pointer_position: (0, 0),
             dpms_capable: true,
             fb_size: (800, 600),
             randr_outputs: Vec::new(),
@@ -3102,8 +3106,8 @@ impl Backend for RecordingBackend {
         self.record(RecordedCall::QueryPointer);
         Ok(PointerPosition {
             same_screen: true,
-            win_x: 0,
-            win_y: 0,
+            win_x: self.query_pointer_position.0,
+            win_y: self.query_pointer_position.1,
             mask: self.query_pointer_mask,
         })
     }

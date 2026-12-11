@@ -329,8 +329,15 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             handle_xi1_ungrab_device_button(state, client_id, sequence, body, minor, access_request)
         }
         19 => handle_xi1_allow_device_events(state, backend, client_id, sequence, body, minor),
-        20 => handle_xi1_get_device_focus(state, client_id, sequence, body, byte_order, minor),
-        21 => handle_xi1_set_device_focus(state, client_id, sequence, body, minor, access_request),
+        20 => handle_xi1_get_device_focus(
+            state,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            access_request,
+        ),
+        21 => handle_xi1_set_device_focus(state, client_id, sequence, body, access_request),
         22 => handle_xi1_get_feedback_control(
             state,
             client_id,
@@ -437,9 +444,17 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             byte_order,
             access_request,
         ),
-        50 => handle_xi_get_focus(state, client_id, sequence, body, byte_order, minor),
+        50 => handle_xi_get_focus(state, client_id, sequence, body, byte_order, access_request),
         61 => handle_xi_barrier_release_pointer(state, client_id, sequence, body, access_request),
-        41 => handle_xi_warp_pointer(state, backend, origin, client_id, sequence, header, body),
+        41 => handle_xi_warp_pointer(
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            access_request,
+            body,
+        ),
         43 => handle_xi_change_hierarchy(state, client_id, sequence, byte_order, body),
         49 => handle_xi_set_focus(state, client_id, sequence, body, access_request),
         // Every minor in 1..=XINPUT_LAST_REQUEST has an arm above; like

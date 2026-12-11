@@ -294,6 +294,7 @@ fn handle_xi_set_focus(
 ) -> io::Result<RequestOutcome> {
     use crate::core_loop::xi1_focus;
     const MINOR: u8 = 49;
+    let minor = access_request.minor;
     // Length is gated to at least 4 units above.
     let focus = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     let req_time = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
@@ -307,6 +308,15 @@ fn handle_xi_set_focus(
         )
     ) {
         return xi1_error(state, client_id, sequence, XI1_ERROR_BAD_DEVICE, 0, MINOR);
+    }
+    // Xorg `Xi/xisetdevfocus.c:78` asks SET_FOCUS at the concrete-device lookup.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        deviceid,
+        AccessMode::SET_FOCUS,
+        Some(access_request),
+    ) {
+        return xi1_error(state, client_id, sequence, error.code, error.value, minor);
     }
     let revert_to = xi1_focus::REVERT_TO_PARENT;
     if role == Some(crate::xinput::XiDeviceRole::MasterKeyboard) {

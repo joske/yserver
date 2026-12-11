@@ -450,8 +450,29 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
             "opcode {opcode} unexpectedly errored"
         );
         let recorded = calls.lock().unwrap().clone();
-        assert_eq!(recorded.len(), checks.len(), "opcode {opcode} call count");
-        for (actual, expected) in recorded.iter().zip(checks) {
+        let resource_recorded = if opcode == 42 {
+            assert_eq!(
+                recorded.len(),
+                checks.len() + 1,
+                "opcode {opcode} call count"
+            );
+            let device = &recorded[checks.len()];
+            assert_eq!(device.hook, ExtensionHook::Device, "opcode {opcode} hook");
+            assert_eq!(device.device, Some(crate::xinput::DEVICEID_MASTER_KEYBOARD));
+            assert_eq!(device.mode, Some(AccessMode::SET_FOCUS));
+            assert_eq!(
+                device.request,
+                Some(RequestOpcodes {
+                    major: opcode,
+                    minor: 0,
+                }),
+            );
+            &recorded[..checks.len()]
+        } else {
+            assert_eq!(recorded.len(), checks.len(), "opcode {opcode} call count");
+            recorded.as_slice()
+        };
+        for (actual, expected) in resource_recorded.iter().zip(checks) {
             assert_eq!(actual.client, CLIENT, "opcode {opcode} client");
             assert_eq!(
                 actual.request,

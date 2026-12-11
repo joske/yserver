@@ -4194,8 +4194,15 @@ fn warp_pointer_checks_destination_before_invalid_source() {
     assert_x11_error(&bytes, x11::error::BAD_VALUE, 0x55, 41, 84);
     assert_eq!(fixture.backend.calls(), backend_before);
     assert_eq!(format!("{:?}", fixture.state.pointer_root), pointer_before);
+    let recorded = calls.lock().unwrap();
     assert_eq!(
-        expected_resource_checks(&calls.lock().unwrap()),
+        expected_resource_checks(
+            &recorded
+                .iter()
+                .filter(|call| call.hook == ExtensionHook::Resource)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
         [(
             CLIENT,
             fixture.window,

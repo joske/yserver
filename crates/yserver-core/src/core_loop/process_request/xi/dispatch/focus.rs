@@ -1,5 +1,5 @@
 use crate::{
-    access::{AccessMode, RequestOpcodes, ResourceKind},
+    access::{AccessMode, Decision, RequestOpcodes, ResourceKind},
     backend::{Backend, OriginContext},
     core_loop::process_request::{
         RequestOutcome, XI2_MAJOR_OPCODE, emit_x11_error_with_minor,
@@ -51,6 +51,22 @@ pub(super) fn handle_xi_change_cursor(
     }
     let window = ResourceId(u32::from_le_bytes(body[0..4].try_into().expect("4 bytes")));
     let cursor = ResourceId(u32::from_le_bytes(body[4..8].try_into().expect("4 bytes")));
+    // Xorg `Xi/xichangecursor.c:79` asks SET_ATTR on its validated device.
+    // This handler ignores the wire id and checks yserver's master pointer 2.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::SET_ATTR,
+        Some(access_request),
+    ) {
+        return super::props::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
+    }
     for (id, kind, mode) in [
         (window, ResourceKind::Window, AccessMode::SET_ATTR),
         (cursor, ResourceKind::Cursor, AccessMode::USE),
@@ -134,6 +150,23 @@ pub(super) fn handle_xi_query_pointer(
         } else {
             ROOT_WINDOW
         };
+        // Xorg `Xi/xiquerypointer.c:100` asks READ on its validated device
+        // before the window lookup; yserver ignores this request's wire id
+        // and checks its master pointer 2.
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            AccessMode::READ,
+            Some(access_request),
+        ) {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
         crate::core_loop::process_request::return_on_access_denial!(
             crate::core_loop::process_request::validate_resource_if_present(
                 state,
@@ -252,8 +285,9 @@ pub(super) fn handle_xi1_get_device_focus(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -265,6 +299,18 @@ pub(super) fn handle_xi1_get_device_focus(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        // Xorg `Xi/getfocus.c:96` asks GET_FOCUS on the concrete device.
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         // NOTE: Xorg's `if (!dev->focus) return BadDevice` is NOT
@@ -299,9 +345,9 @@ pub(super) fn handle_xi1_set_device_focus(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         if body.len() < 10 {
             return Ok(RequestOutcome::Handled);
@@ -318,6 +364,18 @@ pub(super) fn handle_xi1_set_device_focus(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        // Xorg `Xi/setfocus.c:100` asks SET_FOCUS at the concrete-device lookup.
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::SET_FOCUS, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if revert_to > 3 {
@@ -393,8 +451,9 @@ pub(super) fn handle_xi_get_focus(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         // XIGetFocus { deviceid:CARD16 } -> xXIGetFocusReply
@@ -412,6 +471,18 @@ pub(super) fn handle_xi_get_focus(
         };
         if !xi1_device_has_keys(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, XI1_ERROR_BAD_DEVICE, 0, minor);
+        }
+        // Xorg `Xi/xisetdevfocus.c:98` asks GET_FOCUS on the concrete keyboard.
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         let focus =
             if state.xi_devices.role(dev) == Some(crate::xinput::XiDeviceRole::MasterKeyboard) {

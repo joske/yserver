@@ -513,7 +513,7 @@ fn process_request_inner(
         115 => handle_force_screen_saver(state, backend, client_id, sequence, header),
         127 => log_void(client_id, sequence, "NoOperation"),
         // ── trivial replies (no state mutation, no body parsing) ──
-        43 => handle_get_input_focus(state, client_id, sequence),
+        43 => handle_get_input_focus(state, client_id, sequence, access_request),
         44 => handle_query_keymap(state, client_id, sequence, access_request),
         103 => handle_get_keyboard_control(state, client_id, sequence, access_request),
         106 => handle_get_pointer_control(state, client_id, sequence, access_request),

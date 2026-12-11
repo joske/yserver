@@ -1148,6 +1148,26 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
                 owner: None,
                 target_owner: None,
             },
+            RecordedExtensionCheck {
+                hook: ExtensionHook::Device,
+                client: ClientId(1),
+                extension: String::new(),
+                request: Some(RequestOpcodes {
+                    major: 43,
+                    minor: 0,
+                }),
+                peer: Some(state.clients[&1].peer),
+                admission: Some(state.clients[&1].admission),
+                target: None,
+                device: Some(crate::xinput::DEVICEID_MASTER_KEYBOARD),
+                property: None,
+                mode: Some(AccessMode::GET_FOCUS),
+                send: None,
+                receive: None,
+                events: None,
+                owner: None,
+                target_owner: None,
+            },
         ]
     );
 }
