@@ -52,7 +52,7 @@ pub(super) struct DeviceRow {
     observe: FixtureAction,
     expected_calls: Vec<DeviceCall>,
     expected_denied_calls: Option<Vec<DeviceCall>>,
-    expected_denial: Option<fn(&DeviceRow, &DeviceRun) -> DeviceOutput>,
+    expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,7 +67,6 @@ struct DeviceRun {
     before_effects: String,
     calls: Vec<RecordedExtensionCheck>,
 }
-
 fn expected_call(device: u16, mode: AccessMode, opcodes: RequestOpcodes) -> DeviceCall {
     (CLIENT, device, mode, Some(opcodes))
 }
@@ -317,7 +316,11 @@ fn denied_error_stream(row: &DeviceRow) -> Streams {
         SequenceNumber(11),
         error.code,
         error.value,
-        u16::from(request.opcodes.minor),
+        u16::from(if request.opcodes.major < 128 {
+            0
+        } else {
+            request.opcodes.minor
+        }),
         request.opcodes.major,
     )
     .unwrap();
@@ -393,7 +396,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     }
 }
 /// The shared row runner for plans 1a/1b. Device calls are checked separately
-/// from wire output and effects, so hook traces never affect no-policy parity.
+/// from wire output and effects; callbacks receive all runs and raw hook traces.
 pub(super) fn device_rows(rows: &[DeviceRow]) {
     for row in rows {
         let plain = run_row(row, false, false);
@@ -414,7 +417,7 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
         );
 
         let expected_denied = if let Some(expectation) = row.expected_denial {
-            expectation(row, &plain)
+            expectation(row, [&plain, &allow, &denied])
         } else if row.denial.device_mode.is_some() {
             DeviceOutput {
                 request_streams: denied_error_stream(row),
@@ -460,7 +463,6 @@ fn row(
         expected_denial: None,
     }
 }
-
 fn drow(
     name: &'static str,
     minor: u8,
@@ -482,7 +484,7 @@ fn drow(
 #[test]
 fn xi_device_property_requests_use_device_policy() {
     // Mutation: omit or substitute the current RequestOpcodes at a device hook.
-    let unknown = row(
+    let mut unknown = row(
         "XI2 unknown device precedence",
         no_action,
         xi_opcodes(56),
@@ -491,6 +493,11 @@ fn xi_device_property_requests_use_device_policy() {
         AccessMode::LIST_PROP,
         no_action,
     );
+    unknown.requests[0].opcodes.major = 5;
+    unknown.requests[0].opcodes.minor = 42;
+    // Mutation: encode core request data as the error minor opcode.
+    assert_eq!(&denied_error_stream(&unknown)[0].1[8..10], &[0, 0]);
+    unknown.requests[0].opcodes = xi_opcodes(56);
     let rows = [
         drow("XI1 list", 36, body_xi1_list, 5, L), // Mutation: list uses GET_PROP.
         drow("XI1 get", 39, body_xi1_get, 5, G),   // Mutation: get uses the wrong mode.

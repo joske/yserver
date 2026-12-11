@@ -241,7 +241,7 @@ pub(super) fn handle_xi_delete_property(
             XI2_MAJOR_OPCODE,
         );
     }
-    // Xorg 21.1.24 Xi/xiproperty.c:1198 asks set access during device lookup before ValidAtom;
+    // Xorg 21.1.24 Xi/xiproperty.c:1171 asks set access during device lookup before ValidAtom;
     // yserver keeps its existing atom-first order.
     if let Decision::Deny(error) = state.check_device(
         client_id,
