@@ -1104,8 +1104,8 @@ fn setup_modifier_mapping_change_xkb(fixture: &mut NotifyFixture, device: u16) {
     select_xi1_mapping_event(fixture, 5);
 }
 
-fn observe_xi1_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
-    let body = body_xi1_modifier_mapping(fixture);
+fn observe_xi1_modifier_mapping(fixture: &mut NotifyFixture, device: u16) {
+    let body = [u8::try_from(device).expect("XI1 device id"), 0, 0, 0];
     fixture.dispatch(CLIENT, 20, XI_MAJOR, 26, &body);
 }
 
@@ -1398,7 +1398,7 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
         ), // Mutation: check wire id 5 instead of shared master 3 for the fallback map.
         set_device_modifier_mapping, // Mutation: ignore denial from the fallback-map GET_ATTR check.
         set_device_modifier_mapping_read_denial, // Mutation: ignore denial from the modifier-map busy-test READ.
-        set_device_modifier_mapping_master, // Mutation: request fallback GET_ATTR 3 after MANAGE 3.
+        set_device_modifier_mapping_master, // Mutations: request fallback GET_ATTR 3 after MANAGE 3; write device 3's map before denying MANAGE 3.
         set_device_modifier_mapping_xkb_denial, // Mutation: check the wire device instead of the XKB-owned shared write target.
     ]);
 }
