@@ -1479,25 +1479,28 @@ fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
 
 fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
     const DESTINATION: u32 = 0x4000_0001;
-    let mut body = Vec::with_capacity(48);
-    body.extend_from_slice(&DESTINATION.to_le_bytes());
-    body.push(4); // request device, XTEST pointer
-    body.push(0); // do not propagate
-    body.extend_from_slice(&1u16.to_le_bytes()); // class count
-    body.push(1); // event count
-    body.extend_from_slice(&[0; 3]);
     let mut event = [0u8; 32];
     event[0] = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET;
-    body.extend_from_slice(&event);
-    body.extend_from_slice(&((5u32 << 8) | 9).to_le_bytes()); // NoExtensionEvent on device 5
-    body
+    super::xi1::xi1_send_extension_event_body(
+        DESTINATION,
+        4,
+        false,
+        &event,
+        &[(5u32 << 8) | 9], // NoExtensionEvent on device 5
+    )
 }
 
-fn body_xi1_send_event_then_invalid_class(fixture: &mut NotifyFixture) -> Vec<u8> {
-    let mut body = body_xi1_send_event(fixture);
-    body[6..8].copy_from_slice(&2u16.to_le_bytes());
-    body.extend_from_slice(&((255u32 << 8) | 9).to_le_bytes());
-    body
+fn body_xi1_send_event_then_invalid_class(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    const DESTINATION: u32 = 0x4000_0001;
+    let mut event = [0u8; 32];
+    event[0] = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET;
+    super::xi1::xi1_send_extension_event_body(
+        DESTINATION,
+        4,
+        false,
+        &event,
+        &[(5u32 << 8) | 9, (255u32 << 8) | 9],
+    )
 }
 
 fn setup_xi1_send_target(fixture: &mut NotifyFixture, _device: u16) {
@@ -1515,7 +1518,7 @@ fn body_xtest_xi_button_press(_fixture: &mut NotifyFixture) -> Vec<u8> {
     body[0] = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET;
     body[1] = 1;
     // Mutation: authorize the raw event byte 0x84 instead of masked device id 4.
-    body[31] = 0x84; // XTEST pointer with the XI device's send-event bit set
+    body[31] = 0x84; // The device byte includes the XI1 MORE_EVENTS bit.
     body
 }
 
