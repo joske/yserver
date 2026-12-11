@@ -1589,14 +1589,15 @@ fn receive_xi1_focus_and_state_batches_independent() {
     }
 }
 
-/// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client. The
-/// old window's FocusOut precedes the new window's FocusIn. ALLOWED selects XI2 focus on both
-/// windows, yet the synthetic notifications go to the grab owner only and ALLOWED is never checked.
+/// Keyboard re-grab: XIGrabDevice on the child, then on the parent by the same client. Xorg's
+/// `ActivateKeyboardGrab` runs `DoFocusEvents(child, parent, NotifyGrab)` to window selectors
+/// (`dix/events.c:1760-1763`, `dix/enterleave.c:1495-1498`): ALLOWED, which selects XI2 focus
+/// on both windows, is asked for the child's FocusOut before the parent's FocusIn; DENIED, the
+/// grab owner, selects no focus events and is not asked.
 #[test]
 fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
     let mut f = new_fixture();
     grab_setup(&mut f);
-    // ALLOWED selects XI2 focus on both windows, so a Receive check for it would show here.
     let keyboard_focus = (1 << XI_FOCUS_IN) | (1 << XI_FOCUS_OUT);
     for window in [CROSS_CHILD, CROSS_PARENT] {
         rx!(f, ALLOWED)
@@ -1614,6 +1615,7 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
         XI_GRAB_SEQUENCE,
         mask,
     );
+    calls.lock().unwrap().clear();
     xi_grab_device(
         &mut f,
         DENIED,
@@ -1629,23 +1631,13 @@ fn receive_xi_keyboard_regrab_orders_focus_out_before_in() {
 
     let request = request_opcodes(XI_MAJOR, 51);
     let seen = trace("keyboard regrab", &calls);
-    assert!(
-        seen.iter().all(|c| c.client == DENIED),
-        "the grab's notifications reach only the owner"
-    );
-    assert!(
-        !seen.iter().any(|c| c.client == ALLOWED),
-        "no Receive call names ALLOWED, though it selects the focus"
-    );
-    let denied: Vec<ExpectedReceive> = seen.into_iter().filter(|c| c.client == DENIED).collect();
     assert_eq!(
-        denied,
+        seen,
         vec![
-            call(DENIED, request, CROSS_CHILD, xi2_event(XI_FOCUS_IN)),
-            call(DENIED, request, CROSS_CHILD, xi2_event(XI_FOCUS_OUT)),
-            call(DENIED, request, CROSS_PARENT, xi2_event(XI_FOCUS_IN)),
+            call(ALLOWED, request, CROSS_CHILD, xi2_event(XI_FOCUS_OUT)),
+            call(ALLOWED, request, CROSS_PARENT, xi2_event(XI_FOCUS_IN)),
         ],
-        "activation, then the old window's FocusOut before the new window's FocusIn"
+        "the old window's FocusOut, then the new window's FocusIn, to the selector"
     );
     assert_no_writer_failures(&f);
 }

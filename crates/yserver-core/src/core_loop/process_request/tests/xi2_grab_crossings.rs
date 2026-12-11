@@ -509,3 +509,176 @@ fn a_grab_of_another_type_is_already_grabbed_even_for_its_own_client() {
     );
     assert!(state.active_keyboard_grab.is_some_and(|g| g.via_xi2));
 }
+
+/// One focus frame: (xi2, FocusIn 9 / FocusOut 10, mode, detail, event).
+type Focus = (bool, u16, u8, u8, u32);
+
+fn focus_frames(wire: &[u8]) -> Vec<Focus> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 32 <= wire.len() {
+        let p = &wire[i..];
+        let u16_at = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+        let len = if p[0] == 35 || p[0] == 1 {
+            32 + 4 * u32_at(4) as usize
+        } else {
+            32
+        };
+        if p[0] == 35 && p[1] == XI2_MAJOR_OPCODE && matches!(u16_at(8), 9 | 10) {
+            out.push((true, u16_at(8), p[18], p[19], u32_at(24)));
+        } else if matches!(p[0] & 0x7f, 9 | 10) {
+            // FocusIn/FocusOut: detail 1, event 4, mode 8.
+            out.push((false, u16::from(p[0] & 0x7f), p[8], p[1], u32_at(4)));
+        }
+        i += len;
+    }
+    out
+}
+
+/// Xorg sends a keyboard grab's focus events through window selections only
+/// (`DoFocusEvents`, `dix/enterleave.c:817`), never to the grab owner for
+/// its grab: a client selecting only key and button events on the root gets
+/// no FocusIn when it grabs the master keyboard there.
+/// xorg-integration-tests `GrabModeTest.PointerSyncKeyboardAsync/1`.
+#[test]
+fn xi_keyboard_grab_sends_no_focus_to_an_owner_that_did_not_select_it() {
+    const C: u32 = 1;
+    const XI_ALL_MASTER_DEVICES: u16 = 1;
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, C);
+    let mut backend = RecordingBackend::new();
+    crossing_windows(&mut state);
+    let keys_and_buttons = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+    select_xi2(
+        &mut state,
+        C,
+        ROOT_WINDOW.0,
+        XI_ALL_MASTER_DEVICES,
+        keys_and_buttons,
+    );
+
+    xi_grab(&mut state, &mut backend, C, ROOT_WINDOW.0, 3, 0x3c);
+    assert!(focus_frames(&read_all_or_buffered(&mut state, C, &mut peer)).is_empty());
+}
+
+/// A master keyboard grab runs Xorg's `DoFocusEvents(focus, grab window,
+/// NotifyGrab)` and its ungrab `DoFocusEvents(grab window, focus,
+/// NotifyUngrab)` (`dix/events.c:1760-1763,1814`): core then XI2, to window
+/// selectors. Focus on UNDER and the grab window G1 are siblings, so G1 gets
+/// a Nonlinear FocusIn and later FocusOut. Replacing a grab on the same
+/// window sends nothing, for core and XI2 grabs alike.
+#[test]
+fn keyboard_grab_focus_events_go_to_window_selectors() {
+    const C: u32 = 1;
+    const FOCUS_CHANGE_MASK: u32 = 1 << 21;
+    const XI_FOCUS: u64 = (1 << 9) | (1 << 10);
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, C);
+    let mut backend = RecordingBackend::new();
+    crossing_windows(&mut state);
+    let mut focus = UNDER.to_le_bytes().to_vec();
+    focus.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+    request(&mut state, &mut backend, C, 42, 0, &focus); // SetInputFocus(UNDER, None)
+    select_core(&mut state, C, G1, FOCUS_CHANGE_MASK);
+    select_xi2(&mut state, C, G1, 3, XI_FOCUS);
+    let _ = read_all_or_buffered(&mut state, C, &mut peer);
+    let mut frames =
+        |state: &mut ServerState| focus_frames(&read_all_or_buffered(state, C, &mut peer));
+
+    xi_grab(&mut state, &mut backend, C, G1, 3, 0);
+    assert_eq!(
+        frames(&mut state),
+        vec![
+            (false, 9, NOTIFY_GRAB, NONLINEAR, G1),
+            (true, 9, NOTIFY_GRAB, NONLINEAR, G1)
+        ]
+    );
+    xi_grab(&mut state, &mut backend, C, G1, 3, 0);
+    assert_eq!(frames(&mut state), vec![], "XI2 re-grab on the same window");
+    xi_ungrab(&mut state, &mut backend, C, 3);
+    assert_eq!(
+        frames(&mut state),
+        vec![
+            (false, 10, NOTIFY_UNGRAB, NONLINEAR, G1),
+            (true, 10, NOTIFY_UNGRAB, NONLINEAR, G1)
+        ]
+    );
+
+    let mut grab_keyboard = G1.to_le_bytes().to_vec();
+    grab_keyboard.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+    grab_keyboard.extend_from_slice(&[1, 1, 0, 0]); // async, async
+    request(&mut state, &mut backend, C, 31, 0, &grab_keyboard);
+    assert_eq!(
+        frames(&mut state).len(),
+        2,
+        "core grab: core and XI2 FocusIn"
+    );
+    request(&mut state, &mut backend, C, 31, 0, &grab_keyboard);
+    assert_eq!(
+        frames(&mut state),
+        vec![],
+        "core re-grab on the same window"
+    );
+}
+
+/// With focus None, Xorg's `ActivateKeyboardGrab` has a null oldWin and sends
+/// no focus events (`dix/events.c:1749-1763`), for core and XI2 grabs; the
+/// ungrab still runs `DoFocusEvents(grab window, None, NotifyUngrab)`. XI2
+/// focus events carry the server time (`dix/enterleave.c:791`).
+#[test]
+fn keyboard_grab_from_focus_none_sends_no_focus_events() {
+    const C: u32 = 1;
+    const FOCUS_CHANGE_MASK: u32 = 1 << 21;
+    const XI_FOCUS: u64 = (1 << 9) | (1 << 10);
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, C);
+    let mut backend = RecordingBackend::new();
+    crossing_windows(&mut state);
+    const SERVER_TIME: u32 = 0x0012_3456;
+    state.start_instant =
+        std::time::Instant::now() - std::time::Duration::from_millis(u64::from(SERVER_TIME));
+    let mut focus = 0u32.to_le_bytes().to_vec(); // None
+    focus.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+    request(&mut state, &mut backend, C, 42, 0, &focus); // SetInputFocus(None, None)
+    select_core(&mut state, C, G1, FOCUS_CHANGE_MASK);
+    select_xi2(&mut state, C, G1, 3, XI_FOCUS);
+    let _ = read_all_or_buffered(&mut state, C, &mut peer);
+
+    xi_grab(&mut state, &mut backend, C, G1, 3, 0);
+    assert_eq!(
+        focus_frames(&read_all_or_buffered(&mut state, C, &mut peer)),
+        vec![]
+    );
+    xi_ungrab(&mut state, &mut backend, C, 3);
+    let wire = read_all_or_buffered(&mut state, C, &mut peer);
+    assert_eq!(
+        focus_frames(&wire)
+            .iter()
+            .map(|&(xi2, kind, mode, _, window)| (xi2, kind, mode, window))
+            .collect::<Vec<_>>(),
+        vec![
+            (false, 10, NOTIFY_UNGRAB, G1),
+            (true, 10, NOTIFY_UNGRAB, G1)
+        ]
+    );
+    let xi2_at = wire
+        .chunks_exact(32)
+        .position(|p| p[0] == 35)
+        .map(|i| i * 32)
+        .expect("the XI2 FocusOut");
+    let time = u32::from_le_bytes(wire[xi2_at + 12..xi2_at + 16].try_into().unwrap());
+    assert!(
+        time >= SERVER_TIME,
+        "XI2 FocusOut carries the server time: {time:#x}"
+    );
+
+    let mut grab_keyboard = G1.to_le_bytes().to_vec();
+    grab_keyboard.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+    grab_keyboard.extend_from_slice(&[1, 1, 0, 0]); // async, async
+    request(&mut state, &mut backend, C, 31, 0, &grab_keyboard);
+    assert_eq!(
+        focus_frames(&read_all_or_buffered(&mut state, C, &mut peer)),
+        vec![]
+    );
+}

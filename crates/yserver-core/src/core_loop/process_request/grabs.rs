@@ -1740,9 +1740,13 @@ pub(super) fn handle_grab_keyboard(
             );
             // Xorg ActivateKeyboardGrab: DoFocusEvents(oldWin →
             // grab_window, NotifyGrab), where oldWin is the prior
-            // grab's window if one was active, else the focus.
+            // grab's window if one was active, else the focus; nothing
+            // when the grab is replaced on the same window or the focus
+            // is None, a null oldWin (`dix/events.c:1749-1763`).
             let from_raw = prev_grab_window.map_or(state.core_focus.raw, |w| w.0);
-            emit_core_focus_transition(state, from_raw, grab_window.0, 1);
+            if prev_grab_window != Some(grab_window) && from_raw != 0 {
+                emit_core_focus_transition(state, from_raw, grab_window.0, 1);
+            }
         }
     }
     debug!(
