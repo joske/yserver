@@ -701,6 +701,37 @@ fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
 }
 
 #[test]
+fn empty_big_change_keyboard_control_returns_bad_length_before_device_policy() {
+    // Mutation: ask MANAGE before the empty-body BadLength guard on a two-unit BIG-REQUESTS frame.
+    let mut fixture = NotifyFixture::new();
+    fixture
+        .state
+        .clients
+        .get_mut(&CLIENT.0)
+        .expect("fixture client")
+        .big_requests_enabled = true;
+    let calls = fixture.install_policy(|_, _| Decision::Deny(DENIAL));
+    let request_bytes = [102, 0, 0, 0, 2, 0, 0, 0];
+    let (header, body) = x11::read_request(
+        &mut std::io::Cursor::new(request_bytes),
+        ClientByteOrder::LittleEndian,
+        true,
+    )
+    .unwrap()
+    .expect("two-unit BIG-REQUESTS frame");
+    assert_eq!(header.length_units, 2);
+    assert!(body.is_empty());
+
+    fixture
+        .request(CLIENT, SequenceNumber(11), header, &body)
+        .expect("request through production dispatcher");
+    let reply = fixture.drain(CLIENT);
+
+    assert_eq!(reply[1], x11::error::BAD_LENGTH);
+    assert!(device_calls(&calls.lock().unwrap()).is_empty());
+}
+
+#[test]
 fn xi_device_property_requests_use_device_policy() {
     // Mutation: omit or substitute the current RequestOpcodes at a device hook.
     let mut unknown = row(

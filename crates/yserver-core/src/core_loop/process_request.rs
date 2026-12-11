@@ -441,11 +441,12 @@ fn process_request_inner(
             header.opcode,
         );
     }
-    // ChangeKeyboardControl asks MANAGE after exact request sizing, then
-    // shares these dispatcher checks so BadValue exits before the
-    // post-dispatch floating-keyboard synchronization. Xorg checks it in
-    // `ProcChangeKeyboardControl` (`dix/devices.c:2229`).
+    // ChangeKeyboardControl asks MANAGE once on yserver's shared master
+    // keyboard after exact sizing and once the mask is present; Xorg checks
+    // each eligible keyboard in its loop (`dix/devices.c:2225`). Keeping this
+    // before value checks makes BadValue exits precede post-dispatch sync.
     if header.opcode == 102
+        && body.len() >= 4
         && let Decision::Deny(error) = state.check_device(
             client_id,
             crate::xinput::DEVICEID_MASTER_KEYBOARD,
