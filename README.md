@@ -25,6 +25,27 @@ See [`docs/extensions.txt`](docs/extensions.txt) for a list of all supported/imp
 
 ### Recent work
 
+- rootless on a Wayland desktop: built with the `wayland` feature,
+  `yserver --rootless` shows each X window as a window of your Wayland
+  compositor, with its keyboard, pointer and a shared clipboard (@SetZero)
+- DRI3 and a rootless mode on machines where yserver owns no KMS card (@SetZero)
+- input grabs behave like Xorg's: owner-events and passive grabs, replay and
+  per-device freezes (@ariel3259); XI1 event classes, and the Enter/Leave and
+  focus events grabs send; wheel scrolling in GNOME Console works; NumLock is
+  reported as locked
+- XKB detectable auto-repeat per client (@ariel3259)
+- the access control layer now checks resources, properties and the events
+  clients send and receive, across the core protocol and extensions (@ariel3259)
+- GLX on macOS and Windows, for GL clients over `ssh -X`
+- `xrandr --newmode`/`--addmode`; per-output DPI in RANDR (@Samueru-sama)
+- VidMode gamma (@SetZero); Wine starts (@SetZero)
+- xfwm4's compositor draws shaped window corners; an async Present with a
+  future target flips in sync (@ariel3259)
+- legacy AMD tiled DRI3 buffers import (@Samueru-sama)
+- the xorg-integration-tests suite runs against yserver in CI
+
+### Previously
+
 - Windows (x86_64 and aarch64): X clients from WSL or other machines show up
   on the Windows desktop, each in its own window or in one rooted window, with
   a shared clipboard, a Settings dialog and DPI awareness; `ssh -Y` from
@@ -72,9 +93,6 @@ See [`docs/extensions.txt`](docs/extensions.txt) for a list of all supported/imp
   selections and Present
 - clipboard and selection events go to the client that set the owner, as on
   Xorg, and a second window manager is refused instead of fighting the first
-
-### Previously
-
 - CDE (the Common Desktop Environment) runs: dtsession, dtwm with its panel,
   dtterm, dtfile, dtpad, and the Motif/Xaw apps around it
 - old-style toolkits (Motif, Xaw, Tk, xterm) draw like on Xorg: lines, text and
