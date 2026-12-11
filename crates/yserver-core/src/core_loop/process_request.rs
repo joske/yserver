@@ -441,9 +441,11 @@ fn process_request_inner(
             header.opcode,
         );
     }
-    // Value-mask validation: requests that carry a CW/GC/configure
-    // value-mask must reject masks with unused bits set as BadValue.
-    if let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body) {
+    // ChangeKeyboardControl runs both value checks in its handler after
+    // MANAGE; the other masked requests are checked here.
+    if header.opcode != 102
+        && let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body)
+    {
         return emit_x11_error(
             state,
             client_id,
@@ -455,7 +457,9 @@ fn process_request_inner(
     }
     // Per-opcode scalar value-range validation (Group A: fixed-position
     // fields like grab modes, owner_events bool, CopyPlane single-bit).
-    if let Some(bad) = x11::request_lengths::invalid_value(header.opcode, header.data, body) {
+    if header.opcode != 102
+        && let Some(bad) = x11::request_lengths::invalid_value(header.opcode, header.data, body)
+    {
         return emit_x11_error(
             state,
             client_id,

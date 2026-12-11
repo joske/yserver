@@ -5,7 +5,7 @@ use crate::{
         RequestOutcome,
         input_ctl::{
             ModmapChangeOutcome, apply_keymap_change, change_modifier_mapping, fetch_merged_keymap,
-            legacy_keyboard_mapping_notify, modifier_mapping_target,
+            legacy_keyboard_mapping_notify, modifier_mapping_for_device, modifier_mapping_target,
         },
         motion_history_range,
         xi::{
@@ -570,15 +570,11 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
         // `XSetDeviceModifierMapping`; fall back to the backend's
         // shared core map. xts5 SetDeviceModifierMapping-1 sets
         // the map and immediately reads it back.
-        let (kpm, keycodes) = state
-            .xi1_modifier_map
-            .get(&dev)
-            .cloned()
-            .unwrap_or_else(|| {
-                backend
-                    .get_modifier_mapping(origin)
-                    .unwrap_or((0, Vec::new()))
-            });
+        let (kpm, keycodes) = modifier_mapping_for_device(state, dev).unwrap_or_else(|| {
+            backend
+                .get_modifier_mapping(origin)
+                .unwrap_or((0, Vec::new()))
+        });
         debug_assert_eq!(keycodes.len(), 8 * usize::from(kpm));
         let length_words = u32::from(kpm) * 2; // 8*kpm bytes / 4
         // Byte 1 = RepType = X_GetDeviceModifierMapping (Xi/getmmap.c).
@@ -630,8 +626,8 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
         if keycodes.len() != need {
             return xi1_error(state, client_id, sequence, x11::error::BAD_LENGTH, 0, minor);
         }
-        // Xorg `Xi/setmmap.c:108` asks DixManageAccess after the device,
-        // class and request-length checks, before duplicate-keycode checks.
+        // Yserver's device/class/length checks precede its MANAGE check.
+        // Xorg `Xi/setmmap.c:108` asks DixManageAccess before duplicate checks.
         let target = state
             .policies_installed()
             .then(|| modifier_mapping_target(backend, Some(dev)));

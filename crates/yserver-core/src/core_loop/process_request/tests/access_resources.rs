@@ -3053,7 +3053,16 @@ fn window_tree_resource_request_access_calls_follow_site_order() {
                 })
                 .map(|call| call.hook)
                 .collect::<Vec<_>>();
-            assert_eq!(hook_order, [ExtensionHook::Resource, ExtensionHook::Device]);
+            let resource = hook_order
+                .iter()
+                .position(|hook| *hook == ExtensionHook::Resource)
+                .expect("GetMotionEvents checks the window resource");
+            let device = hook_order
+                .iter()
+                .position(|hook| *hook == ExtensionHook::Device)
+                .expect("GetMotionEvents checks the motion-history device");
+            // Mutation: ask the device policy before the window resource policy.
+            assert!(resource < device, "resource check precedes device check");
         }
         let resources = recorded
             .iter()

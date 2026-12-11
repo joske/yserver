@@ -215,8 +215,9 @@ pub(super) fn handle_change_keyboard_control(
             header.opcode,
         );
     }
-    // Xorg `ProcChangeKeyboardControl`, `dix/devices.c:2229` asks once before
-    // applying control changes to the master and its attached devices.
+    // Yserver asks once on the effective master keyboard before validating
+    // control values. Xorg `ProcChangeKeyboardControl`, `dix/devices.c:2229`,
+    // checks each eligible device before applying its control changes.
     if let Decision::Deny(error) = state.check_device(
         client_id,
         crate::xinput::DEVICEID_MASTER_KEYBOARD,
@@ -242,6 +243,11 @@ pub(super) fn handle_change_keyboard_control(
             header.opcode,
         )
     };
+    if let Some(value) = x11::request_lengths::invalid_value_mask(header.opcode, body)
+        .or_else(|| x11::request_lengths::invalid_value(header.opcode, header.data, body))
+    {
+        return bad_value(state, value);
+    }
     let mut ctrl = state.keyboard_control.clone();
     // Sentinel: "no KBLed/KBKey given" → led-mode / auto-repeat-mode
     // apply to all leds / the global flag (Xorg DO_ALL).
@@ -714,11 +720,43 @@ pub(super) enum ModmapChangeOutcome {
 /// Select the effective modifier-map store. Callers guard this lookup with
 /// `policies_installed()` so the no-policy path does not probe the backend.
 pub(super) fn modifier_mapping_target(backend: &dyn Backend, xi_device: Option<u16>) -> u16 {
+    let Some(xi_device) = xi_device else {
+        return crate::xinput::DEVICEID_MASTER_KEYBOARD;
+    };
     if backend.keymap_auto_repeats().is_some() {
         crate::xinput::DEVICEID_MASTER_KEYBOARD
     } else {
-        xi_device.unwrap_or(crate::xinput::DEVICEID_MASTER_KEYBOARD)
+        xi_device
     }
+}
+
+/// Shared XI1 per-device map lookup for the getter and change helper.
+pub(super) fn modifier_mapping_for_device(
+    state: &ServerState,
+    device: u16,
+) -> Option<(u8, Vec<u8>)> {
+    state.xi1_modifier_map.get(&device).cloned()
+}
+
+fn modifier_key_is_down(
+    state: &mut ServerState,
+    client_id: ClientId,
+    access_request: RequestOpcodes,
+    read_checked: &mut bool,
+    keycode: usize,
+) -> Result<bool, crate::access::DenyError> {
+    if !*read_checked {
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::READ,
+            Some(access_request),
+        ) {
+            return Err(error);
+        }
+        *read_checked = true;
+    }
+    Ok(state.keys_down[keycode >> 3] & (1 << (keycode & 7)) != 0)
 }
 
 /// Xorg's `change_modmap` (dix/inpututils.c) for SetModifierMapping and XI
@@ -777,29 +815,22 @@ pub(super) fn change_modifier_mapping(
     {
         return ModmapChangeOutcome::Denied(error);
     }
-    let down = |kc: usize| state.keys_down[kc >> 3] & (1 << (kc & 7)) != 0;
     let mut read_checked =
         target.is_none_or(|device| device == crate::xinput::DEVICEID_MASTER_KEYBOARD);
     for (kc, _) in modmap.iter().enumerate().filter(|(_, m)| **m != 0) {
         if !(MIN_KEYCODE..=MAX_KEYCODE).contains(&kc) {
             return ModmapChangeOutcome::BadValue(u32::try_from(kc).unwrap_or(0));
         }
-        if !read_checked {
-            if let Decision::Deny(error) = state.check_device(
-                client_id,
-                crate::xinput::DEVICEID_MASTER_KEYBOARD,
-                AccessMode::READ,
-                Some(access_request),
-            ) {
-                return ModmapChangeOutcome::Denied(error);
-            }
-            read_checked = true;
-        }
-        if down(kc) {
+        let is_down =
+            match modifier_key_is_down(state, client_id, access_request, &mut read_checked, kc) {
+                Ok(is_down) => is_down,
+                Err(error) => return ModmapChangeOutcome::Denied(error),
+            };
+        if is_down {
             return ModmapChangeOutcome::Busy;
         }
     }
-    let device_map = xi_device.and_then(|dev| state.xi1_modifier_map.get(&dev).cloned());
+    let device_map = xi_device.and_then(|dev| modifier_mapping_for_device(state, dev));
     let current = if let Some(device_map) = device_map {
         Some(device_map)
     } else {
@@ -824,18 +855,13 @@ pub(super) fn change_modifier_mapping(
             if !(MIN_KEYCODE..MAX_KEYCODE).contains(&kc) {
                 continue;
             }
-            if !read_checked {
-                if let Decision::Deny(error) = state.check_device(
-                    client_id,
-                    crate::xinput::DEVICEID_MASTER_KEYBOARD,
-                    AccessMode::READ,
-                    Some(access_request),
-                ) {
-                    return ModmapChangeOutcome::Denied(error);
-                }
-                read_checked = true;
-            }
-            if down(kc) {
+            let is_down =
+                match modifier_key_is_down(state, client_id, access_request, &mut read_checked, kc)
+                {
+                    Ok(is_down) => is_down,
+                    Err(error) => return ModmapChangeOutcome::Denied(error),
+                };
+            if is_down {
                 return ModmapChangeOutcome::Busy;
             }
         }
@@ -922,8 +948,9 @@ pub(super) fn handle_change_keyboard_mapping(
             100,
         );
     }
-    // Xorg `ProcChangeKeyboardMapping`, `dix/devices.c:1869`
-    // (DixManageAccess) checks once on the shared master keymap.
+    // Yserver checks once on the shared master keymap. Xorg
+    // `ProcChangeKeyboardMapping` checks it at `dix/devices.c:1856` and
+    // repeats the check for attached devices at `:1869`.
     if let Decision::Deny(error) = state.check_device(
         client_id,
         crate::xinput::DEVICEID_MASTER_KEYBOARD,

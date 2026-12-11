@@ -514,7 +514,11 @@ fn change_keyboard_mapping_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
 }
 
 fn change_keyboard_control_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    [1_u32.to_le_bytes(), 73_u32.to_le_bytes()].concat()
+    [0x80_u32.to_le_bytes(), 0_u32.to_le_bytes()].concat()
+}
+
+fn invalid_keyboard_control_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [1_u32.to_le_bytes(), 101_u32.to_le_bytes()].concat()
 }
 
 fn change_pointer_control_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
@@ -544,8 +548,15 @@ fn setup_keyboard_mapping(fixture: &mut NotifyFixture, _device: u16) {
 fn setup_xkb_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
     fixture.backend =
         crate::backend::recording::RecordingBackend::new().with_modifier_mapping_xkb();
+    fixture.backend.xkb_info_result = Some((crate::nested::XKB_MAJOR_OPCODE, 85, 0));
+    crate::core_loop::xkb_select::xkb_select_events(&mut fixture.state, CLIENT.0, 0x0100, 0x0002);
     fixture.state.keys_down[1] = 1 << 1;
     fixture.state.modifier_mapping_override = Some((1, vec![8, 0, 0, 0, 0, 0, 0, 0]));
+}
+
+fn setup_keyboard_control(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.backend.xkb_info_result = Some((crate::nested::XKB_MAJOR_OPCODE, 85, 0));
+    crate::core_loop::xkb_select::xkb_select_events(&mut fixture.state, CLIENT.0, 0x0100, 0x0008);
 }
 
 fn observe_pointer_mapping(fixture: &mut NotifyFixture, _device: u16) {
@@ -569,7 +580,12 @@ fn observe_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
 }
 
 fn query_keymap_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    // Mutation: redact QueryKeymap for every denial instead of BadAccess only.
+    // Mutation: zero QueryKeymap on Allow instead of returning the held-key bitmap.
+    // Also catches treating BadValue denial as the BadAccess redaction exception.
+    assert_eq!(
+        runs[1].output.request_streams[0].1[9], 0x02,
+        "Mutation: redact the QueryKeymap bitmap even when access is allowed"
+    );
     let mut bytes = Vec::new();
     x11::write_query_keymap_reply(
         &mut bytes,
@@ -599,14 +615,11 @@ fn query_keymap_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
 }
 
 fn empty_modifier_mapping_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    // Mutation: return the seeded modifier map instead of an empty Success reply.
-    let mut bytes = Vec::new();
-    x11::write_get_modifier_mapping_reply(
-        &mut bytes,
-        ClientByteOrder::LittleEndian,
-        SequenceNumber(11),
-    )
-    .unwrap();
+    // Mutation: set keycodes_per_modifier=1 in the shared empty-reply encoder.
+    let bytes = vec![
+        1, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
     DeviceOutput {
         request_streams: vec![
             (CLIENT, bytes),
@@ -619,14 +632,55 @@ fn empty_modifier_mapping_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> Dev
 }
 
 fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    // Mutation: omit the XKB ModifierMap change from core MappingNotify.
-    assert_eq!(
-        runs[1].output.request_streams[0].1.first(),
-        Some(&34),
-        "allowed XKB modifier-map writes emit MappingNotify"
+    // Mutation: leak XkbMapNotify on denial without writing the map or calling the backend.
+    let allowed = &runs[1].output.request_streams[0].1;
+    assert!(
+        allowed
+            .chunks_exact(32)
+            .any(|event| event[0] == 85 && event[1] == x11::XKB_MAP_NOTIFY_TYPE),
+        "Mutation: omit XkbMapNotify from an allowed modifier-map write"
+    );
+    assert!(
+        allowed
+            .chunks_exact(32)
+            .any(|event| event[0] == 34 && event[1] == 0),
+        "allowed XKB modifier-map writes emit core MappingNotify"
     );
     DeviceOutput {
         request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
+fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: update repeat state and emit ControlsNotify before honoring denial.
+    assert!(
+        runs[1].output.request_streams[0]
+            .1
+            .chunks_exact(32)
+            .any(|event| event[0] == 85 && event[1] == x11::XKB_CONTROLS_NOTIFY_TYPE),
+        "Mutation: omit ControlsNotify after an allowed repeat-state change"
+    );
+    let mut bytes = Vec::new();
+    for sequence in [11, 12] {
+        x11::write_error(
+            &mut bytes,
+            ClientByteOrder::LittleEndian,
+            SequenceNumber(sequence),
+            row.denial.error.code,
+            row.denial.error.value,
+            0,
+            row.requests[0].opcodes.major,
+        )
+        .unwrap();
+    }
+    DeviceOutput {
+        request_streams: vec![
+            (CLIENT, bytes),
+            (ClientId(2), Vec::new()),
+            (ClientId(3), Vec::new()),
+        ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
     }
@@ -745,14 +799,22 @@ fn core_controls_and_mappings_use_device_policy() {
 
     let mut change_keyboard_control = row(
         "ChangeKeyboardControl",
-        no_action,
+        setup_keyboard_control,
         core_opcodes(102),
-        change_keyboard_control_body,
+        invalid_keyboard_control_body,
         3,
         AccessMode::MANAGE,
         observe_keyboard_control,
     );
     change_keyboard_control.requests[0].data = Some(0);
+    change_keyboard_control.requests.push(DeviceRequest {
+        opcodes: core_opcodes(102),
+        body: change_keyboard_control_body,
+        data: Some(0),
+    });
+    change_keyboard_control.expected_calls =
+        vec![expected_call(3, AccessMode::MANAGE, core_opcodes(102)); 2];
+    change_keyboard_control.expected_denial = Some(keyboard_control_denial);
 
     let mut set_pointer_mapping = row(
         "SetPointerMapping",
@@ -842,7 +904,7 @@ fn core_controls_and_mappings_use_device_policy() {
         change_pointer_control, // Mutation: check MANAGE after changing pointer controls.
         set_modifier_mapping, // Mutation: check MANAGE after the modifier map write.
         change_keyboard_mapping, // Mutation: repeat MANAGE once for each effective slave.
-        change_keyboard_control, // Mutation: check MANAGE after changing keyboard controls.
+        change_keyboard_control, // Mutation: let the dispatcher reject percent=101 before MANAGE.
         bell,         // Mutation: use MANAGE rather than BELL for Bell.
         get_motion_events, // Mutation: use GET_ATTR rather than READ for motion history.
     ]);
