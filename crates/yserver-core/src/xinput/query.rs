@@ -49,15 +49,17 @@ pub(crate) fn encode_reply(
     for (index, device) in devices.iter().enumerate() {
         let (use_type, attachment, class) = device_descriptor(device)?;
         let can_read = readable.is_none_or(|decisions| decisions[index]);
-        let class_data = class_data_for_device(device, class_data, can_read);
         let (classes, num_classes) = match class {
-            DeviceClass::Pointer => build_pointer_classes_for_shape(
-                byte_order,
-                device.class_sourceid,
-                class_data,
-                device.class_shape,
-                true,
-            ),
+            DeviceClass::Pointer => {
+                let class_data = class_data_for_device(device, class_data, can_read);
+                build_pointer_classes_for_shape(
+                    byte_order,
+                    device.class_sourceid,
+                    class_data,
+                    device.class_shape,
+                    true,
+                )
+            }
             DeviceClass::Keyboard => build_key_classes(byte_order, device.class_sourceid),
         };
         write_device_info(
@@ -86,21 +88,19 @@ fn class_data_for_device(
     common: XiQueryClassData,
     can_read: bool,
 ) -> XiQueryClassData {
-    let mut data = if device.id == super::DEVICEID_MASTER_POINTER {
-        common
+    let (button_state, scroll) = if !can_read {
+        (0, [-1, -1])
+    } else if device.id == super::DEVICEID_MASTER_POINTER {
+        (common.button_state, common.scroll)
     } else {
-        XiQueryClassData {
-            button_state: device.buttons_down,
-            scroll: device.scroll_axis_values,
-            ..common
-        }
+        (device.buttons_down, device.scroll_axis_values)
     };
-    if !can_read {
-        data.button_state = 0;
-        data.pointer = (-1, -1);
-        data.scroll = [-1, -1];
+    XiQueryClassData {
+        button_state,
+        pointer: if can_read { common.pointer } else { (-1, -1) },
+        scroll,
+        ..common
     }
-    data
 }
 
 fn device_descriptor(device: &XiDevice) -> io::Result<(u16, u16, DeviceClass)> {

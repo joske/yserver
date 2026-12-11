@@ -230,7 +230,7 @@ pub(super) fn handle_xi_query_device(
             ClientByteOrder::LittleEndian => u16::from_le_bytes([body[0], body[1]]),
             ClientByteOrder::BigEndian => u16::from_be_bytes([body[0], body[1]]),
         };
-        let devices = match state.xi_devices.query(request_device_id) {
+        let mut devices = match state.xi_devices.query(request_device_id) {
             Ok(devices) => devices,
             Err(crate::xinput::XiQueryError::BadDevice(device_id)) => {
                 return emit_x11_error_with_minor(
@@ -244,37 +244,40 @@ pub(super) fn handle_xi_query_device(
                 );
             }
         };
-        let mut accessible_devices = Vec::new();
         let mut readable_devices = Vec::new();
         if state.policies_installed() {
             // Xorg 21.1.24 Xi/xiquerydevice.c:181 checks GET_ATTR while
             // selecting records; concrete queries return that error, while
             // wildcard queries leave the denied device out.
-            accessible_devices.reserve(devices.len());
-            for device in &devices {
+            let mut concrete_denial = None;
+            devices.retain(|device| {
                 match state.check_device(
                     client_id,
                     device.id,
                     AccessMode::GET_ATTR,
                     Some(access_request),
                 ) {
-                    Decision::Allow => accessible_devices.push(*device),
+                    Decision::Allow => true,
                     Decision::Deny(error) if request_device_id > 1 => {
-                        return super::props::emit_device_access_denial(
-                            state,
-                            client_id,
-                            sequence,
-                            access_request,
-                            error,
-                        );
+                        concrete_denial = Some(error);
+                        false
                     }
-                    Decision::Deny(_) => {}
+                    Decision::Deny(_) => false,
                 }
+            });
+            if let Some(error) = concrete_denial {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
             }
             // Xorg 21.1.24 Xi/xiquerydevice.c:578 performs READ only after
             // the GET_ATTR selection pass; its denial redacts live values.
-            readable_devices.reserve(accessible_devices.len());
-            for device in &accessible_devices {
+            readable_devices.reserve(devices.len());
+            for device in &devices {
                 readable_devices.push(matches!(
                     state.check_device(
                         client_id,
@@ -315,7 +318,7 @@ pub(super) fn handle_xi_query_device(
             scroll: state.scroll_axis_value,
         };
         let (devices, readable) = if state.policies_installed() {
-            (&accessible_devices[..], Some(&readable_devices[..]))
+            (&devices[..], Some(&readable_devices[..]))
         } else {
             (&devices[..], None)
         };

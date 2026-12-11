@@ -435,15 +435,16 @@ pub(super) fn handle_xi_get_selected_events(
             // and master ids, not per-device records to authorize here.
             selected.retain(|(dev, _)| {
                 *dev <= 2
-                    || matches!(
-                        state.check_device(
-                            client_id,
-                            *dev,
-                            AccessMode::GET_ATTR,
-                            Some(access_request),
-                        ),
-                        crate::access::Decision::Allow
-                    )
+                    || (state.xi_devices.device(*dev).is_some()
+                        && matches!(
+                            state.check_device(
+                                client_id,
+                                *dev,
+                                AccessMode::GET_ATTR,
+                                Some(access_request),
+                            ),
+                            crate::access::Decision::Allow
+                        ))
             });
         }
         let mut masks = Vec::new();
@@ -1177,6 +1178,8 @@ pub(super) fn handle_xi1_send_extension_event(
         // XSendExtensionEvent-20 sends a stale window + bogus class
         // and expects the BadClass.
         let classes_off = 12 + num_events * 32;
+        let policies_installed = state.policies_installed();
+        let mut checked_devices = Vec::new();
         // The XI swap table for minor 31 marks everything past the
         // header as `OpaqueTail` because the per-event payload
         // (the sender's byte order, like core SendEvent's xEvent
@@ -1196,7 +1199,8 @@ pub(super) fn handle_xi1_send_extension_event(
             let Some(class) = read_class(off) else {
                 break;
             };
-            if !xi1_device_valid(&state.xi_devices, xi1_event_class_device(class)) {
+            let device = xi1_event_class_device(class);
+            if !xi1_device_valid(&state.xi_devices, device) {
                 return xi1_error(
                     state,
                     client_id,
@@ -1206,31 +1210,21 @@ pub(super) fn handle_xi1_send_extension_event(
                     minor,
                 );
             }
-        }
-        if state.policies_installed() {
-            // Xorg 21.1.24 Xi/grabdev.c:171-198 uses each distinct concrete
-            // class device after class validation and before SendEvent.
-            let mut checked_devices = Vec::new();
-            for i in 0..class_count {
-                let off = classes_off + i * 4;
-                let Some(class) = read_class(off) else {
-                    break;
-                };
-                let device = xi1_event_class_device(class);
-                if !checked_devices.contains(&device) {
-                    if let crate::access::Decision::Deny(error) =
-                        state.check_device(client_id, device, AccessMode::USE, Some(access_request))
-                    {
-                        return super::props::emit_device_access_denial(
-                            state,
-                            client_id,
-                            sequence,
-                            access_request,
-                            error,
-                        );
-                    }
-                    checked_devices.push(device);
+            // Xorg 21.1.24 Xi/grabdev.c:185 checks each valid class device
+            // as it walks the list, before it examines a later class.
+            if policies_installed && !checked_devices.contains(&device) {
+                if let crate::access::Decision::Deny(error) =
+                    state.check_device(client_id, device, AccessMode::USE, Some(access_request))
+                {
+                    return super::props::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
                 }
+                checked_devices.push(device);
             }
         }
         // Like core SendEvent, destination accepts the specials
