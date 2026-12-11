@@ -472,7 +472,8 @@ pub(super) fn handle_xi_get_focus(
         if !xi1_device_has_keys(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, XI1_ERROR_BAD_DEVICE, 0, minor);
         }
-        // Xorg `Xi/xisetdevfocus.c:98` asks GET_FOCUS on the concrete keyboard.
+        // Xorg `Xi/xisetdevfocus.c:98` asks GET_FOCUS before its focus-class
+        // check; this keyboard-only lookup gate is yserver's.
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
         {

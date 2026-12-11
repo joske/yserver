@@ -1,5 +1,5 @@
 use crate::{
-    access::{AccessMode, Decision, DenyError, RequestOpcodes},
+    access::{AccessMode, Decision, RequestOpcodes},
     backend::Backend,
     core_loop::process_request::{
         RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_x11_error_with_minor,
@@ -18,25 +18,7 @@ use yserver_protocol::{
     x11::{AtomId, ClientByteOrder, ClientId, SequenceNumber},
 };
 
-// Keep the policy's X error code and value unchanged for each XI minor.
-pub(in crate::core_loop::process_request) fn emit_device_access_denial(
-    state: &mut ServerState,
-    client_id: ClientId,
-    sequence: SequenceNumber,
-    request: RequestOpcodes,
-    error: DenyError,
-) -> io::Result<RequestOutcome> {
-    // The denial error's code and value are policy-owned.
-    emit_x11_error_with_minor(
-        state,
-        client_id,
-        sequence,
-        error.code,
-        error.value,
-        u16::from(request.minor),
-        request.major,
-    )
-}
+pub(in crate::core_loop::process_request) use crate::core_loop::process_request::emit_device_access_denial;
 
 pub(super) fn handle_xi_list_properties(
     state: &mut ServerState,

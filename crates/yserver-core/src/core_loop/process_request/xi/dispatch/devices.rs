@@ -246,9 +246,8 @@ pub(super) fn handle_xi_query_device(
         };
         let mut readable_devices = Vec::new();
         if state.policies_installed() {
-            // Xorg 21.1.24 Xi/xiquerydevice.c:181 checks GET_ATTR while
-            // selecting records; concrete queries return that error, while
-            // wildcard queries leave the denied device out.
+            // Xorg 21.1.24 Xi/xiquerydevice.c:83 checks GET_ATTR at concrete
+            // lookup; :181 filters wildcard records, which yserver omits.
             let mut concrete_denial = None;
             devices.retain(|device| {
                 match state.check_device(

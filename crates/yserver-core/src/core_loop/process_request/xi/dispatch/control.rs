@@ -5,7 +5,7 @@ use crate::{
         RequestOutcome,
         input_ctl::{
             ModmapChangeOutcome, apply_keymap_change, change_modifier_mapping, fetch_merged_keymap,
-            legacy_keyboard_mapping_notify, modifier_mapping_for_device, modifier_mapping_target,
+            legacy_keyboard_mapping_notify, modifier_mapping_target,
         },
         motion_history_range,
         xi::{
@@ -666,11 +666,12 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
         if !xi1_device_has_keys(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
         }
+        let modifier_map = state.xi1_modifier_map.get(&dev);
         // Xorg uses `DixGetAttrAccess` (`Xi/getmmap.c:96`). The
         // per-device map is selected when present; its fallback is shared
         // keyboard-master state on 3. Do the probe only with a policy.
         if state.policies_installed() {
-            let target = if state.xi1_modifier_map.contains_key(&dev) {
+            let target = if modifier_map.is_some() {
                 dev
             } else {
                 crate::xinput::DEVICEID_MASTER_KEYBOARD
@@ -694,11 +695,14 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
         // `XSetDeviceModifierMapping`; fall back to the backend's
         // shared core map. xts5 SetDeviceModifierMapping-1 sets
         // the map and immediately reads it back.
-        let (kpm, keycodes) = modifier_mapping_for_device(state, dev).unwrap_or_else(|| {
-            backend
-                .get_modifier_mapping(origin)
-                .unwrap_or((0, Vec::new()))
-        });
+        let (kpm, keycodes) = modifier_map.map_or_else(
+            || {
+                backend
+                    .get_modifier_mapping(origin)
+                    .unwrap_or((0, Vec::new()))
+            },
+            |(kpm, keycodes)| (*kpm, keycodes.clone()),
+        );
         debug_assert_eq!(keycodes.len(), 8 * usize::from(kpm));
         let length_words = u32::from(kpm) * 2; // 8*kpm bytes / 4
         // Byte 1 = RepType = X_GetDeviceModifierMapping (Xi/getmmap.c).

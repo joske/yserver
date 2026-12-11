@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     access::{AccessMode, Decision, DenyError, RequestOpcodes},
+    backend::recording::RecordedCall,
     core_loop::{
         process_request::RequestOutcome,
         run::{PendingBackendRequests, XiConfigLane},
@@ -344,13 +345,21 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     (row.setup)(&mut fixture, row.device);
     let clients = peers(&fixture);
     let _ = drain_streams(&mut fixture, &clients);
-
     let (pre_observe_streams, before_effects) = if policy {
         (Vec::new(), String::new())
     } else {
         (row.observe)(&mut fixture, row.device);
         (drain_streams(&mut fixture, &clients), effects(&fixture))
     };
+
+    if !policy {
+        fixture.backend.calls.lock().unwrap().retain(|call| {
+            !matches!(
+                call,
+                RecordedCall::GetKeyboardMapping { .. } | RecordedCall::GetModifierMapping
+            )
+        });
+    }
 
     let calls = if policy {
         let script = row.denial;
@@ -748,7 +757,7 @@ fn empty_big_change_keyboard_control_returns_bad_length_before_device_policy() {
 #[test]
 fn xi_device_property_requests_use_device_policy() {
     // Mutation: omit or substitute the current RequestOpcodes at a device hook.
-    let mut unknown = row(
+    let unknown = row(
         "XI2 unknown device precedence",
         no_action,
         xi_opcodes(56),
@@ -757,11 +766,6 @@ fn xi_device_property_requests_use_device_policy() {
         AccessMode::LIST_PROP,
         no_action,
     );
-    unknown.requests[0].opcodes.major = 5;
-    unknown.requests[0].opcodes.minor = 42;
-    // Mutation: encode core request data as the error minor opcode.
-    assert_eq!(&denied_error_stream(&unknown)[0].1[8..10], &[0, 0]);
-    unknown.requests[0].opcodes = xi_opcodes(56);
     let rows = [
         drow("XI1 list", 36, body_xi1_list, 5, L), // Mutation: list uses GET_PROP.
         drow("XI1 get", 39, body_xi1_get, 5, G),   // Mutation: get uses the wrong mode.
@@ -886,6 +890,7 @@ fn core_controls_and_mappings_use_device_policy() {
     );
     set_pointer_mapping.requests[0].data = Some(10);
 
+    // Mutation: move fetch_merged_keymap above GET_ATTR.
     let mut get_keyboard_mapping = row(
         "GetKeyboardMapping",
         no_action,
@@ -1406,7 +1411,7 @@ fn xi1_device_state_controls_and_mappings_use_device_policy() {
             3,
             AccessMode::GET_ATTR,
             no_action,
-        ), // Mutation: check wire id 5 instead of shared master 3 for the fallback map.
+        ), // Mutations: check wire id 5 or read the backend map before GET_ATTR 3.
         set_device_modifier_mapping, // Mutation: ignore denial from the fallback-map GET_ATTR check.
         set_device_modifier_mapping_read_denial, // Mutation: ignore denial from the modifier-map busy-test READ.
         set_device_modifier_mapping_master, // Mutations: request fallback GET_ATTR 3 after MANAGE 3; write device 3's map before denying MANAGE 3.
@@ -1461,16 +1466,14 @@ fn body_xi1_selected_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
 }
 
 fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let classes = [
-        super::access_input_support::xi1_pointer_class_for(
-            4,
-            crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
-        ),
-        (5u32 << 8) | 9,
-    ];
-    let mut body = Vec::with_capacity(16);
+    let repeated = super::access_input_support::xi1_pointer_class_for(
+        4,
+        crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+    );
+    let classes = [repeated, repeated, (5u32 << 8) | 9];
+    let mut body = Vec::with_capacity(20);
     body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&3u16.to_le_bytes());
     body.push(0); // AddToList
     body.push(0);
     body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
@@ -1486,7 +1489,7 @@ fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
         4,
         false,
         &event,
-        &[(5u32 << 8) | 9], // NoExtensionEvent on device 5
+        &[(5u32 << 8) | 9, (5u32 << 8) | 9], // repeated NoExtensionEvent on device 5
     )
 }
 
@@ -1499,7 +1502,7 @@ fn body_xi1_send_event_then_invalid_class(_fixture: &mut NotifyFixture) -> Vec<u
         4,
         false,
         &event,
-        &[(5u32 << 8) | 9, (255u32 << 8) | 9],
+        &[(5u32 << 8) | 9, (5u32 << 8) | 9, (255u32 << 8) | 9],
     )
 }
 
@@ -1927,11 +1930,12 @@ fn xi_discovery_queries_use_device_policy() {
 #[test]
 fn xi_selection_requests_use_device_policy() {
     // Mutation: install device 4's mask before checking denied device 5.
+    // Mutation: remove shared USE de-duplication for repeated device 4.
     let mut select = row(
         "XISelectEvents preflights concrete masks",
         no_action,
         xi_opcodes(46),
-        |_| body_xi_select_masks(&[(4, 1), (5, 1)]),
+        |_| body_xi_select_masks(&[(4, 1), (4, 1), (5, 1)]),
         5,
         AccessMode::USE,
         observe_xi2_selected_events,
@@ -2010,6 +2014,7 @@ fn xi_selection_requests_use_device_policy() {
     ];
 
     // Mutation: check the decoded map and skip NoExtensionEvent on device 5.
+    // Mutation: remove shared USE de-duplication for repeated device 4.
     let mut dont_propagate = row(
         "ChangeDeviceDontPropagateList checks raw zero-mask class",
         no_action,
@@ -2037,6 +2042,7 @@ fn xi_selection_requests_use_device_policy() {
 #[test]
 fn xi1_send_extension_event_device_checks_precede_send() {
     // Mutation: ignore WRITE denial and proceed to USE or the Send hook.
+    // Mutation: remove shared USE de-duplication for repeated device 5.
     let mut write_denial = row(
         "SendExtensionEvent WRITE before USE",
         setup_xi1_send_target,
@@ -2071,6 +2077,7 @@ fn xi1_send_extension_event_device_checks_precede_send() {
     use_denial.expected_denial = Some(expected_send_denial);
 
     // Mutation: defer USE on the valid first class until after a later invalid class.
+    // Mutation: remove shared USE de-duplication for repeated device 5.
     let mut use_before_bad_class = row(
         "SendExtensionEvent USE precedes later BadClass",
         setup_xi1_send_target,

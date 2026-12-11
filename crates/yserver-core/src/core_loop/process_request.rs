@@ -454,14 +454,7 @@ fn process_request_inner(
             Some(access_request),
         )
     {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            header.opcode,
-        );
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     if let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body) {
         return emit_x11_error(
@@ -1553,6 +1546,28 @@ pub(super) fn emit_x11_error_with_minor(
         major_opcode,
     )?;
     Ok(write_to_client(client, client_id, &buf))
+}
+
+pub(in crate::core_loop) fn emit_device_access_denial(
+    state: &mut ServerState,
+    client_id: ClientId,
+    sequence: SequenceNumber,
+    request: crate::access::RequestOpcodes,
+    error: crate::access::DenyError,
+) -> io::Result<RequestOutcome> {
+    emit_x11_error_with_minor(
+        state,
+        client_id,
+        sequence,
+        error.code,
+        error.value,
+        u16::from(if request.major < 128 {
+            0
+        } else {
+            request.minor
+        }),
+        request.major,
+    )
 }
 
 fn log_void(

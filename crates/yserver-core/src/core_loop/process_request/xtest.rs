@@ -314,14 +314,12 @@ fn dispatch_fake_input_with_body(
             AccessMode::WRITE,
             Some(access_request),
         ) {
-            return emit_x11_error_with_minor(
+            return super::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
-                error.code,
-                error.value,
-                u16::from(access_request.minor),
-                header.opcode,
+                access_request,
+                error,
             );
         }
         // Check the event's device class before the DeviceMotion valuator

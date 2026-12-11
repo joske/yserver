@@ -6,7 +6,7 @@ use crate::{
         process_request::{
             FOCUS_CHANGE_MASK, RequestOutcome, XI2_MAJOR_OPCODE, emit_x11_error,
             emit_x11_error_with_minor, write_to_client,
-            xi::{XI1_ERROR_BAD_DEVICE, emit_xi_device_access_denial, xi1_error},
+            xi::{XI1_ERROR_BAD_DEVICE, xi1_error},
         },
     },
     resources::ROOT_WINDOW,
@@ -57,7 +57,7 @@ pub(super) fn handle_xi_warp_pointer(
         AccessMode::WRITE,
         Some(access_request),
     ) {
-        return emit_xi_device_access_denial(state, client_id, sequence, access_request, error);
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let req = WarpRequest {
         src: ResourceId(u32_at(0)),
@@ -122,14 +122,7 @@ pub(super) fn handle_get_input_focus(
         AccessMode::GET_FOCUS,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     debug!("client {} #{} GetInputFocus", client_id.0, sequence.0);
     let focus = state.core_focus;
@@ -505,7 +498,13 @@ pub(super) fn handle_query_pointer(
         Decision::Allow => backend.query_pointer(origin).ok().filter(|p| p.same_screen),
         Decision::Deny(error) if error.code == x11::error::BAD_ACCESS => None,
         Decision::Deny(error) => {
-            return emit_x11_error(state, client_id, sequence, error.code, error.value, 38);
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
     };
     let reply_data = if let Some(pointer) = pointer {
@@ -588,7 +587,13 @@ pub(super) fn handle_warp_pointer(
             AccessMode::WRITE,
             Some(access_request),
         ) {
-            return emit_x11_error(state, client_id, sequence, error.code, error.value, 41);
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         let rd16 = |o: usize| i16::from_le_bytes([body[o], body[o + 1]]);
         let rdu16 = |o: usize| u16::from_le_bytes([body[o], body[o + 1]]);

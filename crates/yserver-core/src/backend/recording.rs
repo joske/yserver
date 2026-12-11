@@ -38,6 +38,11 @@ use crate::{
 /// assert against `Vec<RecordedCall>` snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedCall {
+    GetKeyboardMapping {
+        first_keycode: u8,
+        count: u8,
+    },
+    GetModifierMapping,
     /// The backend input-session cleanup hook ran at a generation boundary.
     ResetInputSession,
     /// A key event handed to `on_host_input`; `repeat` distinguishes
@@ -3143,9 +3148,13 @@ impl Backend for RecordingBackend {
     fn get_keyboard_mapping(
         &mut self,
         _origin: Option<OriginContext>,
-        _first_keycode: u8,
+        first_keycode: u8,
         count: u8,
     ) -> io::Result<(u8, Vec<u32>)> {
+        self.record(RecordedCall::GetKeyboardMapping {
+            first_keycode,
+            count,
+        });
         // Two keysyms per code, all set to NoSymbol.
         Ok((2, vec![0; usize::from(count) * 2]))
     }
@@ -3193,6 +3202,7 @@ impl Backend for RecordingBackend {
         &mut self,
         _origin: Option<OriginContext>,
     ) -> io::Result<(u8, Vec<u8>)> {
+        self.record(RecordedCall::GetModifierMapping);
         Ok((0, Vec::new()))
     }
 

@@ -658,14 +658,7 @@ pub(super) fn handle_get_motion_events(
         AccessMode::READ,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let (width, height, border) = (win.width, win.height, win.border_width);
     let (origin_x, origin_y) = state.resources.window_absolute_position(window);

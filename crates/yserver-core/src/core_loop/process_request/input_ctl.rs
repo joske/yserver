@@ -33,13 +33,12 @@ pub(super) fn handle_query_keymap(
         Decision::Allow => state.keys_down,
         Decision::Deny(error) if error.code == x11::error::BAD_ACCESS => [0; 32],
         Decision::Deny(error) => {
-            return emit_x11_error(
+            return super::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
-                error.code,
-                error.value,
-                access_request.major,
+                access_request,
+                error,
             );
         }
     };
@@ -66,14 +65,7 @@ pub(super) fn handle_get_pointer_mapping(
         AccessMode::GET_ATTR,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     // Xorg reads PickPointer(client)->button->numButtons and its map
     // (`dix/devices.c:1994-2016`).
@@ -134,14 +126,7 @@ pub(super) fn handle_get_keyboard_control(
         AccessMode::GET_ATTR,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let kc = state.keyboard_control.clone();
     let Some(client) = state.clients.get_mut(&client_id.0) else {
@@ -397,13 +382,12 @@ pub(super) fn handle_bell(
         AccessMode::BELL,
         Some(RequestOpcodes::for_request(header)),
     ) {
-        return emit_x11_error(
+        return super::emit_device_access_denial(
             state,
             client_id,
             sequence,
-            error.code,
-            error.value,
-            header.opcode,
+            RequestOpcodes::for_request(header),
+            error,
         );
     }
     Ok(RequestOutcome::Handled)
@@ -484,13 +468,12 @@ pub(super) fn handle_change_pointer_control(
         AccessMode::MANAGE,
         Some(RequestOpcodes::for_request(header)),
     ) {
-        return emit_x11_error(
+        return super::emit_device_access_denial(
             state,
             client_id,
             sequence,
-            error.code,
-            error.value,
-            header.opcode,
+            RequestOpcodes::for_request(header),
+            error,
         );
     }
     state.pointer_control = ctrl;
@@ -514,14 +497,7 @@ pub(super) fn handle_get_pointer_control(
         AccessMode::GET_ATTR,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let pc = state.pointer_control.clone();
     let Some(client) = state.clients.get_mut(&client_id.0) else {
@@ -595,13 +571,12 @@ pub(super) fn handle_set_pointer_mapping(
         AccessMode::MANAGE,
         Some(RequestOpcodes::for_request(header)),
     ) {
-        return emit_x11_error(
+        return super::emit_device_access_denial(
             state,
             client_id,
             sequence,
-            error.code,
-            error.value,
-            header.opcode,
+            RequestOpcodes::for_request(header),
+            error,
         );
     }
     state.pointer_mapping_override = Some(map.to_vec());
@@ -653,13 +628,12 @@ pub(super) fn handle_set_modifier_mapping(
         ModmapChangeOutcome::Success => 0,
         ModmapChangeOutcome::Busy => 1,
         ModmapChangeOutcome::Denied(error) => {
-            return emit_x11_error(
+            return super::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
-                error.code,
-                error.value,
-                header.opcode,
+                RequestOpcodes::for_request(header),
+                error,
             );
         }
         ModmapChangeOutcome::BadValue(value) => {
@@ -934,13 +908,12 @@ pub(super) fn handle_change_keyboard_mapping(
         AccessMode::MANAGE,
         Some(RequestOpcodes::for_request(header)),
     ) {
-        return emit_x11_error(
+        return super::emit_device_access_denial(
             state,
             client_id,
             sequence,
-            error.code,
-            error.value,
-            header.opcode,
+            RequestOpcodes::for_request(header),
+            error,
         );
     }
     // XkbApplyMappingChange changes nothing (and notifies nothing) for zero keys.
@@ -1138,14 +1111,7 @@ pub(super) fn handle_get_keyboard_mapping(
         AccessMode::GET_ATTR,
         Some(access_request),
     ) {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            error.code,
-            error.value,
-            access_request.major,
-        );
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     let first_keycode = body.first().copied().unwrap_or(8);
     let keycode_count = body.get(1).copied().unwrap_or(0);
