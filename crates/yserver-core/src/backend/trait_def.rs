@@ -3284,6 +3284,7 @@ pub trait Backend {
     /// validated, MappingBusy already refused by the core loop). `None` = no
     /// XKB keymap here; the core loop stores the map itself
     /// (`ServerState::modifier_mapping_override`).
+    /// This must stay paired with `keymap_auto_repeats`: `Some` claims the shared XKB map.
     fn set_modifier_mapping(&mut self, _modmap: &[u8; 256]) -> Option<KeyboardMappingChange> {
         None
     }

@@ -3040,7 +3040,27 @@ fn window_tree_resource_request_access_calls_follow_site_order() {
             bytes.first().is_none_or(|first| *first != 0),
             "{label} unexpectedly returned an X error: {bytes:02x?}"
         );
-        let actual = expected_resource_checks(&calls.lock().unwrap());
+        let recorded = calls.lock().unwrap();
+        if label == "get_motion_events" {
+            let hook_order = recorded
+                .iter()
+                .filter(|call| {
+                    call.request
+                        == Some(RequestOpcodes {
+                            major: opcode,
+                            minor: 0,
+                        })
+                })
+                .map(|call| call.hook)
+                .collect::<Vec<_>>();
+            assert_eq!(hook_order, [ExtensionHook::Resource, ExtensionHook::Device]);
+        }
+        let resources = recorded
+            .iter()
+            .filter(|call| call.hook == ExtensionHook::Resource)
+            .cloned()
+            .collect::<Vec<_>>();
+        let actual = expected_resource_checks(&resources);
         let expected = expected
             .into_iter()
             .map(|(id, kind, mode)| {

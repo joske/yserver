@@ -119,6 +119,7 @@ pub enum RecordedCall {
     XkbProxy {
         minor: u8,
     },
+    SetModifierMapping,
     QueryPointer,
     ReleaseRedirectedBacking(u32),
     RetainBackingStorage(u32),
@@ -563,6 +564,9 @@ pub struct RecordingBackend {
     /// by `xkb_info`. `None` (the default) keeps XKB unavailable in tests
     /// that do not explicitly model a host XKB extension.
     pub xkb_info_result: Option<(u8, u8, u8)>,
+    /// Give modifier-map tests a shared XKB keymap without enabling unrelated
+    /// XKB request paths or events.
+    modifier_mapping_xkb: bool,
     /// One scripted XKB Set* result returned by `xkb_set`, then consumed.
     pub xkb_set_outcome: Option<crate::backend::XkbSetOutcome>,
     /// Lit and defined XKB indicator masks returned by `xkb_indicators`.
@@ -847,6 +851,7 @@ impl RecordingBackend {
             vidmode_gamma: None,
             xkb_rules_names: None,
             xkb_info_result: None,
+            modifier_mapping_xkb: false,
             xkb_set_outcome: None,
             xkb_indicators_result: (0, 0),
             keymap_rmlvo_result: None,
@@ -981,6 +986,13 @@ impl RecordingBackend {
     #[must_use]
     pub fn with_xkb_set_outcome(mut self, outcome: crate::backend::XkbSetOutcome) -> Self {
         self.xkb_set_outcome = Some(outcome);
+        self
+    }
+
+    /// Model the paired shared XKB map hooks for modifier-map access tests.
+    #[must_use]
+    pub fn with_modifier_mapping_xkb(mut self) -> Self {
+        self.modifier_mapping_xkb = true;
         self
     }
 
@@ -3123,6 +3135,35 @@ impl Backend for RecordingBackend {
     ) -> io::Result<(u8, Vec<u32>)> {
         // Two keysyms per code, all set to NoSymbol.
         Ok((2, vec![0; usize::from(count) * 2]))
+    }
+
+    fn set_modifier_mapping(
+        &mut self,
+        _modmap: &[u8; 256],
+    ) -> Option<crate::backend::KeyboardMappingChange> {
+        if !self.modifier_mapping_xkb {
+            return None;
+        }
+        self.record(RecordedCall::SetModifierMapping);
+        Some(crate::backend::KeyboardMappingChange {
+            map_notify: yserver_protocol::x11::XkbMapNotify {
+                changed: 0x0004, // XkbModifierMapMask, xkb_select.rs:30.
+                first_mod_map_key: 8,
+                n_mod_map_keys: 248,
+                ..Default::default()
+            },
+            num_groups: 0,
+            enabled_controls: 0,
+            repeats: Vec::new(),
+            indicator_map_changed: 0,
+            indicator_state: 0,
+            compat_changed_groups: 0,
+            compat_total_si: 0,
+        })
+    }
+
+    fn keymap_auto_repeats(&self) -> Option<[u8; 32]> {
+        self.modifier_mapping_xkb.then_some([0; 32])
     }
 
     fn get_modifier_mapping(

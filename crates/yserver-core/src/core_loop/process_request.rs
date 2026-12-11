@@ -494,15 +494,15 @@ fn process_request_inner(
         127 => log_void(client_id, sequence, "NoOperation"),
         // ── trivial replies (no state mutation, no body parsing) ──
         43 => handle_get_input_focus(state, client_id, sequence),
-        44 => handle_query_keymap(state, client_id, sequence),
-        103 => handle_get_keyboard_control(state, client_id, sequence),
-        106 => handle_get_pointer_control(state, client_id, sequence),
+        44 => handle_query_keymap(state, client_id, sequence, access_request),
+        103 => handle_get_keyboard_control(state, client_id, sequence, access_request),
+        106 => handle_get_pointer_control(state, client_id, sequence, access_request),
         108 => handle_get_screen_saver(state, client_id, sequence),
         110 => handle_list_hosts(state, client_id, sequence),
         // ── host access control (`xhost`) ──
         109 => handle_change_hosts(state, client_id, sequence, header, body),
         111 => handle_set_access_control(state, client_id, sequence, header),
-        117 => handle_get_pointer_mapping(state, client_id, sequence),
+        117 => handle_get_pointer_mapping(state, client_id, sequence, access_request),
         // ── replies backed by small or backend-owned state ──
         39 => handle_get_motion_events(state, client_id, sequence, access_request, body),
         51 => handle_set_font_path(state, backend, origin, client_id, sequence, header, body),
@@ -572,7 +572,9 @@ fn process_request_inner(
             access_request,
             body,
         ),
-        119 => handle_get_modifier_mapping(state, backend, origin, client_id, sequence),
+        119 => {
+            handle_get_modifier_mapping(state, backend, origin, client_id, sequence, access_request)
+        }
         // ── selections + SendEvent (cross-client fanout) ──
         22 => handle_set_selection_owner(state, client_id, sequence, access_request, body),
         24 => handle_convert_selection(state, client_id, sequence, access_request, body),
@@ -608,7 +610,15 @@ fn process_request_inner(
         92 => handle_lookup_color(state, client_id, sequence, access_request, body),
         // ── keyboard mapping (server-wide MappingNotify + backend proxy) ──
         100 => handle_change_keyboard_mapping(state, backend, client_id, sequence, header, body),
-        101 => handle_get_keyboard_mapping(state, backend, origin, client_id, sequence, body),
+        101 => handle_get_keyboard_mapping(
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            access_request,
+            body,
+        ),
         // ── save-set + cursor lifecycle ──
         6 => handle_change_save_set(state, client_id, sequence, header, body),
         95 => handle_free_cursor(

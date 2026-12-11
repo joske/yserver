@@ -1,11 +1,11 @@
 use crate::{
-    access::{Decision, EventBatch, EventSubject},
+    access::{AccessMode, Decision, EventBatch, EventSubject, RequestOpcodes},
     backend::{Backend, OriginContext},
     core_loop::process_request::{
         RequestOutcome,
         input_ctl::{
             ModmapChangeOutcome, apply_keymap_change, change_modifier_mapping, fetch_merged_keymap,
-            legacy_keyboard_mapping_notify,
+            legacy_keyboard_mapping_notify, modifier_mapping_target,
         },
         motion_history_range,
         xi::{
@@ -606,6 +606,7 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
     body: &[u8],
     byte_order: ClientByteOrder,
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -628,6 +629,17 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
         let keycodes: Vec<u8> = (0..need).filter_map(|i| body.get(4 + i).copied()).collect();
         if keycodes.len() != need {
             return xi1_error(state, client_id, sequence, x11::error::BAD_LENGTH, 0, minor);
+        }
+        // Xorg `Xi/setmmap.c:108` asks DixManageAccess after the device,
+        // class and request-length checks, before duplicate-keycode checks.
+        let target = state
+            .policies_installed()
+            .then(|| modifier_mapping_target(backend, Some(dev)));
+        if let Some(target) = target
+            && let Decision::Deny(error) =
+                state.check_device(client_id, target, AccessMode::MANAGE, Some(access_request))
+        {
+            return xi1_error(state, client_id, sequence, error.code, error.value, minor);
         }
         // Xorg ProcXSetDeviceModifierMapping → change_modmap, the core
         // request's path: a keycode outside the keycode range (xts5
@@ -686,6 +698,9 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
             state,
             backend,
             origin,
+            client_id,
+            access_request,
+            target,
             kpm,
             &keycodes,
             Some(dev),
@@ -693,6 +708,9 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
         ) {
             ModmapChangeOutcome::Success => 0,
             ModmapChangeOutcome::Busy => 1,
+            ModmapChangeOutcome::Denied(error) => {
+                return xi1_error(state, client_id, sequence, error.code, error.value, minor);
+            }
             ModmapChangeOutcome::BadValue(value) => {
                 return xi1_error(
                     state,

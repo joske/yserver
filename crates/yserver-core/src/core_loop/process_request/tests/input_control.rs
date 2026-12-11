@@ -340,7 +340,15 @@ fn get_keyboard_control_reflects_state() {
     state.keyboard_control.bell_duration = 222;
     state.keyboard_control.global_auto_repeat = false;
     state.keyboard_control.led_mask = 0x8008_000f;
-    let _ = handle_get_keyboard_control(&mut state, ClientId(1), SequenceNumber(1));
+    let _ = handle_get_keyboard_control(
+        &mut state,
+        ClientId(1),
+        SequenceNumber(1),
+        crate::access::RequestOpcodes {
+            major: 103,
+            minor: 0,
+        },
+    );
     let bytes = read_all_available(&mut peer);
     // reply(0) global_auto_repeat(1) seq(2-3) len(4-7) led_mask(8-11)
     // key_click(12) bell_pct(13) bell_pitch(14-15) bell_duration(16-17)
@@ -426,7 +434,15 @@ fn get_pointer_control_reflects_state() {
     state.pointer_control.accel_numerator = 34;
     state.pointer_control.accel_denominator = 35;
     state.pointer_control.threshold = 36;
-    let _ = handle_get_pointer_control(&mut state, ClientId(1), SequenceNumber(1));
+    let _ = handle_get_pointer_control(
+        &mut state,
+        ClientId(1),
+        SequenceNumber(1),
+        crate::access::RequestOpcodes {
+            major: 106,
+            minor: 0,
+        },
+    );
     let bytes = read_all_available(&mut peer);
     // reply(0) pad(1) seq(2-3) len(4-7) accel_num(8-9) accel_den(10-11)
     // threshold(12-13)

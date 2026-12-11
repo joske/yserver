@@ -650,6 +650,23 @@ pub(super) fn handle_get_motion_events(
     ) {
         return emit_x11_error(state, client_id, sequence, code, bad_value, 39);
     }
+    // Xorg `ProcGetMotionEvents`, `dix/devices.c:2460` asks DixReadAccess
+    // after the window lookup and before reading pointer history.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::READ,
+        Some(access_request),
+    ) {
+        return emit_x11_error(
+            state,
+            client_id,
+            sequence,
+            error.code,
+            error.value,
+            access_request.major,
+        );
+    }
     let (width, height, border) = (win.width, win.height, win.border_width);
     let (origin_x, origin_y) = state.resources.window_absolute_position(window);
     let start = u32::from_le_bytes(body[4..8].try_into().expect("four bytes"));

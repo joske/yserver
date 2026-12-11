@@ -344,7 +344,15 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             state, backend, origin, client_id, sequence, body, byte_order, minor,
         ),
         27 => handle_xi1_set_device_modifier_mapping(
-            state, backend, origin, client_id, sequence, body, byte_order, minor,
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            body,
+            byte_order,
+            minor,
+            access_request,
         ),
         28 => handle_xi1_get_device_button_mapping(
             state, client_id, sequence, body, byte_order, minor,

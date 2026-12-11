@@ -36,12 +36,14 @@ type FixtureAction = fn(&mut NotifyFixture, u16);
 struct DeviceRequest {
     opcodes: RequestOpcodes,
     body: BodyBuilder,
+    data: Option<u8>,
 }
 type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>);
 #[derive(Clone, Copy)]
 struct DenialScript {
     device_mode: Option<(u16, AccessMode)>,
     error: DenyError,
+    errors_by_call: Option<&'static [DenyError]>,
 }
 pub(super) struct DeviceRow {
     name: &'static str,
@@ -80,7 +82,7 @@ fn xi_opcodes(minor: u8) -> RequestOpcodes {
 fn dispatch_request(
     fixture: &mut NotifyFixture,
     sequence: SequenceNumber,
-    opcodes: RequestOpcodes,
+    request: DeviceRequest,
     body: &[u8],
 ) -> RequestOutcome {
     fixture
@@ -88,8 +90,8 @@ fn dispatch_request(
             CLIENT,
             sequence,
             RequestHeader {
-                opcode: opcodes.major,
-                data: opcodes.minor,
+                opcode: request.opcodes.major,
+                data: request.data.unwrap_or(request.opcodes.minor),
                 length_units: u32::try_from((4 + body.len()).div_ceil(4)).unwrap(),
             },
             body,
@@ -346,14 +348,19 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
 
     let calls = if policy {
         let script = row.denial;
-        Some(fixture.install_policy(move |_, call| {
+        Some(fixture.install_policy(move |index, call| {
             if deny
                 && call.hook == ExtensionHook::Device
                 && script.device_mode.is_none_or(|(device, mode)| {
                     call.device == Some(device) && call.mode == Some(mode)
                 })
             {
-                Decision::Deny(script.error)
+                Decision::Deny(
+                    script
+                        .errors_by_call
+                        .and_then(|errors| errors.get(index).copied())
+                        .unwrap_or(script.error),
+                )
             } else {
                 Decision::Allow
             }
@@ -367,7 +374,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         let outcome = dispatch_request(
             &mut fixture,
             SequenceNumber(11 + u16::try_from(index).unwrap()),
-            request.opcodes,
+            *request,
             &body,
         );
         if let RequestOutcome::PendingXiConfig(request) = outcome {
@@ -452,10 +459,15 @@ fn row(
         name,
         device,
         setup,
-        requests: vec![DeviceRequest { opcodes, body }],
+        requests: vec![DeviceRequest {
+            opcodes,
+            body,
+            data: None,
+        }],
         denial: DenialScript {
             device_mode: (device != u16::MAX).then_some((device, mode)),
             error: DENIAL,
+            errors_by_call: None,
         },
         observe,
         expected_calls,
@@ -479,6 +491,145 @@ fn drow(
         mode,
         observe_property_for,
     )
+}
+
+fn core_opcodes(major: u8) -> RequestOpcodes {
+    RequestOpcodes { major, minor: 0 }
+}
+
+fn no_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    Vec::new()
+}
+
+fn pointer_mapping_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    (1..=10).rev().collect()
+}
+
+fn keyboard_mapping_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![8, 1, 0, 0]
+}
+
+fn change_keyboard_mapping_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [8, 1, 0, 0, 0x41, 0, 0, 0].to_vec()
+}
+
+fn change_keyboard_control_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [1_u32.to_le_bytes(), 73_u32.to_le_bytes()].concat()
+}
+
+fn change_pointer_control_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [
+        5_i16.to_le_bytes(),
+        3_i16.to_le_bytes(),
+        7_i16.to_le_bytes(),
+        [1, 1],
+    ]
+    .concat()
+}
+
+fn motion_events_body(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    [
+        crate::resources::ROOT_WINDOW.0.to_le_bytes().as_slice(),
+        0_u32.to_le_bytes().as_slice(),
+        u32::MAX.to_le_bytes().as_slice(),
+    ]
+    .concat()
+}
+
+fn setup_keyboard_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.state.keys_down[1] = 1 << 1; // Keycode 9 is held.
+    fixture.state.modifier_mapping_override = Some((1, vec![8, 0, 0, 0, 0, 0, 0, 0]));
+}
+
+fn setup_xkb_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.backend =
+        crate::backend::recording::RecordingBackend::new().with_modifier_mapping_xkb();
+    fixture.state.keys_down[1] = 1 << 1;
+    fixture.state.modifier_mapping_override = Some((1, vec![8, 0, 0, 0, 0, 0, 0, 0]));
+}
+
+fn observe_pointer_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, 117, 0, &[]);
+}
+
+fn observe_pointer_control(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, 106, 0, &[]);
+}
+
+fn observe_keyboard_control(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, 103, 0, &[]);
+}
+
+fn observe_keyboard_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, 101, 0, &[8, 1, 0, 0]);
+}
+
+fn observe_modifier_mapping(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(CLIENT, 20, 119, 0, &[]);
+}
+
+fn query_keymap_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: redact QueryKeymap for every denial instead of BadAccess only.
+    let mut bytes = Vec::new();
+    x11::write_query_keymap_reply(
+        &mut bytes,
+        ClientByteOrder::LittleEndian,
+        SequenceNumber(11),
+    )
+    .unwrap();
+    x11::write_error(
+        &mut bytes,
+        ClientByteOrder::LittleEndian,
+        SequenceNumber(12),
+        row.denial.errors_by_call.unwrap()[1].code,
+        row.denial.errors_by_call.unwrap()[1].value,
+        0,
+        row.requests[1].opcodes.major,
+    )
+    .unwrap();
+    DeviceOutput {
+        request_streams: vec![
+            (CLIENT, bytes),
+            (ClientId(2), Vec::new()),
+            (ClientId(3), Vec::new()),
+        ],
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
+fn empty_modifier_mapping_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: return the seeded modifier map instead of an empty Success reply.
+    let mut bytes = Vec::new();
+    x11::write_get_modifier_mapping_reply(
+        &mut bytes,
+        ClientByteOrder::LittleEndian,
+        SequenceNumber(11),
+    )
+    .unwrap();
+    DeviceOutput {
+        request_streams: vec![
+            (CLIENT, bytes),
+            (ClientId(2), Vec::new()),
+            (ClientId(3), Vec::new()),
+        ],
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
+fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: omit the XKB ModifierMap change from core MappingNotify.
+    assert_eq!(
+        runs[1].output.request_streams[0].1.first(),
+        Some(&34),
+        "allowed XKB modifier-map writes emit MappingNotify"
+    );
+    DeviceOutput {
+        request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
 }
 
 #[test]
@@ -521,6 +672,184 @@ fn xi_device_property_requests_use_device_policy() {
         unknown, // Mutation: check the unknown id before lookup.
     ];
     device_rows(&rows);
+}
+
+#[test]
+fn core_controls_and_mappings_use_device_policy() {
+    const KEYMAP_DENIALS: [DenyError; 2] = [
+        DenyError {
+            code: x11::error::BAD_ACCESS,
+            value: 0x00de_ac01,
+        },
+        DENIAL,
+    ];
+    let mut query_keymap = row(
+        "QueryKeymap redaction",
+        setup_keyboard_mapping,
+        core_opcodes(44),
+        no_body,
+        3,
+        AccessMode::READ,
+        no_action,
+    );
+    query_keymap.requests.push(query_keymap.requests[0]);
+    query_keymap.expected_calls = vec![expected_call(3, AccessMode::READ, core_opcodes(44)); 2];
+    query_keymap.denial.error = KEYMAP_DENIALS[0];
+    query_keymap.denial.errors_by_call = Some(&KEYMAP_DENIALS);
+    query_keymap.expected_denial = Some(query_keymap_denial);
+
+    let mut set_modifier_mapping = row(
+        "SetModifierMapping",
+        setup_xkb_modifier_mapping,
+        core_opcodes(118),
+        body_set_modifier_mapping,
+        3,
+        AccessMode::MANAGE,
+        observe_modifier_mapping,
+    );
+    set_modifier_mapping.requests[0].data = Some(1);
+    set_modifier_mapping.expected_denial = Some(modifier_mapping_denial);
+
+    let mut change_keyboard_mapping = row(
+        "ChangeKeyboardMapping",
+        no_action,
+        core_opcodes(100),
+        change_keyboard_mapping_body,
+        3,
+        AccessMode::MANAGE,
+        observe_keyboard_mapping,
+    );
+    change_keyboard_mapping.requests[0].data = Some(1);
+
+    let mut bell = row(
+        "Bell",
+        no_action,
+        core_opcodes(104),
+        no_body,
+        3,
+        AccessMode::BELL,
+        no_action,
+    );
+    bell.requests[0].data = Some(70);
+
+    let mut change_pointer_control = row(
+        "ChangePointerControl",
+        no_action,
+        core_opcodes(105),
+        change_pointer_control_body,
+        2,
+        AccessMode::MANAGE,
+        observe_pointer_control,
+    );
+    change_pointer_control.requests[0].data = Some(0);
+
+    let mut change_keyboard_control = row(
+        "ChangeKeyboardControl",
+        no_action,
+        core_opcodes(102),
+        change_keyboard_control_body,
+        3,
+        AccessMode::MANAGE,
+        observe_keyboard_control,
+    );
+    change_keyboard_control.requests[0].data = Some(0);
+
+    let mut set_pointer_mapping = row(
+        "SetPointerMapping",
+        no_action,
+        core_opcodes(116),
+        pointer_mapping_body,
+        2,
+        AccessMode::MANAGE,
+        observe_pointer_mapping,
+    );
+    set_pointer_mapping.requests[0].data = Some(10);
+
+    let mut get_keyboard_mapping = row(
+        "GetKeyboardMapping",
+        no_action,
+        core_opcodes(101),
+        keyboard_mapping_body,
+        3,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    get_keyboard_mapping.requests[0].data = Some(0);
+
+    let mut get_pointer_mapping = row(
+        "GetPointerMapping",
+        no_action,
+        core_opcodes(117),
+        no_body,
+        2,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    get_pointer_mapping.requests[0].data = Some(0);
+
+    let mut get_pointer_control = row(
+        "GetPointerControl",
+        no_action,
+        core_opcodes(106),
+        no_body,
+        2,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    get_pointer_control.requests[0].data = Some(0);
+
+    let mut get_keyboard_control = row(
+        "GetKeyboardControl",
+        no_action,
+        core_opcodes(103),
+        no_body,
+        3,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    get_keyboard_control.requests[0].data = Some(0);
+
+    let mut get_modifier_mapping = row(
+        "GetModifierMapping empty denial",
+        setup_keyboard_mapping,
+        core_opcodes(119),
+        no_body,
+        3,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    get_modifier_mapping.expected_denial = Some(empty_modifier_mapping_denial);
+
+    let mut get_motion_events = row(
+        "GetMotionEvents",
+        no_action,
+        core_opcodes(39),
+        motion_events_body,
+        2,
+        AccessMode::READ,
+        no_action,
+    );
+    get_motion_events.requests[0].data = Some(0);
+
+    device_rows(&[
+        query_keymap, // Mutation: use GET_ATTR for keymap reads, or always zero every denial.
+        get_pointer_mapping, // Mutation: authorize GetPointerMapping with keyboard 3.
+        get_pointer_control, // Mutation: authorize pointer control reads with keyboard 3.
+        get_keyboard_mapping, // Mutation: authorize the shared keymap read with pointer 2.
+        get_keyboard_control, // Mutation: authorize shared keyboard controls with pointer 2.
+        get_modifier_mapping, // Mutation: ignore GET_ATTR denial or return the existing map.
+        set_pointer_mapping, // Mutation: check MANAGE after emitting MappingNotify.
+        change_pointer_control, // Mutation: check MANAGE after changing pointer controls.
+        set_modifier_mapping, // Mutation: check MANAGE after the modifier map write.
+        change_keyboard_mapping, // Mutation: repeat MANAGE once for each effective slave.
+        change_keyboard_control, // Mutation: check MANAGE after changing keyboard controls.
+        bell,         // Mutation: use MANAGE rather than BELL for Bell.
+        get_motion_events, // Mutation: use GET_ATTR rather than READ for motion history.
+    ]);
+}
+
+fn body_set_modifier_mapping(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    vec![10, 0, 0, 0, 0, 0, 0, 0]
 }
 
 fn body_unknown_device(_fixture: &mut NotifyFixture) -> Vec<u8> {

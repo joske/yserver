@@ -1267,6 +1267,10 @@ fn xi_get_device_key_mapping_matches_core_keyboard_mapping() {
         None,
         ClientId(1),
         SequenceNumber(1),
+        crate::access::RequestOpcodes {
+            major: 101,
+            minor: 0,
+        },
         &[10u8, 2],
     )
     .expect("core");
