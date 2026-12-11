@@ -186,7 +186,7 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             access_request,
         ),
         47 => handle_xi_query_version(state, client_id, sequence, body, byte_order),
-        48 => handle_xi_query_device(state, client_id, sequence, body, byte_order),
+        48 => handle_xi_query_device(state, client_id, sequence, body, byte_order, access_request),
         56 => {
             handle_xi_list_properties(state, client_id, sequence, body, byte_order, access_request)
         }
@@ -240,15 +240,8 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             access_request,
         ),
         55 => handle_xi_passive_ungrab_device(state, client_id, sequence, body, access_request),
-        2 => handle_xi1_list_input_devices(state, client_id, sequence, byte_order),
-        6 => handle_xi1_select_extension_event(
-            state,
-            client_id,
-            sequence,
-            body,
-            minor,
-            access_request,
-        ),
+        2 => handle_xi1_list_input_devices(state, client_id, sequence, byte_order, access_request),
+        6 => handle_xi1_select_extension_event(state, client_id, sequence, body, access_request),
         36 => handle_xi1_list_device_properties(
             state,
             client_id,
@@ -294,7 +287,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             client_id,
             sequence,
             body,
-            minor,
             access_request,
         ),
         9 => handle_xi1_get_device_dont_propagate_list(
@@ -418,7 +410,6 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             sequence,
             body,
             byte_order,
-            minor,
             access_request,
         ),
         32 => handle_xi1_device_bell(state, client_id, sequence, body, access_request),

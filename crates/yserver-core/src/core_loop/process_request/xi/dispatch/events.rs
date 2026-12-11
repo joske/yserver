@@ -223,6 +223,7 @@ pub(super) fn handle_xi_select_events(
         // Xorg ProcXISelectEvents checks every mask before
         // setting any, so a rejected request changes nothing.
         let mut masks: Vec<(u16, u64, usize)> = Vec::with_capacity(num_masks);
+        let mut checked_devices = Vec::new();
         let mut pos = 8;
         for _ in 0..num_masks {
             if pos + 4 > body.len() {
@@ -241,6 +242,26 @@ pub(super) fn handle_xi_select_events(
                     46,
                     header.opcode,
                 );
+            }
+            // Xorg 21.1.24 Xi/xiselectev.c:180 uses each concrete device
+            // before validating and installing its mask; wildcard ids have
+            // no device lookup or device access check.
+            if state.policies_installed()
+                && !matches!(deviceid, 0 | 1)
+                && !checked_devices.contains(&deviceid)
+            {
+                if let crate::access::Decision::Deny(error) =
+                    state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
+                {
+                    return super::props::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
+                }
+                checked_devices.push(deviceid);
             }
             let byte_len = mask_len.saturating_mul(4);
             if pos + byte_len > body.len() {
@@ -407,6 +428,24 @@ pub(super) fn handle_xi_get_selected_events(
             })
             .unwrap_or_default();
         selected.sort_unstable_by_key(|&(dev, _)| dev);
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/xiselectev.c:354-424 reports selected device
+            // masks in id order. The yserver access filter omits denied
+            // concrete ids after that ordering step; ids 0-2 are selectors
+            // and master ids, not per-device records to authorize here.
+            selected.retain(|(dev, _)| {
+                *dev <= 2
+                    || matches!(
+                        state.check_device(
+                            client_id,
+                            *dev,
+                            AccessMode::GET_ATTR,
+                            Some(access_request),
+                        ),
+                        crate::access::Decision::Allow
+                    )
+            });
+        }
         let mut masks = Vec::new();
         for &(dev, mask) in &selected {
             let mask_len: u16 = if mask >> 32 == 0 { 1 } else { 2 };
@@ -461,9 +500,9 @@ pub(super) fn handle_xi1_select_extension_event(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     if body.len() < 8 {
         return emit_x11_error_with_minor(
             state,
@@ -534,6 +573,30 @@ pub(super) fn handle_xi1_select_extension_event(
             continue;
         }
         ordinary_classes.push(class);
+    }
+    if state.policies_installed() {
+        // Xorg 21.1.24 Xi/grabdev.c:171-198 validates and uses the concrete
+        // devices in a class list. Check valid classes before the earlier
+        // DevicePresence write, once per distinct masked device id.
+        let mut checked_devices = HashSet::new();
+        for class in &ordinary_classes {
+            let device = xi1_event_class_device(*class);
+            if !xi1_device_valid(&state.xi_devices, device) {
+                break;
+            }
+            if checked_devices.insert(device)
+                && let crate::access::Decision::Deny(error) =
+                    state.check_device(client_id, device, AccessMode::USE, Some(access_request))
+            {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
+            }
+        }
     }
     if presence_selected && state.clients.contains_key(&client_id.0) {
         // HandleDevicePresenceMask always prepends, even if this client
@@ -809,9 +872,9 @@ pub(super) fn handle_xi1_change_device_dont_propagate_list(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         if body.len() < 8 {
             return Ok(RequestOutcome::Handled);
@@ -902,6 +965,34 @@ pub(super) fn handle_xi1_change_device_dont_propagate_list(
             sequence,
             access_request,
         );
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/chgprop.c:119-138 processes the original class
+            // list in request order. Keep zero-mask classes here: they are
+            // absent from `devices` above but still name a concrete device.
+            let mut checked_devices = Vec::new();
+            for i in 0..count {
+                let off = 8 + i * 4;
+                let Some(bytes) = body.get(off..off + 4) else {
+                    break;
+                };
+                let class = u32::from_le_bytes(bytes.try_into().unwrap());
+                let device = xi1_event_class_device(class);
+                if !checked_devices.contains(&device) {
+                    if let crate::access::Decision::Deny(error) =
+                        state.check_device(client_id, device, AccessMode::USE, Some(access_request))
+                    {
+                        return super::props::emit_device_access_denial(
+                            state,
+                            client_id,
+                            sequence,
+                            access_request,
+                            error,
+                        );
+                    }
+                    checked_devices.push(device);
+                }
+            }
+        }
         let window = ResourceId(win);
         if mode == 1 && !state.xi_input_clients.contains_key(&window) {
             return xi_write_reply(state, client_id, Vec::new());
@@ -1045,9 +1136,9 @@ pub(super) fn handle_xi1_send_extension_event(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
     access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         if body.len() < 12 {
             return Ok(RequestOutcome::Handled);
@@ -1064,6 +1155,19 @@ pub(super) fn handle_xi1_send_extension_event(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        // Xorg 21.1.24 Xi/sendexev.c:142 asks WRITE immediately after the
+        // request device lookup, before validating the event classes/window.
+        if let crate::access::Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::WRITE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         // Xorg Xi/sendexev.c order (`Xi/sendexev.c:142-167`): device, then
@@ -1101,6 +1205,32 @@ pub(super) fn handle_xi1_send_extension_event(
                     class,
                     minor,
                 );
+            }
+        }
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/grabdev.c:171-198 uses each distinct concrete
+            // class device after class validation and before SendEvent.
+            let mut checked_devices = Vec::new();
+            for i in 0..class_count {
+                let off = classes_off + i * 4;
+                let Some(class) = read_class(off) else {
+                    break;
+                };
+                let device = xi1_event_class_device(class);
+                if !checked_devices.contains(&device) {
+                    if let crate::access::Decision::Deny(error) =
+                        state.check_device(client_id, device, AccessMode::USE, Some(access_request))
+                    {
+                        return super::props::emit_device_access_denial(
+                            state,
+                            client_id,
+                            sequence,
+                            access_request,
+                            error,
+                        );
+                    }
+                    checked_devices.push(device);
+                }
             }
         }
         // Like core SendEvent, destination accepts the specials

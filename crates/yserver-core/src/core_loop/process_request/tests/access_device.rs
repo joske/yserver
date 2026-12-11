@@ -1,6 +1,7 @@
 use super::{
     access_notify_support::{
         NOTIFY_RECEIVER_ALLOWED, NOTIFY_RECEIVER_DENIED, NotifyFixture, Streams,
+        create_notify_window,
     },
     extensions::{ExtensionHook, RecordedExtensionCheck},
     route_t3_config_request, seed_pointer_for_t3,
@@ -1413,4 +1414,638 @@ fn body_unknown_device(_fixture: &mut NotifyFixture) -> Vec<u8> {
 
 fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn body_xi_query_device(device: u16) -> Vec<u8> {
+    device.to_le_bytes().to_vec()
+}
+
+fn body_xi_intern_button_left(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = vec![11, 0, 0, 0];
+    body.extend_from_slice(b"Button Left");
+    body.push(0);
+    body
+}
+
+fn body_xi_select_masks(masks: &[(u16, u32)]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + masks.len() * 8);
+    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&u16::try_from(masks.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[0; 2]);
+    for (device, mask) in masks {
+        body.extend_from_slice(&device.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&mask.to_le_bytes());
+    }
+    body
+}
+
+fn body_xi_selected_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    crate::resources::ROOT_WINDOW.0.to_le_bytes().to_vec()
+}
+
+fn body_xi1_selected_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    crate::resources::ROOT_WINDOW.0.to_le_bytes().to_vec()
+}
+
+fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let classes = [
+        (4u32 << 8)
+            | u32::from(
+                crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+            ),
+        (5u32 << 8) | 9,
+    ];
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.push(0); // AddToList
+    body.push(0);
+    body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
+    body
+}
+
+fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    const DESTINATION: u32 = 0x4000_0001;
+    let mut body = Vec::with_capacity(48);
+    body.extend_from_slice(&DESTINATION.to_le_bytes());
+    body.push(4); // request device, XTEST pointer
+    body.push(0); // do not propagate
+    body.extend_from_slice(&1u16.to_le_bytes()); // class count
+    body.push(1); // event count
+    body.extend_from_slice(&[0; 3]);
+    let mut event = [0u8; 32];
+    event[0] = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET;
+    body.extend_from_slice(&event);
+    body.extend_from_slice(&((5u32 << 8) | 9).to_le_bytes()); // NoExtensionEvent on device 5
+    body
+}
+
+fn setup_xi1_send_target(fixture: &mut NotifyFixture, _device: u16) {
+    create_notify_window(
+        fixture,
+        ClientId(2),
+        yserver_protocol::x11::ResourceId(0x4000_0001),
+        100,
+        100,
+    );
+}
+
+fn body_xtest_xi_button_press(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = vec![0u8; 32];
+    body[0] = crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET;
+    body[1] = 1;
+    body[31] = 4; // masked XI device id, XTEST pointer
+    body
+}
+
+fn body_xtest_core_button_press(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = vec![0; 28];
+    body[0] = yserver_protocol::x11::xtest::FAKE_BUTTON_PRESS;
+    body[1] = 1;
+    body
+}
+
+fn setup_query_redaction(fixture: &mut NotifyFixture, _device: u16) {
+    seed_pointer_for_t3(&mut fixture.state);
+    let pointer = fixture
+        .state
+        .xi_devices
+        .device_mut(crate::core_loop::process_request::tests::TEST_PHYSICAL_POINTER_ID)
+        .expect("physical pointer");
+    pointer.buttons_down = 1;
+    pointer.scroll_axis_values = [5, 2];
+}
+
+fn observe_xi2_selected_events(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi_selected_events(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 60, &body);
+}
+
+fn observe_xi1_selected_events(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_selected_events(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 7, &body);
+}
+
+fn observe_xi1_dont_propagate(fixture: &mut NotifyFixture, _device: u16) {
+    let body = body_xi1_selected_events(fixture);
+    fixture.dispatch(CLIENT, 20, XI_MAJOR, 9, &body);
+}
+
+fn setup_xi2_selected_events(fixture: &mut NotifyFixture, _device: u16) {
+    fixture.dispatch(
+        CLIENT,
+        1,
+        XI_MAJOR,
+        46,
+        &body_xi_select_masks(&[(4, 1), (2, 1), (1, 1)]),
+    );
+    fixture.drain(CLIENT);
+}
+
+fn without_xi2_device(reply: &[u8], target: u16) -> Vec<u8> {
+    // The requested selector's denied record is last in the existing registry
+    // order. These fixed records are XIQueryDevice's keyboard class records.
+    let record_len = match target {
+        3 => 1_036, // master keyboard: 12 + padded 21-byte name + 1000-byte key class
+        5 => 1_040, // XTEST keyboard: 12 + padded 27-byte name + 1000-byte key class
+        _ => panic!("unexpected last XI device {target}"),
+    };
+    let record_start = reply.len() - record_len;
+    assert_eq!(
+        u16::from_le_bytes([reply[record_start], reply[record_start + 1]]),
+        target
+    );
+    let mut filtered = reply[..record_start].to_vec();
+    let count = u16::from_le_bytes([reply[8], reply[9]]) - 1;
+    filtered[8..10].copy_from_slice(&count.to_le_bytes());
+    let length = u32::try_from((filtered.len() - 32) / 4).unwrap();
+    filtered[4..8].copy_from_slice(&length.to_le_bytes());
+    filtered
+}
+
+fn without_xi1_device5(reply: &[u8], _target: u16) -> Vec<u8> {
+    // ListInputDevices emits four 8-byte infos, then class blocks by device:
+    // 36, 8, 36, 8 bytes. Device 5 is last; its final 27-byte name is last.
+    assert_eq!(reply[8], 4);
+    assert_eq!(reply[32 + 3 * 8 + 4], 5);
+    assert_eq!(reply[222], 27);
+    let mut payload = Vec::with_capacity(176);
+    payload.extend_from_slice(&reply[32..56]); // device infos 2, 3, 4
+    payload.extend_from_slice(&reply[64..144]); // their class blocks
+    payload.extend_from_slice(&reply[152..222]); // their names
+    payload.push(0);
+    while !payload.len().is_multiple_of(4) {
+        payload.push(0);
+    }
+    let mut filtered = reply[..32].to_vec();
+    filtered.extend_from_slice(&payload);
+    filtered[8] = 3;
+    let length = u32::try_from(payload.len() / 4).unwrap();
+    filtered[4..8].copy_from_slice(&length.to_le_bytes());
+    filtered
+}
+
+fn without_xi2_selected_device(reply: &[u8], target: u16) -> Vec<u8> {
+    assert_eq!(target, 4);
+    assert_eq!(
+        u16::from_le_bytes([reply[reply.len() - 8], reply[reply.len() - 7]]),
+        target
+    );
+    let mut filtered = reply[..reply.len() - 8].to_vec();
+    filtered[8..10].copy_from_slice(&2u16.to_le_bytes());
+    let length = u32::try_from((filtered.len() - 32) / 4).unwrap();
+    filtered[4..8].copy_from_slice(&length.to_le_bytes());
+    filtered
+}
+
+fn expected_omit_device(
+    runs: [&DeviceRun; 3],
+    target: u16,
+    filter: fn(&[u8], u16) -> Vec<u8>,
+) -> DeviceOutput {
+    let mut expected = runs[1].output.clone();
+    let reply = &mut expected
+        .request_streams
+        .iter_mut()
+        .find(|(client, _)| *client == CLIENT)
+        .unwrap()
+        .1;
+    *reply = filter(reply, target);
+    expected.observe_streams = runs[0].pre_observe_streams.clone();
+    expected.effects = runs[0].before_effects.clone();
+    expected
+}
+
+fn expected_query_intern_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let mut expected = runs[0].output.clone();
+    let plain = &runs[0]
+        .output
+        .request_streams
+        .iter()
+        .find(|(client, _)| *client == CLIENT)
+        .unwrap()
+        .1;
+    let first_reply_len =
+        32 + usize::try_from(u32::from_le_bytes(plain[4..8].try_into().unwrap())).unwrap() * 4;
+    let mut intern_reply = plain[first_reply_len..].to_vec();
+    assert_eq!(intern_reply.len(), 32);
+    assert_ne!(&intern_reply[8..12], &[0; 4]);
+    intern_reply[8..12].fill(0);
+    let mut expected_bytes = denied_error_stream(row)[0].1.clone();
+    expected_bytes.extend_from_slice(&intern_reply);
+    expected
+        .request_streams
+        .iter_mut()
+        .find(|(client, _)| *client == CLIENT)
+        .unwrap()
+        .1 = expected_bytes;
+    expected.observe_streams = runs[0].pre_observe_streams.clone();
+    expected.effects = runs[0].before_effects.clone();
+    expected
+}
+
+fn expected_query_redaction(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let mut expected = runs[1].output.clone();
+    let reply = &mut expected
+        .request_streams
+        .iter_mut()
+        .find(|(client, _)| *client == CLIENT)
+        .unwrap()
+        .1;
+    // Physical device 6 is last in this fixture: 12-byte info, padded name,
+    // then its classes. Its seven-class physical descriptor occupies 264 bytes.
+    let class_start = reply.len() - 304 + 40;
+    assert_eq!(
+        u16::from_le_bytes([reply[reply.len() - 304], reply[reply.len() - 303]]),
+        6
+    );
+    // Mutation: the no-policy comparison cannot distinguish minimum -1 from zero.
+    assert_eq!(&reply[class_start + 8..class_start + 12], &[0x02, 0, 0, 0]);
+    assert_eq!(
+        i32::from_le_bytes(
+            reply[class_start + 40 + 2 * 44 + 28..class_start + 40 + 2 * 44 + 32]
+                .try_into()
+                .unwrap()
+        ),
+        5,
+        "the allowed physical scroll value is live before redaction"
+    );
+    reply[class_start + 8..class_start + 12].fill(0);
+    for axis in 0..4 {
+        let value = class_start + 40 + axis * 44 + 28;
+        reply[value..value + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    }
+    assert_eq!(&reply[class_start + 8..class_start + 12], &[0; 4]);
+    for axis in 0..4 {
+        let value = class_start + 40 + axis * 44 + 28;
+        assert_eq!(
+            i32::from_le_bytes(reply[value..value + 4].try_into().unwrap()),
+            -1
+        );
+    }
+    expected.observe_streams = runs[0].pre_observe_streams.clone();
+    expected.effects = runs[0].before_effects.clone();
+    expected
+}
+
+fn expected_selected_device_omission(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    expected_omit_device(runs, 4, without_xi2_selected_device)
+}
+
+fn expected_send_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    assert!(
+        runs[1]
+            .calls
+            .iter()
+            .any(|call| call.hook == ExtensionHook::Send),
+        "{}: allow run reaches the Send hook",
+        row.name
+    );
+    let target_frame = &runs[1]
+        .output
+        .request_streams
+        .iter()
+        .find(|(client, _)| *client == ClientId(2))
+        .unwrap()
+        .1;
+    assert_eq!(
+        target_frame.len(),
+        32,
+        "{}: allow run reaches target",
+        row.name
+    );
+    assert!(
+        !runs[2]
+            .calls
+            .iter()
+            .any(|call| call.hook == ExtensionHook::Send),
+        "{}: device denial must stop before Send hook",
+        row.name
+    );
+    DeviceOutput {
+        request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
+fn expected_xtest_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    assert!(
+        runs[0]
+            .output
+            .effects
+            .contains("HostPointer { x: 0, y: 0, button: 272, pressed: true }"),
+        "{}: no-policy XI FakeInput reaches the backend input path",
+        row.name
+    );
+    DeviceOutput {
+        request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
+#[test]
+fn xi_discovery_queries_use_device_policy() {
+    const DISCOVERY_DEVICES: [u16; 4] = [2, 3, 4, 5];
+    // Mutation: intern "Button Left" before the concrete GET_ATTR denial.
+    let mut concrete = row(
+        "XIQueryDevice concrete GET_ATTR before atom intern",
+        no_action,
+        xi_opcodes(48),
+        |_fixture| body_xi_query_device(5),
+        5,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    concrete.requests.push(DeviceRequest {
+        opcodes: core_opcodes(16),
+        body: body_xi_intern_button_left,
+        data: Some(1),
+    });
+    concrete.expected_calls = vec![
+        expected_call(5, AccessMode::GET_ATTR, xi_opcodes(48)),
+        expected_call(5, AccessMode::READ, xi_opcodes(48)),
+    ];
+    concrete.expected_denied_calls =
+        Some(vec![expected_call(5, AccessMode::GET_ATTR, xi_opcodes(48))]);
+    concrete.expected_denial = Some(expected_query_intern_denial);
+
+    // Mutation: return an error for a wildcard denial instead of omitting device 5.
+    let mut wildcard = row(
+        "XIQueryDevice wildcard omits denied device",
+        no_action,
+        xi_opcodes(48),
+        |_| body_xi_query_device(0),
+        5,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    // Mutation: interleave a device's READ check into the GET_ATTR pass.
+    wildcard.expected_calls = DISCOVERY_DEVICES
+        .iter()
+        .map(|&device| expected_call(device, AccessMode::GET_ATTR, xi_opcodes(48)))
+        .chain(
+            DISCOVERY_DEVICES
+                .iter()
+                .map(|&device| expected_call(device, AccessMode::READ, xi_opcodes(48))),
+        )
+        .collect();
+    wildcard.expected_denied_calls = Some(
+        DISCOVERY_DEVICES
+            .iter()
+            .map(|&device| expected_call(device, AccessMode::GET_ATTR, xi_opcodes(48)))
+            .chain(
+                DISCOVERY_DEVICES
+                    .iter()
+                    .filter(|&&device| device != 5)
+                    .map(|&device| expected_call(device, AccessMode::READ, xi_opcodes(48))),
+            )
+            .collect(),
+    );
+    wildcard.expected_denial = Some(|_row, runs| expected_omit_device(runs, 5, without_xi2_device));
+
+    // Mutation: keep a GET_ATTR-denied device in ListInputDevices.
+    let mut list = row(
+        "ListInputDevices omits denied device",
+        no_action,
+        xi_opcodes(2),
+        no_body,
+        5,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    list.expected_calls = DISCOVERY_DEVICES
+        .iter()
+        .map(|&device| expected_call(device, AccessMode::GET_ATTR, xi_opcodes(2)))
+        .collect();
+    list.expected_denial = Some(|_row, runs| expected_omit_device(runs, 5, without_xi1_device5));
+
+    // Mutation: omit device 3 only for selector 0 and return it for selector 1.
+    let mut masters = row(
+        "XIQueryDevice master selector omits denied keyboard",
+        no_action,
+        xi_opcodes(48),
+        |_| body_xi_query_device(1),
+        3,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    masters.expected_calls = vec![
+        expected_call(2, AccessMode::GET_ATTR, xi_opcodes(48)),
+        expected_call(3, AccessMode::GET_ATTR, xi_opcodes(48)),
+        expected_call(2, AccessMode::READ, xi_opcodes(48)),
+        expected_call(3, AccessMode::READ, xi_opcodes(48)),
+    ];
+    masters.expected_denied_calls = Some(vec![
+        expected_call(2, AccessMode::GET_ATTR, xi_opcodes(48)),
+        expected_call(3, AccessMode::GET_ATTR, xi_opcodes(48)),
+        expected_call(2, AccessMode::READ, xi_opcodes(48)),
+    ]);
+    masters.expected_denial = Some(|_row, runs| expected_omit_device(runs, 3, without_xi2_device));
+
+    // Mutation: redact class data before slave substitution or redact other records.
+    let mut redaction = row(
+        "XIQueryDevice READ redaction",
+        setup_query_redaction,
+        xi_opcodes(48),
+        |_| body_xi_query_device(0),
+        6,
+        AccessMode::READ,
+        no_action,
+    );
+    redaction.expected_calls = DISCOVERY_DEVICES
+        .iter()
+        .map(|&device| expected_call(device, AccessMode::GET_ATTR, xi_opcodes(48)))
+        .chain(
+            [6].into_iter()
+                .map(|device| expected_call(device, AccessMode::GET_ATTR, xi_opcodes(48))),
+        )
+        .chain(
+            [2, 3, 4, 5, 6]
+                .into_iter()
+                .map(|device| expected_call(device, AccessMode::READ, xi_opcodes(48))),
+        )
+        .collect();
+    redaction.expected_denial = Some(expected_query_redaction);
+
+    device_rows(&[concrete, wildcard, list, masters, redaction]);
+}
+
+#[test]
+fn xi_selection_requests_use_device_policy() {
+    // Mutation: install device 4's mask before checking denied device 5.
+    let mut select = row(
+        "XISelectEvents preflights concrete masks",
+        no_action,
+        xi_opcodes(46),
+        |_| body_xi_select_masks(&[(4, 1), (5, 1)]),
+        5,
+        AccessMode::USE,
+        observe_xi2_selected_events,
+    );
+    select.expected_calls = vec![
+        expected_call(4, AccessMode::USE, xi_opcodes(46)),
+        expected_call(5, AccessMode::USE, xi_opcodes(46)),
+    ];
+
+    // Mutation: check the XIAllDevices/XIAllMasterDevices selectors as devices.
+    let wildcard_select = row(
+        "XISelectEvents wildcard masks skip device checks",
+        no_action,
+        xi_opcodes(46),
+        |_| body_xi_select_masks(&[(0, 1), (1, 1)]),
+        u16::MAX,
+        AccessMode::USE,
+        observe_xi2_selected_events,
+    );
+
+    // Mutation: check GET_ATTR on id 2 instead of skipping selector/master ids.
+    let mut selected = row(
+        "XIGetSelectedEvents omits denied concrete id",
+        setup_xi2_selected_events,
+        xi_opcodes(60),
+        body_xi_selected_events,
+        4,
+        AccessMode::GET_ATTR,
+        no_action,
+    );
+    selected.expected_denial = Some(expected_selected_device_omission);
+
+    // Mutation: install DevicePresence before the USE preflight or repeat USE for device 4.
+    let mut select_extension = row(
+        "SelectExtensionEvent preflight precedes presence",
+        no_action,
+        xi_opcodes(6),
+        |_| {
+            let classes = [
+                256u32 << 8,
+                (4u32 << 8)
+                    | u32::from(
+                        crate::server::XI_FIRST_EVENT
+                            + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+                    ),
+                (4u32 << 8)
+                    | u32::from(
+                        crate::server::XI_FIRST_EVENT
+                            + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+                    ),
+                (5u32 << 8)
+                    | u32::from(
+                        crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
+                    ),
+            ];
+            let mut body = Vec::from(crate::resources::ROOT_WINDOW.0.to_le_bytes());
+            body.extend_from_slice(&4u16.to_le_bytes());
+            body.extend_from_slice(&[0; 2]);
+            body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
+            body
+        },
+        5,
+        AccessMode::USE,
+        observe_xi1_selected_events,
+    );
+    select_extension.expected_calls = vec![
+        expected_call(4, AccessMode::USE, xi_opcodes(6)),
+        expected_call(5, AccessMode::USE, xi_opcodes(6)),
+    ];
+
+    // Mutation: check the decoded map and skip NoExtensionEvent on device 5.
+    let mut dont_propagate = row(
+        "ChangeDeviceDontPropagateList checks raw zero-mask class",
+        no_action,
+        xi_opcodes(8),
+        body_xi1_dont_propagate,
+        5,
+        AccessMode::USE,
+        observe_xi1_dont_propagate,
+    );
+    dont_propagate.expected_calls = vec![
+        expected_call(4, AccessMode::USE, xi_opcodes(8)),
+        expected_call(5, AccessMode::USE, xi_opcodes(8)),
+    ];
+
+    device_rows(&[
+        select,
+        wildcard_select,
+        selected,
+        select_extension,
+        dont_propagate,
+    ]);
+}
+
+#[test]
+fn xi1_send_extension_event_device_checks_precede_send() {
+    // Mutation: ignore WRITE denial and proceed to USE or the Send hook.
+    let mut write_denial = row(
+        "SendExtensionEvent WRITE before USE",
+        setup_xi1_send_target,
+        xi_opcodes(31),
+        body_xi1_send_event,
+        4,
+        AccessMode::WRITE,
+        no_action,
+    );
+    write_denial.expected_calls = vec![
+        expected_call(4, AccessMode::WRITE, xi_opcodes(31)),
+        expected_call(5, AccessMode::USE, xi_opcodes(31)),
+    ];
+    write_denial.expected_denied_calls =
+        Some(vec![expected_call(4, AccessMode::WRITE, xi_opcodes(31))]);
+    write_denial.expected_denial = Some(expected_send_denial);
+
+    // Mutation: invoke Send before the class-device USE decision.
+    let mut use_denial = row(
+        "SendExtensionEvent USE before Send hook",
+        setup_xi1_send_target,
+        xi_opcodes(31),
+        body_xi1_send_event,
+        5,
+        AccessMode::USE,
+        no_action,
+    );
+    use_denial.expected_calls = vec![
+        expected_call(4, AccessMode::WRITE, xi_opcodes(31)),
+        expected_call(5, AccessMode::USE, xi_opcodes(31)),
+    ];
+    use_denial.expected_denial = Some(expected_send_denial);
+
+    device_rows(&[write_denial, use_denial]);
+}
+
+#[test]
+fn xtest_fake_input_checks_only_xi_device_injection() {
+    // Mutation: inject XI FakeInput before WRITE denial; the backend input record must stay empty.
+    let mut xi = row(
+        "XTEST XI FakeInput WRITE before injection",
+        no_action,
+        RequestOpcodes {
+            major: 146,
+            minor: 2,
+        },
+        body_xtest_xi_button_press,
+        4,
+        AccessMode::WRITE,
+        no_action,
+    );
+    xi.requests[0].data = Some(yserver_protocol::x11::xtest::FAKE_INPUT);
+    xi.expected_denial = Some(expected_xtest_denial);
+
+    // Mutation: ask WRITE for a core FakeInput event.
+    let mut core = row(
+        "XTEST core FakeInput has no device check",
+        no_action,
+        RequestOpcodes {
+            major: 146,
+            minor: 2,
+        },
+        body_xtest_core_button_press,
+        u16::MAX,
+        AccessMode::WRITE,
+        no_action,
+    );
+    core.requests[0].data = Some(yserver_protocol::x11::xtest::FAKE_INPUT);
+
+    device_rows(&[xi, core]);
 }

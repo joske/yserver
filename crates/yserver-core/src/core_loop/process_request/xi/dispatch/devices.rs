@@ -208,6 +208,7 @@ pub(super) fn handle_xi_query_device(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -243,6 +244,48 @@ pub(super) fn handle_xi_query_device(
                 );
             }
         };
+        let mut accessible_devices = Vec::new();
+        let mut readable_devices = Vec::new();
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/xiquerydevice.c:181 checks GET_ATTR while
+            // selecting records; concrete queries return that error, while
+            // wildcard queries leave the denied device out.
+            accessible_devices.reserve(devices.len());
+            for device in &devices {
+                match state.check_device(
+                    client_id,
+                    device.id,
+                    AccessMode::GET_ATTR,
+                    Some(access_request),
+                ) {
+                    Decision::Allow => accessible_devices.push(*device),
+                    Decision::Deny(error) if request_device_id > 1 => {
+                        return super::props::emit_device_access_denial(
+                            state,
+                            client_id,
+                            sequence,
+                            access_request,
+                            error,
+                        );
+                    }
+                    Decision::Deny(_) => {}
+                }
+            }
+            // Xorg 21.1.24 Xi/xiquerydevice.c:578 performs READ only after
+            // the GET_ATTR selection pass; its denial redacts live values.
+            readable_devices.reserve(accessible_devices.len());
+            for device in &accessible_devices {
+                readable_devices.push(matches!(
+                    state.check_device(
+                        client_id,
+                        device.id,
+                        AccessMode::READ,
+                        Some(access_request),
+                    ),
+                    Decision::Allow
+                ));
+            }
+        }
         let class_data = crate::xinput::query::XiQueryClassData {
             button_labels: [
                 state.atoms.intern("Button Left", false),
@@ -271,7 +314,14 @@ pub(super) fn handle_xi_query_device(
             // physical-device scroll counters.
             scroll: state.scroll_axis_value,
         };
-        let reply = crate::xinput::query::encode_reply(byte_order, sequence, &devices, class_data)?;
+        let (devices, readable) = if state.policies_installed() {
+            (&accessible_devices[..], Some(&readable_devices[..]))
+        } else {
+            (&devices[..], None)
+        };
+        let reply = crate::xinput::query::encode_reply(
+            byte_order, sequence, devices, readable, class_data,
+        )?;
         buf.extend_from_slice(&reply);
     }
     xi_write_reply(state, client_id, buf)
@@ -287,6 +337,7 @@ pub(super) fn handle_xi1_list_input_devices(
     client_id: ClientId,
     sequence: SequenceNumber,
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -305,10 +356,24 @@ pub(super) fn handle_xi1_list_input_devices(
         let mouse_atom = state.atoms.intern(crate::xinput::XI_ATOM_MOUSE, true);
         let keyboard_atom = state.atoms.intern(crate::xinput::XI_ATOM_KEYBOARD, true);
         let touchpad_atom = state.atoms.intern(crate::xinput::XI_ATOM_TOUCHPAD, true);
-        let listed_devices = state
+        let mut listed_devices = state
             .xi_devices
             .query(0)
             .expect("XIAllDevices selector is always valid");
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/listdev.c:312 omits devices denied GET_ATTR.
+            listed_devices.retain(|device| {
+                matches!(
+                    state.check_device(
+                        client_id,
+                        device.id,
+                        AccessMode::GET_ATTR,
+                        Some(access_request),
+                    ),
+                    Decision::Allow
+                )
+            });
+        }
         // Xorg ListInputDevices copies the live ButtonClass and
         // ValuatorClass counts (`Xi/listdev.c:100-107, 143-155,
         // 277-283`). Build each class vector from the same registry shape
