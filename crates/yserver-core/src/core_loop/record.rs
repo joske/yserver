@@ -22,9 +22,10 @@ use yserver_protocol::x11::{
 };
 
 use crate::{
-    access::{AccessMode, RequestOpcodes, ResourceKind},
+    access::{AccessMode, EventDescription, EventSubject, RequestOpcodes, ResourceKind},
     core_loop::{
         client_io::{self, WriteOutcome},
+        fanout::selected_copy_allowed,
         process_request::{
             RequestOutcome, emit_x11_error_with_minor, validate_arbitrary_resource_if_present,
             write_to_client,
@@ -33,6 +34,7 @@ use crate::{
     nested::{RECORD_FIRST_ERROR, RECORD_MAJOR_OPCODE},
     resources::ROOT_WINDOW,
     server::ServerState,
+    xinput::{DEVICEID_MASTER_KEYBOARD, DEVICEID_MASTER_POINTER},
 };
 
 /// Xorg `LimitClients` default: the ceiling on a request's client count.
@@ -908,9 +910,8 @@ pub struct RecordedDeviceEvent {
     pub state: u16,
 }
 
-/// Xorg `RecordADeviceEvent` for a master-device core event: every enabled
-/// context's every RCAP whose device-event set holds the type records it,
-/// whichever client caused it.
+/// Xorg `RecordADeviceEvent` records each selected master-device core event in
+/// every matching RCAP. yserver checks Receive for each copy before writing.
 pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) {
     let mut targets: Vec<(Recorder, u8)> = Vec::new();
     for ctx in state.record.contexts.values() {
@@ -924,6 +925,24 @@ pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) 
         }
     }
     for (recorder, element_header) in targets {
+        if state.policies_installed() {
+            if state.record.failed.contains(&recorder.client) {
+                continue;
+            }
+            let subject = EventSubject::Device(match event.event_type {
+                2 | 3 => DEVICEID_MASTER_KEYBOARD,
+                4..=6 => DEVICEID_MASTER_POINTER,
+                _ => continue,
+            });
+            if !selected_copy_allowed(
+                state,
+                recorder.client,
+                subject,
+                EventDescription::core(event.event_type),
+            ) {
+                continue;
+            }
+        }
         let Some(order) = recorder_order(state, recorder) else {
             continue;
         };

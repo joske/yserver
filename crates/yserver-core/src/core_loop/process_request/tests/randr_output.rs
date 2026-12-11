@@ -8,7 +8,7 @@ fn randr_panning_body(crtc: u32, width: u16, height: u16) -> Vec<u8> {
     body
 }
 
-fn randr_provider(provider_id: u32, capabilities: u32) -> crate::randr::RandrProvider {
+pub(super) fn randr_provider(provider_id: u32, capabilities: u32) -> crate::randr::RandrProvider {
     crate::randr::RandrProvider {
         provider_id,
         name: format!("card{provider_id}"),
@@ -59,7 +59,11 @@ fn randr_provider_request_body(minor: u8, provider: u32) -> Vec<u8> {
     body
 }
 
-fn randr_output_source_body(provider: u32, source_provider: u32, timestamp: u32) -> Vec<u8> {
+pub(super) fn randr_output_source_body(
+    provider: u32,
+    source_provider: u32,
+    timestamp: u32,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(12);
     body.extend_from_slice(&provider.to_le_bytes());
     body.extend_from_slice(&source_provider.to_le_bytes());

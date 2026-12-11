@@ -6,7 +6,7 @@ use crate::access::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ExtensionHook {
+pub(crate) enum ExtensionHook {
     Server,
     Access,
     Dispatch,
@@ -17,8 +17,8 @@ pub(super) enum ExtensionHook {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct RecordedExtensionCheck {
-    pub(super) hook: ExtensionHook,
+pub(crate) struct RecordedExtensionCheck {
+    pub(crate) hook: ExtensionHook,
     pub(super) client: ClientId,
     pub(super) extension: String,
     pub(super) request: Option<RequestOpcodes>,

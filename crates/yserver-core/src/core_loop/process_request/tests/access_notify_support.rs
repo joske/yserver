@@ -17,7 +17,7 @@ use yserver_protocol::x11::{ClientByteOrder, ClientId, CreateWindowRequest, read
 pub(super) type Streams = Vec<(ClientId, Vec<u8>)>;
 
 pub(super) const NOTIFY_SENDER: ClientId = ClientId(1);
-pub(super) const NOTIFY_RECEIVER_DENIED: ClientId = ClientId(2);
+pub(crate) const NOTIFY_RECEIVER_DENIED: ClientId = ClientId(2);
 pub(super) const NOTIFY_RECEIVER_ALLOWED: ClientId = ClientId(3);
 pub(super) const NOTIFY_WINDOW: ResourceId = ResourceId(0x0051_0001);
 pub(super) const PROPERTY_CHANGE_MASK: u32 = 1 << 22;
@@ -53,10 +53,10 @@ pub(super) fn finish_literal_event(mut event: Vec<u8>) -> Vec<u8> {
     event
 }
 
-pub(super) struct NotifyFixture {
-    pub state: ServerState,
-    pub backend: RecordingBackend,
-    pub peers: HashMap<u32, UnixStream>,
+pub(crate) struct NotifyFixture {
+    pub(crate) state: ServerState,
+    pub(crate) backend: RecordingBackend,
+    pub(super) peers: HashMap<u32, UnixStream>,
 }
 
 pub(super) fn create_notify_window(
@@ -82,7 +82,7 @@ pub(super) fn create_notify_window(
 }
 
 impl NotifyFixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut state = ServerState::new();
         let peers = [
             NOTIFY_SENDER,
@@ -99,7 +99,7 @@ impl NotifyFixture {
         }
     }
 
-    pub(super) fn request(
+    pub(crate) fn request(
         &mut self,
         client: ClientId,
         sequence: SequenceNumber,
@@ -138,12 +138,12 @@ impl NotifyFixture {
         .expect("request through production dispatcher");
     }
 
-    pub(super) fn drain(&mut self, client: ClientId) -> Vec<u8> {
+    pub(crate) fn drain(&mut self, client: ClientId) -> Vec<u8> {
         let peer = self.peers.get_mut(&client.0).expect("fixture client peer");
         read_all_or_buffered(&mut self.state, client.0, peer)
     }
 
-    pub(super) fn install_policy(
+    pub(crate) fn install_policy(
         &mut self,
         decide: impl Fn(usize, &RecordedExtensionCheck) -> Decision + Send + Sync + 'static,
     ) -> Arc<Mutex<Vec<RecordedExtensionCheck>>> {
@@ -275,14 +275,14 @@ pub(super) const fn request_opcodes(major: u8, minor: u8) -> Option<RequestOpcod
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ExpectedReceive {
+pub(crate) struct ExpectedReceive {
     pub(super) client: ClientId,
     pub(super) request: Option<RequestOpcodes>,
     pub(super) subject: EventSubject,
     pub(super) events: Vec<EventDescription>,
 }
 
-pub(super) fn expected_receive(
+pub(crate) fn expected_receive(
     client: ClientId,
     request: Option<RequestOpcodes>,
     subject: EventSubject,
@@ -296,7 +296,7 @@ pub(super) fn expected_receive(
     }
 }
 
-pub(super) fn receive_trace(
+pub(crate) fn receive_trace(
     name: &str,
     mode: &str,
     calls: &[RecordedExtensionCheck],

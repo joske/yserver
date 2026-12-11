@@ -613,9 +613,10 @@ does leave the state unchanged on denial.
 
 **Receive.** No single function has the client, the event and the window: the
 common writer only has bytes. The set that covers delivery is the two fanout
-writers, `write_to_client`, the four RANDR emitters and `send_to_recorder`.
-Their callers state what the event is about through a new required parameter,
-so the compiler finds every call site:
+writers, `write_to_client`, the four RANDR emitters and RECORD's device-event
+records. The writers' callers state what the event is about through a new
+required parameter, so the compiler finds every call site; the RANDR emitters
+take it from the selection they serve, and RECORD from the recorded event:
 
 ```rust
 pub enum EventSubject { Window(ResourceId), Drawable(ResourceId), Device(u16), Global }
@@ -690,6 +691,31 @@ copy is checked the same way. The subject is the event's window. Xorg writes all
 selected clients with no check at all (`present/present_event.c:133, 171,
 201`); this is a yserver decision, not Xorg behaviour. The legacy event writers in `server.rs`
 with no production callers remain out of scope.
+
+Each RANDR notification copy gets its own check: `ScreenChangeNotify` and each
+`RRNotify` written to a client for one of its `RRSelectInput` selections. The
+subject is the window that selection was made on, so a client that selected on
+the root and on a child gets two checks. Its description carries the RANDR
+event code, as for any extension event; the `RRNotify` subtype in wire byte 1
+is not part of it. A denied copy is dropped, and the configuration change,
+timestamps, the other copies and the request's reply are unchanged. Xorg writes
+these notifications with `WriteEventsToClient` and no check
+(`randr/rrscreen.c:123`, `randr/rrcrtc.c:255`, `randr/rroutput.c:360`,
+`randr/rrproperty.c:44`, `randr/rrprovider.c:487`); this is a yserver decision.
+
+The records that carry X events in yserver are the device-event records: the
+core key, button and motion event recorded for a context when the server
+accepts master input. Each recorded copy gets its own check, with the client
+that enabled the context as the recipient, since that connection receives the
+bytes, and the master device as the subject: `Device(2)` for the pointer,
+`Device(3)` for the keyboard. A denied copy is dropped; the context stays
+enabled and later records are written as before. The `StartOfData`,
+`EndOfData`, client-started and client-died records and recorded requests,
+replies and errors carry no X event and are not checked. Xorg records device
+events from `DeviceEventCallback` (`dix/events.c:1164-1181`) and writes them
+to the recording client with no Receive check (`record/record.c:234-249`);
+this is a yserver decision. yserver does not record delivered events today;
+when it does, each recorded copy gets the subject of the delivery it copies.
 
 **Send.** Core `SendEvent` and XI `SendExtensionEvent` are checked at the
 request, with the sender, current candidate window, optional device id, and

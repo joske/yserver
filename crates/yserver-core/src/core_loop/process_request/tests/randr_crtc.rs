@@ -1110,7 +1110,13 @@ fn randr_set_crtc_transform_stores_pending_for_get_crtc_transform() {
     );
 }
 
-fn randr_crtc_config_body(crtc: u32, x: i16, y: i16, mode: u32, outputs: &[u32]) -> Vec<u8> {
+pub(crate) fn randr_crtc_config_body(
+    crtc: u32,
+    x: i16,
+    y: i16,
+    mode: u32,
+    outputs: &[u32],
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(24 + outputs.len() * 4);
     body.extend_from_slice(&crtc.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes()); // timestamp
@@ -1339,7 +1345,7 @@ fn randr_set_screen_config(
 }
 
 /// drawable, timestamp, configTimestamp, sizeID, rotation[, rate, pad].
-fn screen_config_body(
+pub(crate) fn screen_config_body(
     config_timestamp: u32,
     timestamp: u32,
     size_id: u16,

@@ -2542,6 +2542,106 @@ fn ready_crtc_completion_replies_unblocks_and_returns_reader_credit() {
     assert!(!state.clients.contains_key(&client_id.0));
 }
 
+#[test]
+fn deferred_crtc_completion_checks_with_request_opcodes() {
+    use crate::{
+        access::Decision,
+        core_loop::process_request::tests::{
+            access_notify_support::{
+                NOTIFY_RECEIVER_DENIED as DENIED, NotifyFixture, receive_trace,
+            },
+            access_randr_notify::{NOTIFY, SCREEN, TOPOLOGY_MASK, recv, select_randr},
+            extensions::ExtensionHook,
+            randr_crtc_config_body, screen_config_body,
+        },
+        resources::ROOT_WINDOW,
+    };
+    use yserver_protocol::x11::{RequestHeader, SequenceNumber, randr as rr};
+
+    // Mutations: omit scope, hard-code minor 21, skip restoration, allow a denied CRTC/Output copy, or omit/fail the reply.
+    for minor in [rr::RR_SET_CRTC_CONFIG, rr::RR_SET_SCREEN_CONFIG] {
+        let mut f = NotifyFixture::new();
+        let client = DENIED;
+        select_randr(&mut f, client, ROOT_WINDOW, TOPOLOGY_MASK);
+        let calls = f.install_policy(|_, call| {
+            if call.hook == ExtensionHook::Receive {
+                Decision::Deny(crate::access::ACCESS)
+            } else {
+                Decision::Allow
+            }
+        });
+        let output = f.state.randr.outputs[0].clone();
+        let body = if minor == rr::RR_SET_CRTC_CONFIG {
+            let mut body = randr_crtc_config_body(
+                output.crtc_id,
+                output.x,
+                output.y,
+                output.mode_id,
+                &[output.output_id],
+            );
+            body[8..12].copy_from_slice(&f.state.randr.config_timestamp.to_le_bytes());
+            body[20..22].copy_from_slice(&crate::randr::RR_ROTATE_180.to_le_bytes());
+            body
+        } else {
+            screen_config_body(
+                f.state.randr.config_timestamp,
+                f.state.randr.timestamp.saturating_add(1),
+                f.state.randr_view().rr10_current_size_id(),
+                crate::randr::RR_ROTATE_180,
+                None,
+            )
+        };
+        let sequence = SequenceNumber(9);
+        let header = RequestHeader {
+            opcode: 128,
+            data: minor,
+            length_units: 1 + u32::try_from(body.len() / 4).unwrap(),
+        };
+        let token = CrtcConfigToken(u64::from(minor) + 900);
+        f.backend.pending_crtc_config = Some(token);
+        let outcome = f.request(client, sequence, header, &body).unwrap();
+        let crate::core_loop::process_request::RequestOutcome::PendingCrtcConfig(continuation) =
+            outcome
+        else {
+            panic!("minor {minor} request did not park: {outcome:?}");
+        };
+        let mut pending = PendingBackendRequests::default();
+        pending
+            .park_crtc(ParkedCrtcConfig {
+                client_id: client,
+                sequence,
+                continuation,
+                request_wire_bytes: 4 + body.len(),
+            })
+            .unwrap();
+        f.backend.ready_crtc_configs.push(token);
+        f.backend.crtc_config_results.insert(token, Ok(true));
+        drain_ready_crtc_configs(
+            &mut f.state,
+            &mut f.backend,
+            &mut pending,
+            &mut XiConfigLane::default(),
+            &mut ResetTrigger::new(ResetPolicy::NoReset),
+        );
+        assert_eq!(
+            f.state.randr.outputs[0].rotation,
+            crate::randr::RR_ROTATE_180
+        );
+        assert_eq!(f.state.receive_request, None);
+        let stream = f.drain(client);
+        assert_eq!(
+            stream.len(),
+            32,
+            "denied topology copies leave only the completion reply"
+        );
+        assert_eq!((stream[0], stream[1]), (1, 0), "successful config reply");
+        assert_eq!(
+            receive_trace("deferred topology", "policy", &calls.lock().unwrap()),
+            [SCREEN, NOTIFY, NOTIFY].map(|event| recv(client, Some(minor), event))
+        );
+    }
+}
+
 /// A deferred DRI3 export parks its client like a CRTC configuration:
 /// later requests from that client wait, the ready token answers with one
 /// reply, returns the reader credit and releases the token; a disconnect
