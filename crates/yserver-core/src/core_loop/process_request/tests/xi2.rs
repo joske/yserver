@@ -149,7 +149,7 @@ fn fp1616(v: f64) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn xi_warp_body(
+pub(super) fn xi_warp_body(
     src: u32,
     dst: u32,
     src_x: f64,
@@ -407,7 +407,7 @@ fn core_warp_pointer_source_rectangle_matches_xorg() {
     );
 }
 
-fn xi_set_focus_body(focus: u32, time: u32, deviceid: u16) -> Vec<u8> {
+pub(super) fn xi_set_focus_body(focus: u32, time: u32, deviceid: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(12);
     b.extend_from_slice(&focus.to_le_bytes());
     b.extend_from_slice(&time.to_le_bytes());
@@ -1267,6 +1267,10 @@ fn xi_get_device_key_mapping_matches_core_keyboard_mapping() {
         None,
         ClientId(1),
         SequenceNumber(1),
+        crate::access::RequestOpcodes {
+            major: 101,
+            minor: 0,
+        },
         &[10u8, 2],
     )
     .expect("core");
@@ -3055,6 +3059,8 @@ fn xi_list_properties_bad_device() {
         wire[1], XI2_FIRST_ERROR,
         "BadDevice = XI2_FIRST_ERROR (157)"
     );
+    // Mutation: BadDevice no longer echoes the requested device id.
+    assert_eq!(u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]), 99);
     // sequence at bytes 2-3.
     assert_eq!(u16::from_le_bytes([wire[2], wire[3]]), 7);
 }

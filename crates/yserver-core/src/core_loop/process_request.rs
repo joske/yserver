@@ -441,8 +441,21 @@ fn process_request_inner(
             header.opcode,
         );
     }
-    // Value-mask validation: requests that carry a CW/GC/configure
-    // value-mask must reject masks with unused bits set as BadValue.
+    // ChangeKeyboardControl asks MANAGE once on yserver's shared master
+    // keyboard after exact sizing and once the mask is present; Xorg checks
+    // each eligible keyboard in its loop (`dix/devices.c:2225`). Keeping this
+    // before value checks makes BadValue exits precede post-dispatch sync.
+    if header.opcode == 102
+        && body.len() >= 4
+        && let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::MANAGE,
+            Some(access_request),
+        )
+    {
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     if let Some(bad) = x11::request_lengths::invalid_value_mask(header.opcode, body) {
         return emit_x11_error(
             state,
@@ -493,16 +506,16 @@ fn process_request_inner(
         115 => handle_force_screen_saver(state, backend, client_id, sequence, header),
         127 => log_void(client_id, sequence, "NoOperation"),
         // ── trivial replies (no state mutation, no body parsing) ──
-        43 => handle_get_input_focus(state, client_id, sequence),
-        44 => handle_query_keymap(state, client_id, sequence),
-        103 => handle_get_keyboard_control(state, client_id, sequence),
-        106 => handle_get_pointer_control(state, client_id, sequence),
+        43 => handle_get_input_focus(state, client_id, sequence, access_request),
+        44 => handle_query_keymap(state, client_id, sequence, access_request),
+        103 => handle_get_keyboard_control(state, client_id, sequence, access_request),
+        106 => handle_get_pointer_control(state, client_id, sequence, access_request),
         108 => handle_get_screen_saver(state, client_id, sequence),
         110 => handle_list_hosts(state, client_id, sequence),
         // ── host access control (`xhost`) ──
         109 => handle_change_hosts(state, client_id, sequence, header, body),
         111 => handle_set_access_control(state, client_id, sequence, header),
-        117 => handle_get_pointer_mapping(state, client_id, sequence),
+        117 => handle_get_pointer_mapping(state, client_id, sequence, access_request),
         // ── replies backed by small or backend-owned state ──
         39 => handle_get_motion_events(state, client_id, sequence, access_request, body),
         51 => handle_set_font_path(state, backend, origin, client_id, sequence, header, body),
@@ -572,7 +585,9 @@ fn process_request_inner(
             access_request,
             body,
         ),
-        119 => handle_get_modifier_mapping(state, backend, origin, client_id, sequence),
+        119 => {
+            handle_get_modifier_mapping(state, backend, origin, client_id, sequence, access_request)
+        }
         // ── selections + SendEvent (cross-client fanout) ──
         22 => handle_set_selection_owner(state, client_id, sequence, access_request, body),
         24 => handle_convert_selection(state, client_id, sequence, access_request, body),
@@ -608,7 +623,15 @@ fn process_request_inner(
         92 => handle_lookup_color(state, client_id, sequence, access_request, body),
         // ── keyboard mapping (server-wide MappingNotify + backend proxy) ──
         100 => handle_change_keyboard_mapping(state, backend, client_id, sequence, header, body),
-        101 => handle_get_keyboard_mapping(state, backend, origin, client_id, sequence, body),
+        101 => handle_get_keyboard_mapping(
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            access_request,
+            body,
+        ),
         // ── save-set + cursor lifecycle ──
         6 => handle_change_save_set(state, client_id, sequence, header, body),
         95 => handle_free_cursor(
@@ -1523,6 +1546,28 @@ pub(super) fn emit_x11_error_with_minor(
         major_opcode,
     )?;
     Ok(write_to_client(client, client_id, &buf))
+}
+
+pub(in crate::core_loop) fn emit_device_access_denial(
+    state: &mut ServerState,
+    client_id: ClientId,
+    sequence: SequenceNumber,
+    request: crate::access::RequestOpcodes,
+    error: crate::access::DenyError,
+) -> io::Result<RequestOutcome> {
+    emit_x11_error_with_minor(
+        state,
+        client_id,
+        sequence,
+        error.code,
+        error.value,
+        u16::from(if request.major < 128 {
+            0
+        } else {
+            request.minor
+        }),
+        request.major,
+    )
 }
 
 fn log_void(

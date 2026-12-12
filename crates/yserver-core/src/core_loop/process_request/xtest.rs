@@ -305,7 +305,23 @@ fn dispatch_fake_input_with_body(
                 header.opcode,
             );
         }
-
+        // Xorg 21.1.24 Xext/xtest.c:181-186 checks WRITE immediately after
+        // the masked XI device lookup and before validating or injecting it.
+        let access_request = RequestOpcodes::for_request(header);
+        if let crate::access::Decision::Deny(error) = state.check_device(
+            client_id,
+            device_id,
+            AccessMode::WRITE,
+            Some(access_request),
+        ) {
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
         // Check the event's device class before the DeviceMotion valuator
         // pairing, as Xorg does at xtest.c:189-226. Class failures carry the
         // original event type in errorValue.

@@ -38,6 +38,11 @@ use crate::{
 /// assert against `Vec<RecordedCall>` snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedCall {
+    GetKeyboardMapping {
+        first_keycode: u8,
+        count: u8,
+    },
+    GetModifierMapping,
     /// The backend input-session cleanup hook ran at a generation boundary.
     ResetInputSession,
     /// A key event handed to `on_host_input`; `repeat` distinguishes
@@ -119,6 +124,7 @@ pub enum RecordedCall {
     XkbProxy {
         minor: u8,
     },
+    SetModifierMapping,
     QueryPointer,
     ReleaseRedirectedBacking(u32),
     RetainBackingStorage(u32),
@@ -398,6 +404,9 @@ type GammaTriplet = (Vec<u16>, Vec<u16>, Vec<u16>);
 /// counter so create-then-destroy round trips read back the same xid.
 pub struct RecordingBackend {
     pub calls: Mutex<Vec<RecordedCall>>,
+    pub(crate) sync_floating_keyboard_states_calls: usize,
+    /// Count keymap writes so request tests can detect them before denial.
+    pub change_keyboard_mapping_calls: usize,
     /// Number of `get_image` calls, kept separate from the general call log
     /// so tests can assert denied readbacks without changing existing log snapshots.
     pub get_image_calls: usize,
@@ -478,6 +487,9 @@ pub struct RecordingBackend {
     /// pointer button — e.g. `Button1Mask = 0x0100` — so the
     /// XIQueryPointer reply's button state can be asserted).
     pub query_pointer_mask: u16,
+    /// Root-relative coordinates returned by `query_pointer`; tests can
+    /// seed a point over a child window for QueryPointer reply checks.
+    pub query_pointer_position: (i16, i16),
     /// Toggled by tests that want to exercise the ynest path
     /// (kms_capable=false) — default true.
     pub dpms_capable: bool,
@@ -563,6 +575,9 @@ pub struct RecordingBackend {
     /// by `xkb_info`. `None` (the default) keeps XKB unavailable in tests
     /// that do not explicitly model a host XKB extension.
     pub xkb_info_result: Option<(u8, u8, u8)>,
+    /// Give modifier-map tests a shared XKB keymap without enabling unrelated
+    /// XKB request paths or events.
+    modifier_mapping_xkb: bool,
     /// One scripted XKB Set* result returned by `xkb_set`, then consumed.
     pub xkb_set_outcome: Option<crate::backend::XkbSetOutcome>,
     /// Lit and defined XKB indicator masks returned by `xkb_indicators`.
@@ -790,6 +805,8 @@ impl RecordingBackend {
     pub fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            sync_floating_keyboard_states_calls: 0,
+            change_keyboard_mapping_calls: 0,
             get_image_calls: 0,
             grab_cursor_calls: Vec::new(),
             get_image_reply: None,
@@ -817,6 +834,7 @@ impl RecordingBackend {
             redirect_activation_supported: false,
             composite_opcode: None,
             query_pointer_mask: 0,
+            query_pointer_position: (0, 0),
             dpms_capable: true,
             fb_size: (800, 600),
             randr_outputs: Vec::new(),
@@ -847,6 +865,7 @@ impl RecordingBackend {
             vidmode_gamma: None,
             xkb_rules_names: None,
             xkb_info_result: None,
+            modifier_mapping_xkb: false,
             xkb_set_outcome: None,
             xkb_indicators_result: (0, 0),
             keymap_rmlvo_result: None,
@@ -984,6 +1003,13 @@ impl RecordingBackend {
         self
     }
 
+    /// Model the paired shared XKB map hooks for modifier-map access tests.
+    #[must_use]
+    pub fn with_modifier_mapping_xkb(mut self) -> Self {
+        self.modifier_mapping_xkb = true;
+        self
+    }
+
     /// Phase 2: opt in to claiming
     /// `supports_redirect_activation = true`. Used by tests that
     /// exercise the reparent-redirect-reconciliation path
@@ -1046,6 +1072,10 @@ impl crate::backend::SyncobjHandle for RecordingSyncobjHandle {
 }
 
 impl Backend for RecordingBackend {
+    fn sync_floating_keyboard_states(&mut self, _state: &crate::server::ServerState) {
+        self.sync_floating_keyboard_states_calls += 1;
+    }
+
     fn set_grab_cursor(
         &mut self,
         _origin: Option<OriginContext>,
@@ -3081,8 +3111,8 @@ impl Backend for RecordingBackend {
         self.record(RecordedCall::QueryPointer);
         Ok(PointerPosition {
             same_screen: true,
-            win_x: 0,
-            win_y: 0,
+            win_x: self.query_pointer_position.0,
+            win_y: self.query_pointer_position.1,
             mask: self.query_pointer_mask,
         })
     }
@@ -3118,17 +3148,61 @@ impl Backend for RecordingBackend {
     fn get_keyboard_mapping(
         &mut self,
         _origin: Option<OriginContext>,
-        _first_keycode: u8,
+        first_keycode: u8,
         count: u8,
     ) -> io::Result<(u8, Vec<u32>)> {
+        self.record(RecordedCall::GetKeyboardMapping {
+            first_keycode,
+            count,
+        });
         // Two keysyms per code, all set to NoSymbol.
         Ok((2, vec![0; usize::from(count) * 2]))
+    }
+
+    fn change_keyboard_mapping(
+        &mut self,
+        _first_keycode: u8,
+        _keysyms_per_keycode: u8,
+        _keysyms: &[u32],
+    ) -> Option<crate::backend::KeyboardMappingChange> {
+        self.change_keyboard_mapping_calls += 1;
+        None
+    }
+
+    fn set_modifier_mapping(
+        &mut self,
+        _modmap: &[u8; 256],
+    ) -> Option<crate::backend::KeyboardMappingChange> {
+        if !self.modifier_mapping_xkb {
+            return None;
+        }
+        self.record(RecordedCall::SetModifierMapping);
+        Some(crate::backend::KeyboardMappingChange {
+            map_notify: yserver_protocol::x11::XkbMapNotify {
+                changed: 0x0004, // XkbModifierMapMask, xkb_select.rs:30.
+                first_mod_map_key: 8,
+                n_mod_map_keys: 248,
+                ..Default::default()
+            },
+            num_groups: 0,
+            enabled_controls: 0,
+            repeats: Vec::new(),
+            indicator_map_changed: 0,
+            indicator_state: 0,
+            compat_changed_groups: 0,
+            compat_total_si: 0,
+        })
+    }
+
+    fn keymap_auto_repeats(&self) -> Option<[u8; 32]> {
+        self.modifier_mapping_xkb.then_some([0; 32])
     }
 
     fn get_modifier_mapping(
         &mut self,
         _origin: Option<OriginContext>,
     ) -> io::Result<(u8, Vec<u8>)> {
+        self.record(RecordedCall::GetModifierMapping);
         Ok((0, Vec::new()))
     }
 

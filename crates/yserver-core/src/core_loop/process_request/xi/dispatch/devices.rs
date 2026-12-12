@@ -208,6 +208,7 @@ pub(super) fn handle_xi_query_device(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -229,7 +230,7 @@ pub(super) fn handle_xi_query_device(
             ClientByteOrder::LittleEndian => u16::from_le_bytes([body[0], body[1]]),
             ClientByteOrder::BigEndian => u16::from_be_bytes([body[0], body[1]]),
         };
-        let devices = match state.xi_devices.query(request_device_id) {
+        let mut devices = match state.xi_devices.query(request_device_id) {
             Ok(devices) => devices,
             Err(crate::xinput::XiQueryError::BadDevice(device_id)) => {
                 return emit_x11_error_with_minor(
@@ -243,6 +244,50 @@ pub(super) fn handle_xi_query_device(
                 );
             }
         };
+        let mut readable_devices = Vec::new();
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/xiquerydevice.c:83 checks GET_ATTR at concrete
+            // lookup; :181 filters wildcard records, which yserver omits.
+            let mut concrete_denial = None;
+            devices.retain(|device| {
+                match state.check_device(
+                    client_id,
+                    device.id,
+                    AccessMode::GET_ATTR,
+                    Some(access_request),
+                ) {
+                    Decision::Allow => true,
+                    Decision::Deny(error) if request_device_id > 1 => {
+                        concrete_denial = Some(error);
+                        false
+                    }
+                    Decision::Deny(_) => false,
+                }
+            });
+            if let Some(error) = concrete_denial {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
+            }
+            // Xorg 21.1.24 Xi/xiquerydevice.c:578 performs READ only after
+            // the GET_ATTR selection pass; its denial redacts live values.
+            readable_devices.reserve(devices.len());
+            for device in &devices {
+                readable_devices.push(matches!(
+                    state.check_device(
+                        client_id,
+                        device.id,
+                        AccessMode::READ,
+                        Some(access_request),
+                    ),
+                    Decision::Allow
+                ));
+            }
+        }
         let class_data = crate::xinput::query::XiQueryClassData {
             button_labels: [
                 state.atoms.intern("Button Left", false),
@@ -271,7 +316,14 @@ pub(super) fn handle_xi_query_device(
             // physical-device scroll counters.
             scroll: state.scroll_axis_value,
         };
-        let reply = crate::xinput::query::encode_reply(byte_order, sequence, &devices, class_data)?;
+        let (devices, readable) = if state.policies_installed() {
+            (&devices[..], Some(&readable_devices[..]))
+        } else {
+            (&devices[..], None)
+        };
+        let reply = crate::xinput::query::encode_reply(
+            byte_order, sequence, devices, readable, class_data,
+        )?;
         buf.extend_from_slice(&reply);
     }
     xi_write_reply(state, client_id, buf)
@@ -287,6 +339,7 @@ pub(super) fn handle_xi1_list_input_devices(
     client_id: ClientId,
     sequence: SequenceNumber,
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -305,10 +358,24 @@ pub(super) fn handle_xi1_list_input_devices(
         let mouse_atom = state.atoms.intern(crate::xinput::XI_ATOM_MOUSE, true);
         let keyboard_atom = state.atoms.intern(crate::xinput::XI_ATOM_KEYBOARD, true);
         let touchpad_atom = state.atoms.intern(crate::xinput::XI_ATOM_TOUCHPAD, true);
-        let listed_devices = state
+        let mut listed_devices = state
             .xi_devices
             .query(0)
             .expect("XIAllDevices selector is always valid");
+        if state.policies_installed() {
+            // Xorg 21.1.24 Xi/listdev.c:312 omits devices denied GET_ATTR.
+            listed_devices.retain(|device| {
+                matches!(
+                    state.check_device(
+                        client_id,
+                        device.id,
+                        AccessMode::GET_ATTR,
+                        Some(access_request),
+                    ),
+                    Decision::Allow
+                )
+            });
+        }
         // Xorg ListInputDevices copies the live ButtonClass and
         // ValuatorClass counts (`Xi/listdev.c:100-107, 143-155,
         // 277-283`). Build each class vector from the same registry shape
@@ -417,28 +484,40 @@ pub(super) fn handle_xi1_open_device(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         // Xorg Xi/opendev.c: unknown IDs and master devices yield
         // BadDevice. XOpenDevice opens the listed slave devices,
         // including each live physical facet.
+        let deviceid = u16::from(*body.first().unwrap_or(&0));
+        if !xi1_device_valid(&state.xi_devices, deviceid)
+            || xi1_device_is_master(&state.xi_devices, deviceid)
         {
-            let deviceid = u16::from(*body.first().unwrap_or(&0));
-            if !xi1_device_valid(&state.xi_devices, deviceid)
-                || xi1_device_is_master(&state.xi_devices, deviceid)
-            {
-                return emit_x11_error_with_minor(
-                    state,
-                    client_id,
-                    sequence,
-                    XI1_ERROR_BAD_DEVICE,
-                    u32::from(deviceid),
-                    u16::from(minor),
-                    XI2_MAJOR_OPCODE,
-                );
-            }
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                XI1_ERROR_BAD_DEVICE,
+                u32::from(deviceid),
+                u16::from(minor),
+                XI2_MAJOR_OPCODE,
+            );
+        }
+        // Xorg uses `DixUseAccess` (`Xi/opendev.c:102`). Preserve
+        // yserver's existing master-device BadDevice precedence above.
+        if let Decision::Deny(error) =
+            state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         // Mirror Xorg's OpenDevice reply layout (verified in
         // mate-asahi-xorg.xtrace line 142667): four XInputClassInfo
@@ -480,7 +559,6 @@ pub(super) fn handle_xi1_open_device(
         // Key/Feedback/Focus/Other (verified against mate-xorg.xtrace
         // OpenDevice replies). Returning pointer classes for a keyboard
         // contradicts ListInputDevices and trips clients' device model.
-        let deviceid = u16::from(*body.first().unwrap_or(&0));
         let is_keyboard = xi1_device_has_keys(&state.xi_devices, deviceid);
         let entries: [u8; 8] = if is_keyboard {
             [
@@ -543,8 +621,9 @@ pub(super) fn handle_xi1_close_device(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
         if !xi1_device_valid(&state.xi_devices, dev) {
@@ -555,6 +634,18 @@ pub(super) fn handle_xi1_close_device(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        // Xorg uses `DixUseAccess` (`Xi/closedev.c:145`).
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         debug!(
@@ -573,8 +664,9 @@ pub(super) fn handle_xi1_set_device_mode(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -586,6 +678,18 @@ pub(super) fn handle_xi1_set_device_mode(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        // Xorg uses `DixSetAttrAccess` (`Xi/setmode.c:102`).
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if !xi1_device_has_valuators(&state.xi_devices, dev) {

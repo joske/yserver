@@ -1,4 +1,5 @@
 use crate::{
+    access::{AccessMode, Decision, RequestOpcodes},
     backend::{Backend, OriginContext},
     core_loop::{
         fanout::fanout_event_to_clients,
@@ -19,9 +20,28 @@ pub(super) fn handle_query_keymap(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} QueryKeymap", client_id.0, sequence.0);
-    let keys_down = state.keys_down;
+    // Xorg `ProcQueryKeymap`, `dix/devices.c:2524` (DixReadAccess).
+    let keys_down = match state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::READ,
+        Some(access_request),
+    ) {
+        Decision::Allow => state.keys_down,
+        Decision::Deny(error) if error.code == x11::error::BAD_ACCESS => [0; 32],
+        Decision::Deny(error) => {
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
+    };
     let Some(client) = state.clients.get_mut(&client_id.0) else {
         return Ok(RequestOutcome::Handled);
     };
@@ -35,8 +55,18 @@ pub(super) fn handle_get_pointer_mapping(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetPointerMapping", client_id.0, sequence.0);
+    // Xorg `ProcGetPointerMapping`, `dix/devices.c:2003` (DixGetAttrAccess).
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::GET_ATTR,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     // Xorg reads PickPointer(client)->button->numButtons and its map
     // (`dix/devices.c:1994-2016`).
     let button_count = usize::from(
@@ -86,8 +116,18 @@ pub(super) fn handle_get_keyboard_control(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetKeyboardControl", client_id.0, sequence.0);
+    // Xorg `ProcGetKeyboardControl`, `dix/devices.c:2258` (DixGetAttrAccess).
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::GET_ATTR,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     let kc = state.keyboard_control.clone();
     let Some(client) = state.clients.get_mut(&client_id.0) else {
         return Ok(RequestOutcome::Handled);
@@ -335,6 +375,21 @@ pub(super) fn handle_bell(
             header.opcode,
         );
     }
+    // Xorg `ProcBell`, `dix/devices.c:2306` (DixBellAccess).
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::BELL,
+        Some(RequestOpcodes::for_request(header)),
+    ) {
+        return super::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            RequestOpcodes::for_request(header),
+            error,
+        );
+    }
     Ok(RequestOutcome::Handled)
 }
 
@@ -405,6 +460,22 @@ pub(super) fn handle_change_pointer_control(
             n => ctrl.threshold = n as u16,
         }
     }
+    // Xorg `ProcChangePointerControl`, `dix/devices.c:2379` checks after
+    // parameter validation and before committing the shared control.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::MANAGE,
+        Some(RequestOpcodes::for_request(header)),
+    ) {
+        return super::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            RequestOpcodes::for_request(header),
+            error,
+        );
+    }
     state.pointer_control = ctrl;
     Ok(RequestOutcome::Handled)
 }
@@ -416,8 +487,18 @@ pub(super) fn handle_get_pointer_control(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetPointerControl", client_id.0, sequence.0);
+    // Xorg `ProcGetPointerControl`, `dix/devices.c:2411` (DixGetAttrAccess).
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::GET_ATTR,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     let pc = state.pointer_control.clone();
     let Some(client) = state.clients.get_mut(&client_id.0) else {
         return Ok(RequestOutcome::Handled);
@@ -482,6 +563,22 @@ pub(super) fn handle_set_pointer_mapping(
             seen[usize::from(b)] = true;
         }
     }
+    // Xorg `ProcSetPointerMapping`, `dix/inpututils.c:56` (DixManageAccess)
+    // checks after its duplicate validation and before applying the map.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::MANAGE,
+        Some(RequestOpcodes::for_request(header)),
+    ) {
+        return super::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            RequestOpcodes::for_request(header),
+            error,
+        );
+    }
     state.pointer_mapping_override = Some(map.to_vec());
     // MappingNotify (request=2 = Pointer) to every connected client.
     let targets: Vec<ClientId> = state.clients.keys().map(|id| ClientId(*id)).collect();
@@ -513,10 +610,32 @@ pub(super) fn handle_set_modifier_mapping(
     };
     // Xorg ProcSetModifierMapping: BadValue for a refused map, else the
     // change_modmap status in the reply.
-    let status = match change_modifier_mapping(state, backend, origin, kpm, keycodes, None, |_| {})
-    {
+    let target = state
+        .policies_installed()
+        .then(|| modifier_mapping_target(backend, None));
+    let status = match change_modifier_mapping(
+        state,
+        backend,
+        origin,
+        client_id,
+        RequestOpcodes::for_request(header),
+        target,
+        kpm,
+        keycodes,
+        None,
+        |_| {},
+    ) {
         ModmapChangeOutcome::Success => 0,
         ModmapChangeOutcome::Busy => 1,
+        ModmapChangeOutcome::Denied(error) => {
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                RequestOpcodes::for_request(header),
+                error,
+            );
+        }
         ModmapChangeOutcome::BadValue(value) => {
             return emit_x11_error(
                 state,
@@ -545,6 +664,50 @@ pub(super) enum ModmapChangeOutcome {
     Busy,
     /// Refused; the error value (Xorg `client->errorValue`).
     BadValue(u32),
+    /// Rejected by device access before a state read or map write.
+    Denied(crate::access::DenyError),
+}
+
+/// Select the effective modifier-map store. Callers guard this lookup with
+/// `policies_installed()` so the no-policy path does not probe the backend.
+pub(super) fn modifier_mapping_target(backend: &dyn Backend, xi_device: Option<u16>) -> u16 {
+    let Some(xi_device) = xi_device else {
+        return crate::xinput::DEVICEID_MASTER_KEYBOARD;
+    };
+    if backend.keymap_auto_repeats().is_some() {
+        crate::xinput::DEVICEID_MASTER_KEYBOARD
+    } else {
+        xi_device
+    }
+}
+
+/// Shared XI1 per-device map lookup for the getter and change helper.
+pub(super) fn modifier_mapping_for_device(
+    state: &ServerState,
+    device: u16,
+) -> Option<(u8, Vec<u8>)> {
+    state.xi1_modifier_map.get(&device).cloned()
+}
+
+fn modifier_key_is_down(
+    state: &mut ServerState,
+    client_id: ClientId,
+    access_request: RequestOpcodes,
+    read_checked: &mut bool,
+    keycode: usize,
+) -> Result<bool, crate::access::DenyError> {
+    if !*read_checked {
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::READ,
+            Some(access_request),
+        ) {
+            return Err(error);
+        }
+        *read_checked = true;
+    }
+    Ok(state.keys_down[keycode >> 3] & (1 << (keycode & 7)) != 0)
 }
 
 /// Xorg's `change_modmap` (dix/inpututils.c) for SetModifierMapping and XI
@@ -574,6 +737,9 @@ pub(super) fn change_modifier_mapping(
     state: &mut ServerState,
     backend: &mut dyn Backend,
     origin: Option<OriginContext>,
+    client_id: ClientId,
+    access_request: RequestOpcodes,
+    target: Option<u16>,
     kpm: u8,
     keycodes: &[u8],
     xi_device: Option<u16>,
@@ -591,25 +757,65 @@ pub(super) fn change_modifier_mapping(
         }
         modmap[usize::from(kc)] = 1 << (i / usize::from(kpm.max(1)));
     }
-    let down = |kc: usize| state.keys_down[kc >> 3] & (1 << (kc & 7)) != 0;
+    // Xorg `change_modmap`, `dix/inpututils.c:137` asks core access after
+    // duplicate detection and before the key range / held-key checks.
+    if xi_device.is_none()
+        && let Some(target) = target
+        && let Decision::Deny(error) =
+            state.check_device(client_id, target, AccessMode::MANAGE, Some(access_request))
+    {
+        return ModmapChangeOutcome::Denied(error);
+    }
+    let mut read_checked =
+        target.is_none_or(|device| device == crate::xinput::DEVICEID_MASTER_KEYBOARD);
     for (kc, _) in modmap.iter().enumerate().filter(|(_, m)| **m != 0) {
         if !(MIN_KEYCODE..=MAX_KEYCODE).contains(&kc) {
             return ModmapChangeOutcome::BadValue(u32::try_from(kc).unwrap_or(0));
         }
-        if down(kc) {
+        let is_down =
+            match modifier_key_is_down(state, client_id, access_request, &mut read_checked, kc) {
+                Ok(is_down) => is_down,
+                Err(error) => return ModmapChangeOutcome::Denied(error),
+            };
+        if is_down {
             return ModmapChangeOutcome::Busy;
         }
     }
-    let current = xi_device
-        .and_then(|dev| state.xi1_modifier_map.get(&dev).cloned())
-        .or_else(|| state.modifier_mapping_override.clone())
-        .or_else(|| backend.get_modifier_mapping(origin).ok());
-    if let Some((cur_kpm, cur_keys)) = current
-        && cur_keys.iter().take(8 * usize::from(cur_kpm)).any(|&kc| {
-            (MIN_KEYCODE..MAX_KEYCODE).contains(&usize::from(kc)) && down(usize::from(kc))
-        })
-    {
-        return ModmapChangeOutcome::Busy;
+    let device_map = xi_device.and_then(|dev| modifier_mapping_for_device(state, dev));
+    let current = if let Some(device_map) = device_map {
+        Some(device_map)
+    } else {
+        if target.is_some_and(|device| device != crate::xinput::DEVICEID_MASTER_KEYBOARD)
+            && let Decision::Deny(error) = state.check_device(
+                client_id,
+                crate::xinput::DEVICEID_MASTER_KEYBOARD,
+                AccessMode::GET_ATTR,
+                Some(access_request),
+            )
+        {
+            return ModmapChangeOutcome::Denied(error);
+        }
+        state
+            .modifier_mapping_override
+            .clone()
+            .or_else(|| backend.get_modifier_mapping(origin).ok())
+    };
+    if let Some((cur_kpm, cur_keys)) = current {
+        for &kc in cur_keys.iter().take(8 * usize::from(cur_kpm)) {
+            let kc = usize::from(kc);
+            if !(MIN_KEYCODE..MAX_KEYCODE).contains(&kc) {
+                continue;
+            }
+            let is_down =
+                match modifier_key_is_down(state, client_id, access_request, &mut read_checked, kc)
+                {
+                    Ok(is_down) => is_down,
+                    Err(error) => return ModmapChangeOutcome::Denied(error),
+                };
+            if is_down {
+                return ModmapChangeOutcome::Busy;
+            }
+        }
     }
 
     // Xorg XkbSendLegacyMapNotify → XIShouldNotify: the core MappingNotify
@@ -691,6 +897,23 @@ pub(super) fn handle_change_keyboard_mapping(
             x11::error::BAD_VALUE,
             u32::from(kpk),
             100,
+        );
+    }
+    // Yserver checks once on the shared master keymap. Xorg
+    // `ProcChangeKeyboardMapping` checks it at `dix/devices.c:1856` and
+    // repeats the check for attached devices at `:1869`.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::MANAGE,
+        Some(RequestOpcodes::for_request(header)),
+    ) {
+        return super::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            RequestOpcodes::for_request(header),
+            error,
         );
     }
     // XkbApplyMappingChange changes nothing (and notifies nothing) for zero keys.
@@ -876,9 +1099,20 @@ pub(super) fn handle_get_keyboard_mapping(
     origin: Option<OriginContext>,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetKeyboardMapping", client_id.0, sequence.0);
+    // Xorg `ProcGetKeyboardMapping`, `dix/devices.c:1950` checks before
+    // keycode-range validation and before reading the shared map.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::GET_ATTR,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     let first_keycode = body.first().copied().unwrap_or(8);
     let keycode_count = body.get(1).copied().unwrap_or(0);
     // Xorg ProcGetKeyboardMapping: first < min_keycode or first +
@@ -921,12 +1155,23 @@ pub(super) fn handle_get_modifier_mapping(
     origin: Option<OriginContext>,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetModifierMapping", client_id.0, sequence.0);
-    let proxied = state
-        .modifier_mapping_override
-        .clone()
-        .or_else(|| backend.get_modifier_mapping(origin).ok());
+    // Xorg `ProcGetModifierMapping`, `dix/inpututils.c:295` ignores
+    // GetAttr denial and returns a successful empty map.
+    let proxied = match state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::GET_ATTR,
+        Some(access_request),
+    ) {
+        Decision::Allow => state
+            .modifier_mapping_override
+            .clone()
+            .or_else(|| backend.get_modifier_mapping(origin).ok()),
+        Decision::Deny(_) => None,
+    };
     let Some(client) = state.clients.get_mut(&client_id.0) else {
         return Ok(RequestOutcome::Handled);
     };

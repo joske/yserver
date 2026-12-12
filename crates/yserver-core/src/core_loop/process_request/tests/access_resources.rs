@@ -598,7 +598,7 @@ fn kill_client_on_a_colormap_keeps_bad_value_with_a_policy() {
 
 #[test]
 fn server_owner_is_never_checked() {
-    // Mutation: remove either SERVER_OWNER fast path; its matching Allow assertion must fail.
+    // Mutation: remove a SERVER_OWNER bypass; its matching Allow assertion must fail.
     let mut state = ServerState::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     state.install_access_policy(Arc::new(RecordingExtensionPolicy::new(
@@ -631,6 +631,10 @@ fn server_owner_is_never_checked() {
             AccessMode::SET_PROP,
             Some(REQUEST),
         ),
+        Decision::Allow
+    );
+    assert_eq!(
+        state.check_device(server, 3, AccessMode::GET_ATTR, Some(REQUEST),),
         Decision::Allow
     );
     assert!(calls.lock().unwrap().is_empty());
@@ -1087,6 +1091,7 @@ fn expected_resource_checks_rejects_unexpected_receive() {
             peer: None,
             admission: None,
             target: Some(target),
+            device: None,
             property: None,
             mode: Some(AccessMode::READ),
             send: None,
@@ -1103,6 +1108,7 @@ fn expected_resource_checks_rejects_unexpected_receive() {
             peer: None,
             admission: None,
             target: None,
+            device: None,
             property: None,
             mode: None,
             send: None,
@@ -3034,7 +3040,36 @@ fn window_tree_resource_request_access_calls_follow_site_order() {
             bytes.first().is_none_or(|first| *first != 0),
             "{label} unexpectedly returned an X error: {bytes:02x?}"
         );
-        let actual = expected_resource_checks(&calls.lock().unwrap());
+        let recorded = calls.lock().unwrap();
+        if label == "get_motion_events" {
+            let hook_order = recorded
+                .iter()
+                .filter(|call| {
+                    call.request
+                        == Some(RequestOpcodes {
+                            major: opcode,
+                            minor: 0,
+                        })
+                })
+                .map(|call| call.hook)
+                .collect::<Vec<_>>();
+            let resource = hook_order
+                .iter()
+                .position(|hook| *hook == ExtensionHook::Resource)
+                .expect("GetMotionEvents checks the window resource");
+            let device = hook_order
+                .iter()
+                .position(|hook| *hook == ExtensionHook::Device)
+                .expect("GetMotionEvents checks the motion-history device");
+            // Mutation: ask the device policy before the window resource policy.
+            assert!(resource < device, "resource check precedes device check");
+        }
+        let resources = recorded
+            .iter()
+            .filter(|call| call.hook == ExtensionHook::Resource)
+            .cloned()
+            .collect::<Vec<_>>();
+        let actual = expected_resource_checks(&resources);
         let expected = expected
             .into_iter()
             .map(|(id, kind, mode)| {
@@ -4159,8 +4194,15 @@ fn warp_pointer_checks_destination_before_invalid_source() {
     assert_x11_error(&bytes, x11::error::BAD_VALUE, 0x55, 41, 84);
     assert_eq!(fixture.backend.calls(), backend_before);
     assert_eq!(format!("{:?}", fixture.state.pointer_root), pointer_before);
+    let recorded = calls.lock().unwrap();
     assert_eq!(
-        expected_resource_checks(&calls.lock().unwrap()),
+        expected_resource_checks(
+            &recorded
+                .iter()
+                .filter(|call| call.hook == ExtensionHook::Resource)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
         [(
             CLIENT,
             fixture.window,

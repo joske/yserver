@@ -1,4 +1,5 @@
 use crate::{
+    access::{AccessMode, Decision, RequestOpcodes},
     backend::Backend,
     core_loop::process_request::{
         RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_x11_error_with_minor,
@@ -17,12 +18,15 @@ use yserver_protocol::{
     x11::{AtomId, ClientByteOrder, ClientId, SequenceNumber},
 };
 
+pub(in crate::core_loop::process_request) use crate::core_loop::process_request::emit_device_access_denial;
+
 pub(super) fn handle_xi_list_properties(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -47,6 +51,15 @@ pub(super) fn handle_xi_list_properties(
                 XI2_MAJOR_OPCODE,
             );
         };
+        // Xorg 21.1.24 Xi/xiproperty.c:1103 asks list access after device lookup.
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            deviceid,
+            AccessMode::LIST_PROP,
+            Some(access_request),
+        ) {
+            return emit_device_access_denial(state, client_id, sequence, access_request, error);
+        }
         buf.extend_from_slice(&crate::xinput::encode_list_properties_reply(
             byte_order, sequence, device,
         ));
@@ -62,6 +75,7 @@ pub(super) fn handle_xi_change_property(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     // XIChangeProperty (xXIChangePropertyReq, XI2proto.h:769-780).
     // Header struct: deviceid(2), mode(1), format(1), property(4),
@@ -97,6 +111,15 @@ pub(super) fn handle_xi_change_property(
             57,
             XI2_MAJOR_OPCODE,
         );
+    }
+    // Xorg 21.1.24 Xi/xiproperty.c:1140 asks set access after device lookup.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        deviceid,
+        AccessMode::SET_PROP,
+        Some(access_request),
+    ) {
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     // Validate mode (xiproperty.c check_change_property:325-329).
     if mode != crate::xinput::XI_PROP_MODE_REPLACE
@@ -163,6 +186,7 @@ pub(super) fn handle_xi_delete_property(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     // XIDeleteProperty (xXIDeletePropertyReq, XI2proto.h:785-793).
     //   body[0..2] deviceid, body[2..4] pad0, body[4..8] property.
@@ -198,6 +222,16 @@ pub(super) fn handle_xi_delete_property(
             58,
             XI2_MAJOR_OPCODE,
         );
+    }
+    // Xorg 21.1.24 Xi/xiproperty.c:1171 asks set access during device lookup before ValidAtom;
+    // yserver keeps its existing atom-first order.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        deviceid,
+        AccessMode::SET_PROP,
+        Some(access_request),
+    ) {
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     if is_xtest_marker_property(state, deviceid, property) {
         return emit_x11_error_with_minor(
@@ -241,6 +275,7 @@ pub(super) fn handle_xi_get_property(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -293,6 +328,17 @@ pub(super) fn handle_xi_get_property(
                 59,
                 XI2_MAJOR_OPCODE,
             );
+        }
+        // Xorg 21.1.24 Xi/xiproperty.c:1198 asks read or set access after lookup.
+        let mode = if delete_raw != 0 {
+            AccessMode::SET_PROP
+        } else {
+            AccessMode::GET_PROP
+        };
+        if let Decision::Deny(error) =
+            state.check_device(client_id, deviceid, mode, Some(access_request))
+        {
+            return emit_device_access_denial(state, client_id, sequence, access_request, error);
         }
         // `delete` must be exactly 0 or 1; xserver's get_property
         // (xiproperty.c:252-255) rejects anything else with BadValue.
@@ -363,6 +409,7 @@ pub(super) fn handle_xi1_list_device_properties(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -385,6 +432,15 @@ pub(super) fn handle_xi1_list_device_properties(
                 XI2_MAJOR_OPCODE,
             );
         };
+        // Xorg 21.1.24 Xi/xiproperty.c:862 asks list access after device lookup.
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            deviceid,
+            AccessMode::LIST_PROP,
+            Some(access_request),
+        ) {
+            return emit_device_access_denial(state, client_id, sequence, access_request, error);
+        }
         buf.extend_from_slice(&crate::xinput::encode_xi1_list_properties_reply(
             byte_order, sequence, device,
         ));
@@ -405,6 +461,7 @@ pub(super) fn handle_xi1_change_device_property(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     if body.len() < 16 {
         return Ok(RequestOutcome::Handled);
@@ -431,6 +488,15 @@ pub(super) fn handle_xi1_change_device_property(
             37,
             XI2_MAJOR_OPCODE,
         );
+    }
+    // Xorg 21.1.24 Xi/xiproperty.c:899 asks set access after device lookup.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        deviceid,
+        AccessMode::SET_PROP,
+        Some(access_request),
+    ) {
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     if mode != crate::xinput::XI_PROP_MODE_REPLACE
         && mode != crate::xinput::XI_PROP_MODE_PREPEND
@@ -501,6 +567,7 @@ pub(super) fn handle_xi1_delete_device_property(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     if body.len() < 5 {
         return Ok(RequestOutcome::Handled);
@@ -533,6 +600,16 @@ pub(super) fn handle_xi1_delete_device_property(
             38,
             XI2_MAJOR_OPCODE,
         );
+    }
+    // Xorg 21.1.24 Xi/xiproperty.c:929 asks set access during device lookup before ValidAtom;
+    // yserver keeps its existing atom-first order.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        deviceid,
+        AccessMode::SET_PROP,
+        Some(access_request),
+    ) {
+        return emit_device_access_denial(state, client_id, sequence, access_request, error);
     }
     if is_xtest_marker_property(state, deviceid, property) {
         return emit_x11_error_with_minor(
@@ -584,6 +661,7 @@ pub(super) fn handle_xi1_get_device_property(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
@@ -622,6 +700,17 @@ pub(super) fn handle_xi1_get_device_property(
                 39,
                 XI2_MAJOR_OPCODE,
             );
+        }
+        // Xorg 21.1.24 Xi/xiproperty.c:956 asks read or set access after lookup.
+        let mode = if delete_raw != 0 {
+            AccessMode::SET_PROP
+        } else {
+            AccessMode::GET_PROP
+        };
+        if let Decision::Deny(error) =
+            state.check_device(client_id, deviceid, mode, Some(access_request))
+        {
+            return emit_device_access_denial(state, client_id, sequence, access_request, error);
         }
         if delete_raw > 1 {
             return emit_x11_error_with_minor(

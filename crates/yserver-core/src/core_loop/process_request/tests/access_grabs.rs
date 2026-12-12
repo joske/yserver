@@ -450,8 +450,19 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
             "opcode {opcode} unexpectedly errored"
         );
         let recorded = calls.lock().unwrap().clone();
-        assert_eq!(recorded.len(), checks.len(), "opcode {opcode} call count");
-        for (actual, expected) in recorded.iter().zip(checks) {
+        let resource_recorded = if opcode == 42 {
+            assert_eq!(
+                recorded.len(),
+                checks.len() + 1,
+                "opcode {opcode} call count"
+            );
+            assert_eq!(recorded[checks.len()].hook, ExtensionHook::Device);
+            &recorded[..checks.len()]
+        } else {
+            assert_eq!(recorded.len(), checks.len(), "opcode {opcode} call count");
+            recorded.as_slice()
+        };
+        for (actual, expected) in resource_recorded.iter().zip(checks) {
             assert_eq!(actual.client, CLIENT, "opcode {opcode} client");
             assert_eq!(
                 actual.request,
