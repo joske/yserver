@@ -169,3 +169,16 @@ fn attached_pointer_holds_button(state: &ServerState, bit: u16) -> bool {
                     .is_some_and(|info| info.enabled && info.capabilities.pointer)
         })
 }
+
+/// Whether the master's XTEST pointer holds logical `button`.
+pub(super) fn xtest_pointer_holds(state: &ServerState, button: u8) -> bool {
+    (1..=16).contains(&button)
+        && state
+            .xi_devices
+            .device(XI2_XTEST_POINTER_DEVICE_ID)
+            .is_some_and(|device| {
+                device.enabled
+                    && device.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID)
+                    && device.buttons_down & (1 << (button - 1)) != 0
+            })
+}

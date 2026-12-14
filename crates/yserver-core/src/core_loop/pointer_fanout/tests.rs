@@ -650,8 +650,9 @@ fn pointer_source_selection_aggregates_holds_and_preserves_slave_release_cookies
     assert_eq!(state.xi_devices.device(hyperx).unwrap().buttons_down, 1);
 
     // A virtual XTEST click takes its own slave hold during the physical
-    // drag. It cannot create another master press, and it keeps the
-    // master down when the first physical source releases.
+    // drag. It cannot create another master press, and the first physical
+    // release ends it (Xorg xkb/xkbAccessX.c:729-746) while HyperX still
+    // holds the master.
     assert_eq!(
         send!(source_button_event(
             PointerEventKind::ButtonPress,
@@ -668,8 +669,8 @@ fn pointer_source_selection_aggregates_holds_and_preserves_slave_release_cookies
             1,
             4,
         )),
-        vec![(5, razer, razer)],
-        "the per-slave release cookie survives while master release is suppressed"
+        vec![(5, razer, razer), (5, 4, 4)],
+        "the per-slave release cookies survive while master release is suppressed"
     );
     assert!(
         send!(source_button_event(
@@ -684,17 +685,16 @@ fn pointer_source_selection_aggregates_holds_and_preserves_slave_release_cookies
     assert_eq!(state.buttons_down, 1);
     assert_eq!(state.xi_devices.device(razer).unwrap().buttons_down, 0);
     assert_eq!(state.xi_devices.device(hyperx).unwrap().buttons_down, 1);
-    assert_eq!(state.xi_devices.device(4).unwrap().buttons_down, 1);
+    assert_eq!(state.xi_devices.device(4).unwrap().buttons_down, 0);
 
-    // Removing Razer drops only its source state; HyperX and XTEST remain
-    // attached holders, so unplugging one mouse cannot release the drag.
+    // Removing Razer drops only its source state; HyperX remains an
+    // attached holder, so unplugging one mouse cannot release the drag.
     assert_eq!(
         state.xi_unregister_source(crate::xinput::InputSourceId(311)),
         vec![razer]
     );
     assert!(state.xi_devices.device(razer).is_none());
     assert_eq!(state.xi_devices.device(hyperx).unwrap().buttons_down, 1);
-    assert_eq!(state.xi_devices.device(4).unwrap().buttons_down, 1);
     assert_eq!(state.buttons_down, 1);
 
     assert_eq!(
@@ -704,18 +704,18 @@ fn pointer_source_selection_aggregates_holds_and_preserves_slave_release_cookies
             1,
             5,
         )),
-        vec![(5, hyperx, hyperx)]
+        vec![(5, hyperx, hyperx), (5, 2, hyperx)],
+        "the final attached holder releases the master button"
     );
-    assert_eq!(state.buttons_down, 1);
-    assert_eq!(
+    assert!(
         send!(source_button_event(
             PointerEventKind::ButtonRelease,
             crate::core_loop::InputOrigin::XTest(4),
             1,
             6,
-        )),
-        vec![(5, 4, 4), (5, 2, 4)],
-        "the final attached holder releases the master button"
+        ))
+        .is_empty(),
+        "XTEST no longer holds the button"
     );
     assert_eq!(state.buttons_down, 0);
     assert_eq!(state.xi_devices.device(hyperx).unwrap().buttons_down, 0);
@@ -1305,7 +1305,8 @@ fn physical_scroll_motion_survives_xtest_hold_of_the_emulated_button() {
     // wheel-button emulation (dix/getevents.c:1646-1697, 1703-1718). The separate
     // button transition is rejected by master aggregation while XTEST
     // holds button 5, but the physical scroll Motion still reaches the
-    // attached master.
+    // attached master. The physical release then ends XTEST's hold too
+    // (xkb/xkbAccessX.c:729-746), and the master switches back to the slave.
     assert_eq!(xi2_scroll_values(&physical_scroll), vec![(2, pointer, 1)]);
     assert!(
         !xi2_event_ids(&physical_scroll)
@@ -1333,14 +1334,10 @@ fn physical_scroll_motion_survives_xtest_hold_of_the_emulated_button() {
             .device(crate::xinput::DEVICEID_XTEST_POINTER)
             .unwrap()
             .buttons_down,
-        1 << 4,
-        "the XTEST source still holds logical button 5",
+        0,
+        "the physical release released XTEST's button 5",
     );
-    assert_eq!(
-        state.buttons_down,
-        1 << 4,
-        "master button remains held by XTEST"
-    );
+    assert_eq!(state.buttons_down, 0, "and with it the master's");
     assert!(state.xi2_pointer_grabs.is_empty());
     assert!(state.active_pointer_grab.is_none());
     assert!(state.sync_pending.is_empty());
@@ -1710,15 +1707,16 @@ fn pointer_source_selection_unpublished_source_tracks_its_own_hold() {
             crate::core_loop::InputOrigin::XTest(4),
             vec![(4, 4, 4)],
         ),
+        // The physical release ends XTEST's hold, which releases the master.
         (
             PointerEventKind::ButtonRelease,
             crate::core_loop::InputOrigin::Physical(unpublished),
-            Vec::new(),
+            vec![(5, 4, 4), (5, 2, 4)],
         ),
         (
             PointerEventKind::ButtonRelease,
             crate::core_loop::InputOrigin::XTest(4),
-            vec![(5, 4, 4), (5, 2, 4)],
+            Vec::new(),
         ),
     ] {
         let dropped = pointer_event_fanout_to_state(
@@ -5668,3 +5666,87 @@ mod implicit_grabs;
 mod owner_events;
 mod passive_grab_activation;
 mod server_events;
+
+/// A physical release also releases the button XTEST holds, as Xorg's
+/// master `ProcessPointerEvent` does (xkb/xkbAccessX.c:729-746): the XTEST
+/// release runs between the slave and master passes and releases the master.
+#[test]
+fn physical_release_releases_the_xtest_held_button() {
+    use crate::core_loop::InputOrigin;
+
+    const CLIENT: u32 = 0xB851;
+    const SOURCE: u64 = 0xB8511;
+    const XI_BUTTONS: u64 = (1 << 4) | (1 << 5);
+
+    // An XI2 master selection absorbs the core form on the same window.
+    for master_xi2 in [false, true] {
+        let mut state = ServerState::new();
+        let mut backend = RecordingBackend::new();
+        let mut peer = install_capture_client(&mut state, CLIENT);
+        let pointer = pointer_source(&mut state, SOURCE, true);
+        if master_xi2 {
+            select_xi2(&mut state, CLIENT, 2, XI_BUTTONS);
+        } else {
+            select_xi2(&mut state, CLIENT, pointer, XI_BUTTONS);
+            select_xi2(&mut state, CLIENT, 4, XI_BUTTONS);
+            state
+                .clients
+                .get_mut(&CLIENT)
+                .unwrap()
+                .event_masks
+                .insert(ROOT_WINDOW, (1 << 2) | (1 << 3));
+        }
+        let physical = InputOrigin::Physical(crate::xinput::InputSourceId(SOURCE));
+        let xtest = InputOrigin::XTest(crate::xinput::DEVICEID_XTEST_POINTER);
+        let mut fan = |state: &mut ServerState, kind, origin, time| {
+            let event = source_button_event(kind, origin, 1, time);
+            let dropped = pointer_event_fanout_to_state(
+                state,
+                &mut backend,
+                &HostXidMap::new(),
+                event,
+                true,
+                false,
+            );
+            assert!(dropped.is_empty());
+        };
+        fan(&mut state, PointerEventKind::ButtonPress, physical, 30);
+        fan(&mut state, PointerEventKind::ButtonPress, xtest, 31);
+        let _ = read_all_capture_available(&mut peer);
+
+        fan(&mut state, PointerEventKind::ButtonRelease, physical, 32);
+        let wire = read_all_capture_available(&mut peer);
+        if master_xi2 {
+            assert_eq!(
+                xi2_event_ids(&wire),
+                [(5, 2, 4)],
+                "XTEST releases the master"
+            );
+        } else {
+            assert_eq!(
+                xi2_event_ids(&wire),
+                [(5, pointer, pointer), (5, 4, 4)],
+                "slave release, then the XTEST release"
+            );
+            let mut core = Vec::new();
+            let mut offset = 0;
+            while offset < wire.len() {
+                let extra = if wire[offset] == 35 {
+                    u32::from_le_bytes(wire[offset + 4..offset + 8].try_into().unwrap())
+                } else {
+                    core.push((wire[offset], wire[offset + 1]));
+                    0
+                };
+                offset += 32 + extra as usize * 4;
+            }
+            assert_eq!(core, [(5, 1)], "one core ButtonRelease of button 1");
+        }
+        assert_eq!(state.buttons_down, 0);
+        let xtest_down = state
+            .xi_devices
+            .device(crate::xinput::DEVICEID_XTEST_POINTER)
+            .unwrap()
+            .buttons_down;
+        assert_eq!(xtest_down, 0);
+    }
+}
