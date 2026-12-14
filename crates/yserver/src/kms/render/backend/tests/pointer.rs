@@ -1514,9 +1514,8 @@ fn coordinate_transform_matrix_scales_motion_and_keeps_raw_delta() {
         m: [0.5, 0.0, 0.5, 0.0, 0.25, -0.5, 0.0, 0.0, 1.0],
     };
 
-    // Absolute: x=100 → (100/799)*0.5*799 + 0.5*799 = 449.5;
-    // y=100 → 0.25*100 - 0.5*599 = -274.5, clamped to 0 by the
-    // framebuffer clamp — both inside `process_pointer_absolute`.
+    // Absolute, normalised by the axis span 800x600: x=100 → (0.125*0.5
+    // + 0.5)*800 = 450; y=100 → 0.25*100 - 0.5*600 = -275, clamped to 0.
     Backend::on_host_input(
         &mut backend,
         &mut state,
@@ -1533,11 +1532,8 @@ fn coordinate_transform_matrix_scales_motion_and_keeps_raw_delta() {
         },
     );
     let (cx, cy) = (backend.core.cursor_x, backend.core.cursor_y);
-    assert!(
-        (cx - 449.5).abs() < 1.0,
-        "absolute x transformed: 100 -> {cx}"
-    );
-    assert_eq!(cy, 0.0, "absolute y transformed to -274.5, clamped: {cy}");
+    assert_eq!(cx, 450.0, "absolute x transformed: 100 -> {cx}");
+    assert_eq!(cy, 0.0, "absolute y transformed to -275, clamped: {cy}");
 
     // Relative: delta (10, 20) → (10*0.5, 20*0.25) = (5, 5). The
     // translation column must NOT apply to a relative event.
@@ -1686,4 +1682,90 @@ fn ctm_property_write_drives_motion_transform() {
             (113.0, 126.0)
         );
     }
+}
+
+/// XTEST absolute motion and warps under a CTM, as measured on Xvfb
+/// 21.1.26: XTEST pointer 4 has `NO_AXIS_LIMITS`, so its matrix acts on
+/// `p + 1` in pixels (`dix/devices.c:114-134`); warps are not transformed.
+#[test]
+fn coordinate_transform_matrix_on_xtest_absolute_motion_and_warps() {
+    use yserver_core::{
+        backend::Backend,
+        core_loop::{HostInputEvent, InputOrigin},
+        server::ServerState,
+        xinput::{DEVICEID_MASTER_POINTER, DEVICEID_XTEST_POINTER, DeviceTransform},
+    };
+
+    let mut backend = KmsBackend::for_tests();
+    let mut state = ServerState::new();
+    backend
+        .core
+        .xid_map
+        .insert(backend.core.window_id, yserver_core::resources::ROOT_WINDOW);
+    let set = |state: &mut ServerState, device: u16, m: [f64; 9]| {
+        state
+            .xi_devices
+            .device_mut(device)
+            .expect("device")
+            .transform = DeviceTransform { m };
+    };
+    let motion = |x, y| HostInputEvent::PointerMotion {
+        origin: InputOrigin::XTest(DEVICEID_XTEST_POINTER),
+        x,
+        y,
+        time: 1,
+        relative: false,
+        dx: 0,
+        dy: 0,
+        motion_delta: None,
+        device_axes: None,
+    };
+    // Xvfb: scale 0.5 at 100,100 → 49,100; translation 10 → 110,100.
+    for (m, want) in [
+        ([0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], (49.5, 100.0)),
+        (
+            [1.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            (110.0, 100.0),
+        ),
+    ] {
+        set(&mut state, DEVICEID_XTEST_POINTER, m);
+        Backend::on_host_input(&mut backend, &mut state, motion(100, 100));
+        assert_eq!(
+            (backend.core.cursor_x, backend.core.cursor_y),
+            want,
+            "{m:?}"
+        );
+    }
+
+    // Xvfb: a warp to 300,300 lands there whatever the master's matrix.
+    set(
+        &mut state,
+        DEVICEID_MASTER_POINTER,
+        [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    );
+    Backend::warp_pointer_root(&mut backend, &mut state, 300, 300);
+    assert_eq!(
+        (backend.core.cursor_x, backend.core.cursor_y),
+        (300.0, 300.0)
+    );
+    assert_eq!(state.pointer_root, (300, 300));
+}
+
+/// A physical absolute axis spans the framebuffer `0..=fb-1`, so Xorg's
+/// `max - min + 1` span is the framebuffer size: a 0.5 x translation moves
+/// x=0 to half of 800 (`dix/devices.c:114-134`).
+#[test]
+fn coordinate_transform_matrix_normalises_physical_absolute_by_axis_span() {
+    assert_eq!(
+        yserver_core::core_loop::pointer_fanout::transform_pointer_position(
+            yserver_core::xinput::DeviceTransform {
+                m: [1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            },
+            yserver_core::core_loop::InputOrigin::Physical(yserver_core::xinput::InputSourceId(1)),
+            0.0,
+            0.0,
+            (800, 600),
+        ),
+        (400.0, 0.0)
+    );
 }

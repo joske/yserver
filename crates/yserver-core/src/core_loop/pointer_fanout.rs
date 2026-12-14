@@ -226,15 +226,15 @@ pub fn transform_for_origin(
         })
 }
 
-/// Map a framebuffer-space absolute position through `origin`'s CTM in
-/// normalized coordinates — Xorg's `transform()` on the
-/// `scale_from_screen`-normalized point (`dix/getevents.c`). The caller
-/// passes the same framebuffer extent the input thread used to map
-/// `0..1` device coordinates onto `fb-1`, so normalization inverts that
-/// mapping exactly.
+/// Map an absolute position through `origin`'s CTM as Xorg's
+/// `scale_and_transform` (`dix/devices.c:114-134`): normalise by the axis
+/// span `max - min + 1`, transform, scale back. A physical absolute axis
+/// spans the framebuffer `0..=fb-1`; XTEST and nested pointers have
+/// `NO_AXIS_LIMITS` (`-1..=-1`, `dix/devices.c:1400`), so span 1, min -1.
 #[must_use]
 pub fn transform_pointer_position(
     transform: crate::xinput::DeviceTransform,
+    origin: crate::core_loop::InputOrigin,
     x: f64,
     y: f64,
     fb_size: (u16, u16),
@@ -243,11 +243,16 @@ pub fn transform_pointer_position(
         #[allow(clippy::cast_possible_truncation)]
         return (x as f32, y as f32);
     }
-    let w = f64::from(fb_size.0.saturating_sub(1).max(1));
-    let h = f64::from(fb_size.1.saturating_sub(1).max(1));
-    let (nx, ny) = transform.absolute(x / w, y / h);
+    let ((min_x, span_x), (min_y, span_y)) = match origin {
+        crate::core_loop::InputOrigin::Physical(_) => (
+            (0.0, f64::from(fb_size.0.max(1))),
+            (0.0, f64::from(fb_size.1.max(1))),
+        ),
+        _ => ((-1.0, 1.0), (-1.0, 1.0)),
+    };
+    let (nx, ny) = transform.absolute((x - min_x) / span_x, (y - min_y) / span_y);
     #[allow(clippy::cast_possible_truncation)]
-    ((nx * w) as f32, (ny * h) as f32)
+    ((nx * span_x + min_x) as f32, (ny * span_y + min_y) as f32)
 }
 
 /// Apply Xorg's `UpdateFromMaster` bookkeeping for an accepted pointer

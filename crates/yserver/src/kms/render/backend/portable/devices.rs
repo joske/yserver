@@ -510,6 +510,7 @@ impl<P: Platform> XBackend<P> {
                     } else {
                         yserver_core::core_loop::pointer_fanout::transform_pointer_position(
                             transform,
+                            origin,
                             f64::from(x),
                             f64::from(y),
                             self.platform.fb_size(),
@@ -564,10 +565,20 @@ impl<P: Platform> XBackend<P> {
                             device_axes,
                         );
                     } else {
+                        // Here, not in `process_pointer_absolute`: warps share
+                        // that path and Xorg does not transform them.
+                        let (x, y) =
+                            yserver_core::core_loop::pointer_fanout::transform_pointer_position(
+                                transform,
+                                origin,
+                                f64::from(x),
+                                f64::from(y),
+                                self.platform.fb_size(),
+                            );
                         self.process_pointer_absolute(
                             state,
-                            x as f32,
-                            y as f32,
+                            x,
+                            y,
                             relative,
                             dx,
                             dy,
