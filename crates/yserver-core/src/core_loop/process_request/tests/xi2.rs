@@ -79,6 +79,37 @@ fn xi_get_focus_invalid_device_returns_bad_device() {
 
 /// Send one XInput request (major 137) from client 1 and return what
 /// the client received.
+#[test]
+fn xi_change_device_key_mapping_on_keyless_device_is_bad_match() {
+    // Xorg Xi/exevents.c:2999 ChangeKeyMapping: k == NULL → BadMatch, before
+    // the keycode-range and keySymsPerKeyCode BadValue checks.
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    let slave = u8::try_from(seed_pointer_for_t3(&mut state)).unwrap();
+    for (dev, first) in [(2u8, 10u8), (slave, 10), (2, 0)] {
+        let mut body = vec![dev, first, 1, 1];
+        body.extend_from_slice(&0x0078u32.to_le_bytes());
+        let bytes = send_xi_request(&mut state, &mut backend, &mut peer, 25, &body);
+        assert_xi_error(&bytes, x11::error::BAD_MATCH, 0, 25);
+    }
+    assert!(state.keymap_overrides.is_empty(), "keymap unchanged");
+}
+
+#[test]
+fn xi_change_device_key_mapping_value_checks_follow_xorg_order() {
+    // Xorg ChangeKeyMapping: keycode range → BadValue(first), then
+    // keySymsPerKeyCode == 0 → BadValue(0).
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    let bytes = send_xi_request(&mut state, &mut backend, &mut peer, 25, &[3, 7, 0, 1]);
+    assert_xi_error(&bytes, x11::error::BAD_VALUE, 7, 25);
+    let bytes = send_xi_request(&mut state, &mut backend, &mut peer, 25, &[3, 10, 0, 1]);
+    assert_xi_error(&bytes, x11::error::BAD_VALUE, 0, 25);
+    assert!(state.keymap_overrides.is_empty(), "keymap unchanged");
+}
+
 fn send_xi_request(
     state: &mut ServerState,
     backend: &mut RecordingBackend,
@@ -1244,6 +1275,38 @@ fn xi_get_selected_events_header_fields_use_client_byte_order() {
             0x00, 0x01, 0x08, 0x00, 0x00, 0x00,
         ]
     );
+}
+
+#[test]
+fn xi_get_selected_events_omits_removed_devices() {
+    // Xorg Xi/xiselectev.c:390-397 skips ids > 2 that dixLookupDevice no
+    // longer finds; the stale mask itself is not cleared on removal.
+    const W: u32 = 0x0040_0001;
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    seed_mapped_window_at_100(&mut state, W);
+    let slave = seed_pointer_for_t3(&mut state);
+    let body = xi_select_body(W, &[(1, &[1 << 3]), (slave, &[1 << 4])]);
+    assert!(send_xi_request(&mut state, &mut backend, &mut peer, 46, &body).is_empty());
+    let reply = send_xi_request(&mut state, &mut backend, &mut peer, 60, &W.to_le_bytes());
+    assert_eq!(
+        &reply[8..10],
+        &2u16.to_le_bytes(),
+        "num_masks while plugged"
+    );
+    assert_eq!(&reply[40..42], &slave.to_le_bytes());
+
+    assert!(state.xi_unregister_facet(slave).is_some());
+    let reply = send_xi_request(&mut state, &mut backend, &mut peer, 60, &W.to_le_bytes());
+    assert_eq!(reply.len(), 40, "{reply:02x?}");
+    assert_eq!(&reply[4..8], &2u32.to_le_bytes(), "reply length");
+    assert_eq!(
+        &reply[8..10],
+        &1u16.to_le_bytes(),
+        "num_masks after removal"
+    );
+    assert_eq!(&reply[32..], &[1, 0, 1, 0, 8, 0, 0, 0]);
 }
 
 #[test]

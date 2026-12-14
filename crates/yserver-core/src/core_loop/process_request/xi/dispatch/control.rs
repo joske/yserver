@@ -508,6 +508,10 @@ pub(super) fn handle_xi1_change_device_key_mapping(
                 minor,
             );
         }
+        // Xorg ChangeKeyMapping (Xi/exevents.c:2999): no key class is BadMatch.
+        if !xi1_device_has_keys(&state.xi_devices, dev) {
+            return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
+        }
         if let Decision::Deny(error) = state.check_device(
             client_id,
             crate::xinput::DEVICEID_MASTER_KEYBOARD,
@@ -532,13 +536,16 @@ pub(super) fn handle_xi1_change_device_key_mapping(
                 minor,
             );
         }
+        let kpk = *body.get(2).unwrap_or(&0);
+        if kpk == 0 {
+            return xi1_error(state, client_id, sequence, x11::error::BAD_VALUE, 0, minor);
+        }
         // Write the keysym rows into the shared override store the
         // read paths (minor 24 / core opcode 101) merge over the
         // backend keymap. Body: deviceid(1) firstKeyCode(1)
         // keySymsPerKeyCode(1) keyCodes(1) then keyCodes×kpk CARD32s.
         // Without this the round-trip silently dropped the change
         // (XTS XChangeDeviceKeyMapping-3).
-        let kpk = *body.get(2).unwrap_or(&0);
         // Xorg XkbApplyMappingChange changes and notifies nothing for
         // zero keys.
         let xkb_change = if count == 0 {

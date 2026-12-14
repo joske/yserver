@@ -58,7 +58,6 @@ pub(super) struct DeviceRow {
     observe: FixtureAction,
     expected_calls: Vec<DeviceCall>,
     expected_denied_calls: Option<Vec<DeviceCall>>,
-    expected_allow: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
     expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
 }
 
@@ -437,15 +436,7 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
         let allow = run_row(row, true, false);
         let denied = run_row(row, true, true);
 
-        let expected_allow = row.expected_allow.map_or_else(
-            || plain.output.clone(),
-            |expect| expect(row, [&plain, &allow, &denied]),
-        );
-        assert_eq!(
-            allow.output, expected_allow,
-            "{}: allow-all output",
-            row.name
-        );
+        assert_eq!(allow.output, plain.output, "{}: allow-all output", row.name);
         assert_device_calls(&allow, row, "allow-all");
         let expected = row
             .expected_denied_calls
@@ -507,7 +498,6 @@ fn row(
         observe,
         expected_calls,
         expected_denied_calls: None,
-        expected_allow: None,
         expected_denial: None,
     }
 }
@@ -1636,7 +1626,7 @@ fn without_xi1_device5(reply: &[u8], _target: u16) -> Vec<u8> {
 }
 
 fn without_xi2_selected_device(reply: &[u8], target: u16) -> Vec<u8> {
-    assert!(matches!(target, 4 | 6));
+    assert_eq!(target, 4);
     // Mutation: rewrite surviving selected device id 2 as id 3.
     assert_eq!(u16::from_le_bytes([reply[32], reply[33]]), 1);
     assert_eq!(u16::from_le_bytes([reply[40], reply[41]]), 2);
@@ -1735,21 +1725,6 @@ fn expected_query_redaction(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOu
 
 fn expected_selected_device_omission(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     expected_omit_device(runs, 4, without_xi2_selected_device)
-}
-
-fn expected_unplugged_selected_device_omission(
-    _row: &DeviceRow,
-    runs: [&DeviceRun; 3],
-) -> DeviceOutput {
-    let mut expected = runs[0].output.clone();
-    let reply = &mut expected
-        .request_streams
-        .iter_mut()
-        .find(|(client, _)| *client == CLIENT)
-        .unwrap()
-        .1;
-    *reply = without_xi2_selected_device(reply, 6);
-    expected
 }
 
 fn expected_send_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
@@ -1978,7 +1953,7 @@ fn xi_selection_requests_use_device_policy() {
     selected.expected_denial = Some(expected_selected_device_omission);
 
     // Mutation: return a stale selection and call GET_ATTR after its device was unregistered.
-    let mut unplugged = row(
+    let unplugged = row(
         "XIGetSelectedEvents omits unregistered concrete id without a policy call",
         setup_xi2_selected_events_with_unplugged_device,
         xi_opcodes(60),
@@ -1987,8 +1962,6 @@ fn xi_selection_requests_use_device_policy() {
         AccessMode::GET_ATTR,
         no_action,
     );
-    unplugged.expected_allow = Some(expected_unplugged_selected_device_omission);
-    unplugged.expected_denial = Some(expected_unplugged_selected_device_omission);
 
     // Mutation: install DevicePresence before the USE preflight or repeat USE for device 4.
     let mut select_extension = row(

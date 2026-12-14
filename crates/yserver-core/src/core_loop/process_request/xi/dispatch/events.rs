@@ -446,15 +446,14 @@ pub(super) fn handle_xi_get_selected_events(
             })
             .unwrap_or_default();
         selected.sort_unstable_by_key(|&(dev, _)| dev);
-        if state.policies_installed() {
-            // Xorg 21.1.24 Xi/xiselectev.c:354-424 reports selected device
-            // masks in id order. The yserver access filter omits denied
-            // concrete ids after that ordering step; ids 0-2 are selectors
-            // and master ids, not per-device records to authorize here.
-            selected.retain(|(dev, _)| {
-                *dev <= 2
-                    || (state.xi_devices.device(*dev).is_some()
-                        && matches!(
+        // Xorg Xi/xiselectev.c:390-397: ids > 2 must still resolve (and pass
+        // DixGetAttrAccess); masks of removed devices stay but are not reported.
+        let policies = state.policies_installed();
+        selected.retain(|(dev, _)| {
+            *dev <= 2
+                || (state.xi_devices.device(*dev).is_some()
+                    && (!policies
+                        || matches!(
                             state.check_device(
                                 client_id,
                                 *dev,
@@ -462,9 +461,8 @@ pub(super) fn handle_xi_get_selected_events(
                                 Some(access_request),
                             ),
                             crate::access::Decision::Allow
-                        ))
-            });
-        }
+                        )))
+        });
         let mut masks = Vec::new();
         for &(dev, mask) in &selected {
             let mask_len: u16 = if mask >> 32 == 0 { 1 } else { 2 };
