@@ -54,7 +54,7 @@ pub(super) struct DenialScript {
     errors_by_call: Option<&'static [DenyError]>,
 }
 pub(super) struct DeviceRow {
-    name: &'static str,
+    pub(super) name: &'static str,
     device: u16,
     setup: FixtureAction,
     requests: Vec<DeviceRequest>,

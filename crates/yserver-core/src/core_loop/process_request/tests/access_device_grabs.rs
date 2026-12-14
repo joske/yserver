@@ -40,7 +40,7 @@ fn key_body(pointer_mode: u8, keyboard_mode: u8) -> Vec<u8> {
     body
 }
 fn ptr_sync(_f: &mut NotifyFixture) -> Vec<u8> {
-    pointer_body(CURSOR, 1, 0)
+    pointer_body(CURSOR, 0, 1)
 }
 fn ptr_async(_f: &mut NotifyFixture) -> Vec<u8> {
     pointer_body(ResourceId(0), 1, 1)
@@ -61,7 +61,7 @@ fn btn_async(_f: &mut NotifyFixture) -> Vec<u8> {
     button_body(1, 1)
 }
 fn key_sync(_f: &mut NotifyFixture) -> Vec<u8> {
-    key_body(0, 1)
+    key_body(1, 0)
 }
 fn seed_cursor(f: &mut NotifyFixture, _device: u16) {
     f.state.resources.create_cursor(CLIENT, CURSOR);
@@ -70,9 +70,11 @@ fn seed_cursor(f: &mut NotifyFixture, _device: u16) {
         .set_cursor_host_xid(CURSOR, CursorHandle::from_raw(0x7101).unwrap());
 }
 fn send(f: &mut NotifyFixture, client: ClientId, opcode: u8, body: &[u8]) {
-    f.dispatch(client, 3, opcode, 0, body);
     if matches!(opcode, 26 | 31) {
+        f.dispatch(client, 3, opcode, 0, body);
         assert_eq!(f.drain(client).get(1), Some(&0), "setup grab must succeed");
+    } else {
+        super::access_input_support::send(f, client.0, opcode, 0, body);
     }
 }
 fn active_setup(f: &mut NotifyFixture, device: u16) {
@@ -102,7 +104,7 @@ fn core_row(
     device: u16,
     mode: AccessMode,
 ) -> DeviceRow {
-    access_device::row(
+    let mut row = access_device::row(
         name,
         setup,
         core_opcodes(opcode),
@@ -110,10 +112,15 @@ fn core_row(
         device,
         mode,
         no_action,
-    )
+    );
+    if matches!(opcode, 26 | 31) {
+        row.expected_denial = Some(core_status);
+    }
+    row
 }
-fn already_grabbed(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert_eq!(runs[1].output.request_streams[0].1[1], 1);
+fn core_status(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let status = u8::from(row.name.ends_with("status"));
+    assert_eq!(&runs[1].output.request_streams[0].1[..2], &[1, status]);
     access_device::expected_device_denial(row, runs)
 }
 fn bad_cursor_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
@@ -133,8 +140,8 @@ fn bad_access_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutpu
 
 #[test]
 fn core_grabs_check_device_modes_before_status_or_effects() {
-    // Mutations: omit a check, wrong master/mode, FORCE on passive, late activation/cursor check,
-    // success-only check, passive replacement first, or check before cursor/conflict validation.
+    // Mutations: omit check, wrong master/mode, passive FORCE, late activation/cursor, wrong reply type/status,
+    // success-only, ignored seed error, late passive retain, or check before cursor/conflict validation.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     let grab = AccessMode::GRAB;
     let pointer_force = AccessMode::GRAB | AccessMode::FORCE;
@@ -145,10 +152,8 @@ fn core_grabs_check_device_modes_before_status_or_effects() {
     let mut conflict = core_row("conflict", btn_conflict, 28, btn_async, 2, grab);
     conflict.expected_calls.clear();
     conflict.expected_denial = Some(bad_access_precedence);
-    let mut pointer_status = core_row("ptr status", active_setup, 26, ptr_async, 2, grab);
-    pointer_status.expected_denial = Some(already_grabbed);
-    let mut keyboard_status = core_row("kbd status", active_setup, 31, keyboard_async, 3, grab);
-    keyboard_status.expected_denial = Some(already_grabbed);
+    let pointer_status = core_row("ptr status", active_setup, 26, ptr_async, 2, grab);
+    let keyboard_status = core_row("kbd status", active_setup, 31, keyboard_async, 3, grab);
     access_device::device_rows(&[
         core_row("pointer", seed_cursor, 26, ptr_sync, 2, pointer_sync_force),
         core_row("keyboard", no_action, 31, keyboard_sync, 3, freeze),

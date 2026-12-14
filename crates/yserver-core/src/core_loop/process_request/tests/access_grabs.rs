@@ -457,6 +457,12 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
                 "opcode {opcode} call count"
             );
             assert_eq!(recorded[checks.len()].hook, ExtensionHook::Device);
+            let device_mode = match opcode {
+                26 => AccessMode::GRAB | AccessMode::FORCE,
+                42 => AccessMode::SET_FOCUS,
+                _ => AccessMode::GRAB,
+            };
+            assert_eq!(recorded[checks.len()].mode, Some(device_mode));
             &recorded[..checks.len()]
         } else {
             assert_eq!(recorded.len(), checks.len(), "opcode {opcode} call count");
