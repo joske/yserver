@@ -75,7 +75,7 @@ const fn raw_key_press(origin: InputOrigin) -> Step {
 }
 
 fn xi1_pointer_class(offset: u8) -> u32 {
-    xi1_pointer_class_for(DEVICEID_XTEST_POINTER, offset)
+    xi1_event_class_for(DEVICEID_XTEST_POINTER, offset)
 }
 
 fn xi2_passive_button_grab(f: &mut NotifyFixture, device: u16) {
@@ -117,8 +117,8 @@ fn setup_r1_equal_key_xi1_queue(f: &mut NotifyFixture) {
         A,
         CHILD,
         &[
-            xi1_pointer_class_for(DEVICEID_XTEST_POINTER, XI_DEVICE_BUTTON_PRESS_OFFSET),
-            xi1_pointer_class_for(PHYSICAL_DEVICE, XI_DEVICE_BUTTON_PRESS_OFFSET),
+            xi1_event_class_for(DEVICEID_XTEST_POINTER, XI_DEVICE_BUTTON_PRESS_OFFSET),
+            xi1_event_class_for(PHYSICAL_DEVICE, XI_DEVICE_BUTTON_PRESS_OFFSET),
         ],
     );
     grab_keyboard_modes(f, A, ROOT, false, 1, 0); // async pointer, sync keyboard

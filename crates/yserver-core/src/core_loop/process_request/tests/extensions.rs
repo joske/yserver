@@ -1046,6 +1046,7 @@ fn denied_big_requests_enable_releases_the_reader() {
 fn extension_dispatch_asks_with_client_name_and_opcodes() {
     // Mutation: filter dispatch by discovery availability; unadvertised RENDER must still be
     // checked.
+    // Mutation: skip the first no-hook core opcode; both no-policy responses must still be present.
     let version_body = [5, 0, 0, 0, 0, 0, 0, 0];
     let xfixes_major = crate::nested::EXTENSIONS
         .iter()
@@ -1098,14 +1099,17 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
     );
 
     let opcodes: [u8; 2] = [108, 200];
+    let expected_core_replies = opcodes
+        .map(|opcode| request_reply_without_policy(opcode, 0, &[]))
+        .concat();
     for opcode in opcodes {
         dispatch_extension_request(&mut state, &mut backend, ClientId(1), 1, opcode, 0, &[]);
-        assert_eq!(
-            read_all_available(&mut peer),
-            request_reply_without_policy(opcode, 0, &[]),
-            "opcode {opcode} keeps its no-policy bytes",
-        );
     }
+    assert_eq!(
+        read_all_available(&mut peer),
+        expected_core_replies,
+        "both no-hook core opcodes keep their no-policy bytes",
+    );
     assert_eq!(
         *calls.lock().unwrap(),
         [

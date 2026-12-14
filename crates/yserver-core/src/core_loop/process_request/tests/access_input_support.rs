@@ -87,7 +87,7 @@ pub(super) fn register_physical_pointer(f: &mut NotifyFixture) {
     assert_eq!(ids.first(), Some(&PHYSICAL_DEVICE), "physical pointer id");
 }
 
-pub(super) fn xi1_pointer_class_for(device: u16, offset: u8) -> u32 {
+pub(super) fn xi1_event_class_for(device: u16, offset: u8) -> u32 {
     (u32::from(device) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
 }
 

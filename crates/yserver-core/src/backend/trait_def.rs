@@ -3282,8 +3282,9 @@ pub trait Backend {
     /// backend's XKB keymap: `modmap[kc]` is the real modifier of each
     /// keycode (Xorg `build_modmap_from_modkeymap`; one bit at most, already
     /// validated, MappingBusy already refused by the core loop). `None` = no
-    /// XKB keymap here; the core loop stores the map itself
-    /// (`ServerState::modifier_mapping_override`).
+    /// XKB keymap here; the core loop stores the core map in
+    /// `ServerState::modifier_mapping_override` and the XI1 map in
+    /// `ServerState::xi1_modifier_map`.
     /// This must stay paired with `owns_modifier_mapping`: `Some` claims the shared XKB map.
     fn set_modifier_mapping(&mut self, _modmap: &[u8; 256]) -> Option<KeyboardMappingChange> {
         None

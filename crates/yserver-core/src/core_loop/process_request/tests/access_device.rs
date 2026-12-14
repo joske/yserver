@@ -452,11 +452,7 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
         let expected_denied = if let Some(expectation) = row.expected_denial {
             expectation(row, [&plain, &allow, &denied])
         } else if row.denial.device_mode.is_some() {
-            DeviceOutput {
-                request_streams: denied_error_stream(row),
-                observe_streams: plain.pre_observe_streams.clone(),
-                effects: plain.before_effects.clone(),
-            }
+            expected_device_denial(row, [&plain, &allow, &denied])
         } else {
             plain.output.clone()
         };
@@ -1464,29 +1460,31 @@ fn body_xi1_selected_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
     crate::resources::ROOT_WINDOW.0.to_le_bytes().to_vec()
 }
 
+fn body_xi1_dont_propagate_classes(classes: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + classes.len() * 4);
+    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[0, 0]); // AddToList
+    body.extend(classes.iter().flat_map(|class| class.to_le_bytes()));
+    body
+}
+
 fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let repeated = super::access_input_support::xi1_pointer_class_for(
+    let repeated = super::access_input_support::xi1_event_class_for(
         4,
         crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
     );
     let classes = [repeated, repeated, (5u32 << 8) | 9];
-    let mut body = Vec::with_capacity(20);
-    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&3u16.to_le_bytes());
-    body.push(0); // AddToList
-    body.push(0);
-    body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
-    body
+    body_xi1_dont_propagate_classes(&classes)
 }
 
 fn body_xi1_dont_propagate_denied_then_invalid(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let classes = [(5u32 << 8) | 9, (u32::from(u16::MAX) << 8) | 9];
-    let mut body = Vec::with_capacity(16);
-    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&2u16.to_le_bytes());
-    body.extend_from_slice(&[0, 0]); // AddToList
-    body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
-    body
+    let key_press = super::access_input_support::xi1_event_class_for(
+        5,
+        crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
+    );
+    let invalid_device_key_press = (u32::from(u16::MAX) << 8) | (key_press & u32::from(u8::MAX));
+    body_xi1_dont_propagate_classes(&[key_press, invalid_device_key_press])
 }
 
 fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
@@ -1778,6 +1776,14 @@ fn expected_send_write_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceO
     expected_send_denial(row, runs)
 }
 
+fn expected_device_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    DeviceOutput {
+        request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
 fn expected_xi1_dont_propagate_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let calls = &runs[1].calls;
     let resource = calls
@@ -1800,11 +1806,7 @@ fn expected_xi1_dont_propagate_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) ->
         })
         .expect("device 5 USE check in allow-all trace");
     assert!(resource < device, "window SET_ATTR precedes class USE");
-    DeviceOutput {
-        request_streams: denied_error_stream(row),
-        observe_streams: runs[0].pre_observe_streams.clone(),
-        effects: runs[0].before_effects.clone(),
-    }
+    expected_device_denial(row, runs)
 }
 
 fn expected_xtest_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
@@ -2010,11 +2012,11 @@ fn xi_selection_requests_use_device_policy() {
         |_| {
             let classes = [
                 256u32 << 8,
-                super::access_input_support::xi1_pointer_class_for(
+                super::access_input_support::xi1_event_class_for(
                     4,
                     crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
                 ),
-                super::access_input_support::xi1_pointer_class_for(
+                super::access_input_support::xi1_event_class_for(
                     4,
                     crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
                 ),
@@ -2051,7 +2053,7 @@ fn xi_selection_requests_use_device_policy() {
         expected_call(5, AccessMode::USE, xi_opcodes(8)),
     ];
 
-    // Mutation: defer USE until after full class decoding, or ask it before window SET_ATTR.
+    // Mutation: defer USE until the invalid second class is decoded, or check before window SET_ATTR.
     let mut dont_propagate_before_invalid = row(
         "ChangeDeviceDontPropagateList checks each class before the next",
         no_action,
