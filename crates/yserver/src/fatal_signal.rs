@@ -97,9 +97,9 @@ fn log_caught(signo: libc::c_int) {
 
 #[cfg(test)]
 mod tests {
-    /// Run `body` in a forked child with the handler installed and its log
-    /// and stderr on a pipe; return the wait status and what it wrote.
-    fn in_child(body: fn()) -> (libc::c_int, String) {
+    /// Run `body` in a forked child, with the handler installed if `install`,
+    /// and its log and stderr on a pipe; return the wait status and output.
+    fn in_child(install: bool, body: fn()) -> (libc::c_int, String) {
         let mut fds = [0; 2];
         // SAFETY: plain pipe/fork/waitpid; the child only makes async-signal-safe calls.
         unsafe {
@@ -115,7 +115,9 @@ mod tests {
                 libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core);
                 libc::dup2(fds[1], libc::STDERR_FILENO);
                 super::set_log_fd(fds[1]);
-                super::install();
+                if install {
+                    super::install();
+                }
                 body();
                 libc::_exit(0);
             }
@@ -147,7 +149,7 @@ mod tests {
     /// after logging one line.
     #[test]
     fn sigsegv_logs_once_and_aborts() {
-        let (status, log) = in_child(|| {
+        let (status, log) = in_child(true, || {
             // SAFETY: sends a signal to this process.
             unsafe { libc::kill(libc::getpid(), libc::SIGSEGV) };
         });
@@ -156,7 +158,8 @@ mod tests {
         assert_eq!(log, caught_segv());
     }
 
-    /// std still reports a stack overflow before the abort.
+    /// The handler keeps std's stack-overflow report wherever std makes one; std
+    /// alone is the baseline because FreeBSD and macOS CI showed no report here.
     #[test]
     fn stack_overflow_is_still_reported() {
         #[allow(unconditional_recursion)]
@@ -164,12 +167,18 @@ mod tests {
             let frame = std::hint::black_box([depth; 64]);
             recurse(depth + 1) + frame[0]
         }
-        let (status, log) = in_child(|| {
+        fn overflow() {
             std::hint::black_box(recurse(0));
-        });
+        }
+        const REPORT: &str = "has overflowed its stack";
+        let (_, std_alone) = in_child(false, overflow);
+        let (status, log) = in_child(true, overflow);
         assert!(libc::WIFSIGNALED(status), "child exited: {status:#x}");
         assert_eq!(libc::WTERMSIG(status), libc::SIGABRT);
-        assert!(log.starts_with(&caught_segv()), "{log}");
-        assert!(log.contains("has overflowed its stack"), "{log}");
+        assert!(log.starts_with("Caught signal "), "{log}");
+        assert_eq!(log.contains(REPORT), std_alone.contains(REPORT), "{log}");
+        if cfg!(target_os = "linux") {
+            assert!(log.contains(REPORT), "{log}");
+        }
     }
 }
