@@ -5750,3 +5750,121 @@ fn physical_release_releases_the_xtest_held_button() {
         assert_eq!(xtest_down, 0);
     }
 }
+
+/// A release a frozen physical slave withheld releases XTEST's hold when
+/// thaw replays it: Xorg's PlayReleasedEvents runs the device's
+/// processInputProc again (dix/events.c:1233-1291), so the master's
+/// `ProcessPointerEvent` (xkb/xkbAccessX.c:729-746) runs then, once.
+#[test]
+fn thawed_physical_release_releases_the_xtest_held_button_once() {
+    use crate::core_loop::InputOrigin;
+
+    const CLIENT: u32 = 0xB861;
+    const SOURCE: u64 = 0xB8611;
+    const XI_BUTTONS: u64 = (1 << 4) | (1 << 5);
+
+    let mut state = ServerState::new();
+    let mut backend = RecordingBackend::new();
+    let mut peer = install_capture_client(&mut state, CLIENT);
+    let pointer = pointer_source(&mut state, SOURCE, true);
+    for device in [pointer, 4, 2] {
+        select_xi2(&mut state, CLIENT, device, XI_BUTTONS);
+    }
+    let physical = InputOrigin::Physical(crate::xinput::InputSourceId(SOURCE));
+    let xtest = InputOrigin::XTest(crate::xinput::DEVICEID_XTEST_POINTER);
+    let fan = |state: &mut ServerState, backend: &mut RecordingBackend, kind, origin| {
+        let event = source_button_event(kind, origin, 1, 40);
+        let dropped =
+            pointer_event_fanout_to_state(state, backend, &HostXidMap::new(), event, true, false);
+        assert!(dropped.is_empty());
+    };
+    fan(
+        &mut state,
+        &mut backend,
+        PointerEventKind::ButtonPress,
+        physical,
+    );
+    fan(
+        &mut state,
+        &mut backend,
+        PointerEventKind::ButtonPress,
+        xtest,
+    );
+    let _ = read_all_capture_available(&mut peer);
+
+    // The physical slave is frozen, as by a synchronous XI1 grab.
+    state.xi1_frozen.insert(
+        pointer,
+        crate::server::Xi1Freeze {
+            state: crate::server::Xi1SyncState::FrozenNoEvent,
+            ..Default::default()
+        },
+    );
+    fan(
+        &mut state,
+        &mut backend,
+        PointerEventKind::ButtonRelease,
+        physical,
+    );
+    assert_eq!(state.sync_pending.len(), 1, "the release is queued");
+    assert!(xi2_event_ids(&read_all_capture_available(&mut peer)).is_empty());
+
+    xi1_thaw_device(&mut state, &mut backend, &HostXidMap::new(), pointer);
+    assert_eq!(
+        xi2_event_ids(&read_all_capture_available(&mut peer)),
+        [(5, pointer, pointer), (5, 4, 4), (5, 2, 4)],
+        "slave release, then XTEST's, which releases the master once"
+    );
+    assert!(state.sync_pending.is_empty());
+    assert_eq!(state.buttons_down, 0);
+    let xtest_down = state
+        .xi_devices
+        .device(crate::xinput::DEVICEID_XTEST_POINTER)
+        .unwrap()
+        .buttons_down;
+    assert_eq!(xtest_down, 0);
+}
+
+/// An XI XTEST release aimed at the physical pointer has that pointer as
+/// its source, so it also releases the virtual XTEST pointer's hold: Xorg
+/// checks the event's source device (xkb/xkbAccessX.c:729-746).
+#[test]
+fn xtest_release_on_the_physical_pointer_releases_the_xtest_held_button() {
+    use crate::core_loop::InputOrigin;
+
+    const CLIENT: u32 = 0xB871;
+    const SOURCE: u64 = 0xB8711;
+    const XI_BUTTONS: u64 = (1 << 4) | (1 << 5);
+
+    let mut state = ServerState::new();
+    let mut backend = RecordingBackend::new();
+    let mut peer = install_capture_client(&mut state, CLIENT);
+    let pointer = pointer_source(&mut state, SOURCE, true);
+    for device in [pointer, 4, 2] {
+        select_xi2(&mut state, CLIENT, device, XI_BUTTONS);
+    }
+    let on_physical = InputOrigin::XTest(pointer);
+    let xtest = InputOrigin::XTest(crate::xinput::DEVICEID_XTEST_POINTER);
+    let mut fan = |state: &mut ServerState, kind, origin| {
+        let event = source_button_event(kind, origin, 1, 50);
+        let dropped = pointer_event_fanout_to_state(
+            state,
+            &mut backend,
+            &HostXidMap::new(),
+            event,
+            true,
+            false,
+        );
+        assert!(dropped.is_empty());
+    };
+    fan(&mut state, PointerEventKind::ButtonPress, on_physical);
+    fan(&mut state, PointerEventKind::ButtonPress, xtest);
+    let _ = read_all_capture_available(&mut peer);
+
+    fan(&mut state, PointerEventKind::ButtonRelease, on_physical);
+    assert_eq!(
+        xi2_event_ids(&read_all_capture_available(&mut peer)),
+        [(5, pointer, pointer), (5, 4, 4), (5, 2, 4)],
+    );
+    assert_eq!(state.buttons_down, 0);
+}

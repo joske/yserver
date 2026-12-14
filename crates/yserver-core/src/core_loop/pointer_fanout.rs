@@ -663,13 +663,14 @@ fn pointer_event_fanout_to_state_inner(
         && freeze_device == xi_source.attached_master;
     let queued_while_frozen = freezable_event && !master_part_only;
 
-    // The master pass of a non-XTEST release first releases the button
-    // XTEST holds; this event's own master half is then a no-op.
+    // The master pass of a release from any source but the XTEST pointer first
+    // releases the button XTEST holds; this event's own master half is then a no-op.
+    // A thawed queue replays the whole event, so its master pass runs then.
     let release_xtest = event.kind == PointerEventKind::ButtonRelease
-        && !matches!(event.origin, crate::core_loop::InputOrigin::XTest(_))
+        && xi_source.sourceid != XI2_XTEST_POINTER_DEVICE_ID
         && !queued_while_frozen
         && !master_part_only
-        && (deferred_master || !replaying)
+        && (deferred_master || (replay.is_none() && !is_replay && !suppress_raw))
         && xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID)
         && xtest_pointer_holds(state, event.detail);
     if release_xtest {
@@ -756,7 +757,7 @@ fn pointer_event_fanout_to_state_inner(
                 // state transition was already applied.
                 PointerButtonTransition {
                     source_accepted: true,
-                    master_accepted: true,
+                    master_accepted: !release_xtest,
                     master_changed: transition.master_changed,
                 }
             }
