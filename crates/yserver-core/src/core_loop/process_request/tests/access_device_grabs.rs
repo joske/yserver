@@ -973,6 +973,12 @@ fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> Devi
         .iter()
         .filter(|call| call.hook != Dispatch)
         .collect();
+    // Mutation: check B2's resource after denying the second device check.
+    assert_eq!(
+        calls.iter().map(|call| call.hook).collect::<Vec<_>>(),
+        [Device, Resource, Device],
+        "denied release must stop after the second device check"
+    );
     let resource = calls.iter().position(|call| call.hook == Resource).unwrap();
     assert_eq!(
         (
