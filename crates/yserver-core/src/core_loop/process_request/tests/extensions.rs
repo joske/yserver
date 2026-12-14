@@ -1097,8 +1097,8 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
         request_reply_without_policy(render_major, 0, &version_body)
     );
 
-    {
-        let opcode = 200;
+    let opcodes: [u8; 2] = [108, 200];
+    for opcode in opcodes {
         dispatch_extension_request(&mut state, &mut backend, ClientId(1), 1, opcode, 0, &[]);
         assert_eq!(
             read_all_available(&mut peer),

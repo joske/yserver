@@ -59,7 +59,7 @@ pub(super) fn handle_xi1_get_device_motion_events(
             AccessMode::READ,
             Some(access_request),
         ) {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -136,26 +136,24 @@ pub(super) fn handle_xi1_get_feedback_control(
             );
         }
         let has_keys = xi1_device_has_keys(&state.xi_devices, dev);
-        if state.policies_installed() {
-            let target = if has_keys {
-                crate::xinput::DEVICEID_MASTER_KEYBOARD
-            } else {
-                crate::xinput::DEVICEID_MASTER_POINTER
-            };
-            if let Decision::Deny(error) = state.check_device(
+        let target = if has_keys {
+            crate::xinput::DEVICEID_MASTER_KEYBOARD
+        } else {
+            crate::xinput::DEVICEID_MASTER_POINTER
+        };
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            target,
+            AccessMode::GET_ATTR,
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
                 client_id,
-                target,
-                AccessMode::GET_ATTR,
-                Some(access_request),
-            ) {
-                return super::props::emit_device_access_denial(
-                    state,
-                    client_id,
-                    sequence,
-                    access_request,
-                    error,
-                );
-            }
+                sequence,
+                access_request,
+                error,
+            );
         }
         let feedbacks = if has_keys {
             let kc = &state.keyboard_control;
@@ -232,7 +230,7 @@ pub(super) fn handle_xi1_change_feedback_control(
                     AccessMode::MANAGE,
                     Some(access_request),
                 ) {
-                    return super::props::emit_device_access_denial(
+                    return crate::core_loop::process_request::emit_device_access_denial(
                         state,
                         client_id,
                         sequence,
@@ -343,7 +341,7 @@ pub(super) fn handle_xi1_change_feedback_control(
                     AccessMode::MANAGE,
                     Some(access_request),
                 ) {
-                    return super::props::emit_device_access_denial(
+                    return crate::core_loop::process_request::emit_device_access_denial(
                         state,
                         client_id,
                         sequence,
@@ -441,7 +439,7 @@ pub(super) fn handle_xi1_get_device_key_mapping(
             AccessMode::GET_ATTR,
             Some(access_request),
         ) {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -518,7 +516,7 @@ pub(super) fn handle_xi1_change_device_key_mapping(
             AccessMode::MANAGE,
             Some(access_request),
         ) {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -676,27 +674,25 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
         let modifier_map = state.xi1_modifier_map.get(&dev);
         // Xorg uses `DixGetAttrAccess` (`Xi/getmmap.c:96`). The
         // per-device map is selected when present; its fallback is shared
-        // keyboard-master state on 3. Do the probe only with a policy.
-        if state.policies_installed() {
-            let target = if modifier_map.is_some() {
-                dev
-            } else {
-                crate::xinput::DEVICEID_MASTER_KEYBOARD
-            };
-            if let Decision::Deny(error) = state.check_device(
+        // keyboard-master state on 3. `check_device` is a no-op without policy.
+        let target = if modifier_map.is_some() {
+            dev
+        } else {
+            crate::xinput::DEVICEID_MASTER_KEYBOARD
+        };
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            target,
+            AccessMode::GET_ATTR,
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
                 client_id,
-                target,
-                AccessMode::GET_ATTR,
-                Some(access_request),
-            ) {
-                return super::props::emit_device_access_denial(
-                    state,
-                    client_id,
-                    sequence,
-                    access_request,
-                    error,
-                );
-            }
+                sequence,
+                access_request,
+                error,
+            );
         }
         // Prefer the per-device override stored by
         // `XSetDeviceModifierMapping`; fall back to the backend's
@@ -770,7 +766,7 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
             && let Decision::Deny(error) =
                 state.check_device(client_id, target, AccessMode::MANAGE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -846,7 +842,7 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
             ModmapChangeOutcome::Success => 0,
             ModmapChangeOutcome::Busy => 1,
             ModmapChangeOutcome::Denied(error) => {
-                return super::props::emit_device_access_denial(
+                return crate::core_loop::process_request::emit_device_access_denial(
                     state,
                     client_id,
                     sequence,
@@ -904,7 +900,7 @@ pub(super) fn handle_xi1_get_device_button_mapping(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_ATTR, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -977,7 +973,7 @@ pub(super) fn handle_xi1_set_device_button_mapping(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::MANAGE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -1122,7 +1118,7 @@ pub(super) fn handle_xi1_query_device_state(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::READ, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -1222,7 +1218,7 @@ pub(super) fn handle_xi1_device_bell(
     if let Decision::Deny(error) =
         state.check_device(client_id, dev, AccessMode::BELL, Some(access_request))
     {
-        return super::props::emit_device_access_denial(
+        return crate::core_loop::process_request::emit_device_access_denial(
             state,
             client_id,
             sequence,
@@ -1298,7 +1294,7 @@ pub(super) fn handle_xi1_set_device_valuators(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -1410,7 +1406,7 @@ pub(super) fn handle_xi1_get_device_control(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_ATTR, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -1504,7 +1500,7 @@ pub(super) fn handle_xi1_change_device_control(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::MANAGE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,

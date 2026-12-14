@@ -3194,8 +3194,8 @@ impl Backend for RecordingBackend {
         })
     }
 
-    fn keymap_auto_repeats(&self) -> Option<[u8; 32]> {
-        self.modifier_mapping_xkb.then_some([0; 32])
+    fn owns_modifier_mapping(&self) -> bool {
+        self.modifier_mapping_xkb
     }
 
     fn get_modifier_mapping(

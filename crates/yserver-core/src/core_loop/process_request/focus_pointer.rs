@@ -57,7 +57,13 @@ pub(super) fn handle_xi_warp_pointer(
         AccessMode::WRITE,
         Some(access_request),
     ) {
-        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+        return crate::core_loop::process_request::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
     }
     let req = WarpRequest {
         src: ResourceId(u32_at(0)),
@@ -122,7 +128,13 @@ pub(super) fn handle_get_input_focus(
         AccessMode::GET_FOCUS,
         Some(access_request),
     ) {
-        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+        return crate::core_loop::process_request::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
     }
     debug!("client {} #{} GetInputFocus", client_id.0, sequence.0);
     let focus = state.core_focus;
@@ -498,7 +510,7 @@ pub(super) fn handle_query_pointer(
         Decision::Allow => backend.query_pointer(origin).ok().filter(|p| p.same_screen),
         Decision::Deny(error) if error.code == x11::error::BAD_ACCESS => None,
         Decision::Deny(error) => {
-            return super::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -587,7 +599,7 @@ pub(super) fn handle_warp_pointer(
             AccessMode::WRITE,
             Some(access_request),
         ) {
-            return super::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,

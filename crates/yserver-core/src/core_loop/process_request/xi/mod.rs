@@ -12,7 +12,7 @@ use crate::{
     server::ServerState,
     xinput::XI2_DEVICE_CHANGED_MASK,
 };
-pub(super) use dispatch::{emit_device_access_denial as emit_xi_device_access_denial, *};
+pub(super) use dispatch::*;
 use log::debug;
 use std::io;
 use yserver_protocol::{
@@ -315,7 +315,13 @@ fn handle_xi_set_focus(
         AccessMode::SET_FOCUS,
         Some(access_request),
     ) {
-        return emit_xi_device_access_denial(state, client_id, sequence, access_request, error);
+        return crate::core_loop::process_request::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
     }
     let revert_to = xi1_focus::REVERT_TO_PARENT;
     if role == Some(crate::xinput::XiDeviceRole::MasterKeyboard) {

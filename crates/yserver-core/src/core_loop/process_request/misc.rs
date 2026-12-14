@@ -658,7 +658,13 @@ pub(super) fn handle_get_motion_events(
         AccessMode::READ,
         Some(access_request),
     ) {
-        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+        return crate::core_loop::process_request::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
     }
     let (width, height, border) = (win.width, win.height, win.border_width);
     let (origin_x, origin_y) = state.resources.window_absolute_position(window);

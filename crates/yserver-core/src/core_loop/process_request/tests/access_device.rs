@@ -1479,6 +1479,16 @@ fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
     body
 }
 
+fn body_xi1_dont_propagate_denied_then_invalid(_fixture: &mut NotifyFixture) -> Vec<u8> {
+    let classes = [(5u32 << 8) | 9, (u32::from(u16::MAX) << 8) | 9];
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&[0, 0]); // AddToList
+    body.extend(classes.into_iter().flat_map(u32::to_le_bytes));
+    body
+}
+
 fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
     const DESTINATION: u32 = 0x4000_0001;
     let mut event = [0u8; 32];
@@ -1768,6 +1778,35 @@ fn expected_send_write_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceO
     expected_send_denial(row, runs)
 }
 
+fn expected_xi1_dont_propagate_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let calls = &runs[1].calls;
+    let resource = calls
+        .iter()
+        .position(|call| {
+            call.hook == ExtensionHook::Resource
+                && call.target.is_some_and(|target| {
+                    target.id == crate::resources::ROOT_WINDOW
+                        && target.kind == crate::access::ResourceKind::Window
+                })
+                && call.mode == Some(AccessMode::SET_ATTR)
+        })
+        .expect("window SET_ATTR check in allow-all trace");
+    let device = calls
+        .iter()
+        .position(|call| {
+            call.hook == ExtensionHook::Device
+                && call.device == Some(5)
+                && call.mode == Some(AccessMode::USE)
+        })
+        .expect("device 5 USE check in allow-all trace");
+    assert!(resource < device, "window SET_ATTR precedes class USE");
+    DeviceOutput {
+        request_streams: denied_error_stream(row),
+        observe_streams: runs[0].pre_observe_streams.clone(),
+        effects: runs[0].before_effects.clone(),
+    }
+}
+
 fn expected_xtest_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     assert!(
         runs[0]
@@ -1997,6 +2036,7 @@ fn xi_selection_requests_use_device_policy() {
 
     // Mutation: check the decoded map and skip NoExtensionEvent on device 5.
     // Mutation: remove shared USE de-duplication for repeated device 4.
+    // Mutation: skip zero-mask classes while checking CDDPL USE.
     let mut dont_propagate = row(
         "ChangeDeviceDontPropagateList checks raw zero-mask class",
         no_action,
@@ -2011,6 +2051,18 @@ fn xi_selection_requests_use_device_policy() {
         expected_call(5, AccessMode::USE, xi_opcodes(8)),
     ];
 
+    // Mutation: defer USE until after full class decoding, or ask it before window SET_ATTR.
+    let mut dont_propagate_before_invalid = row(
+        "ChangeDeviceDontPropagateList checks each class before the next",
+        no_action,
+        xi_opcodes(8),
+        body_xi1_dont_propagate_denied_then_invalid,
+        5,
+        AccessMode::USE,
+        no_action,
+    );
+    dont_propagate_before_invalid.expected_denial = Some(expected_xi1_dont_propagate_denial);
+
     device_rows(&[
         select,
         wildcard_select,
@@ -2018,6 +2070,7 @@ fn xi_selection_requests_use_device_policy() {
         unplugged,
         select_extension,
         dont_propagate,
+        dont_propagate_before_invalid,
     ]);
 }
 

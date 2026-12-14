@@ -59,7 +59,7 @@ pub(super) fn handle_xi_change_cursor(
         AccessMode::SET_ATTR,
         Some(access_request),
     ) {
-        return super::props::emit_device_access_denial(
+        return crate::core_loop::process_request::emit_device_access_denial(
             state,
             client_id,
             sequence,
@@ -159,7 +159,7 @@ pub(super) fn handle_xi_query_pointer(
             AccessMode::READ,
             Some(access_request),
         ) {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -305,7 +305,7 @@ pub(super) fn handle_xi1_get_device_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -370,7 +370,7 @@ pub(super) fn handle_xi1_set_device_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::SET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -477,7 +477,7 @@ pub(super) fn handle_xi_get_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
