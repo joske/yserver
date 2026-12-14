@@ -1460,31 +1460,13 @@ fn body_xi1_selected_events(_fixture: &mut NotifyFixture) -> Vec<u8> {
     crate::resources::ROOT_WINDOW.0.to_le_bytes().to_vec()
 }
 
-fn body_xi1_dont_propagate_classes(classes: &[u32]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + classes.len() * 4);
-    body.extend_from_slice(&crate::resources::ROOT_WINDOW.0.to_le_bytes());
-    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
-    body.extend_from_slice(&[0, 0]); // AddToList
-    body.extend(classes.iter().flat_map(|class| class.to_le_bytes()));
-    body
-}
-
 fn body_xi1_dont_propagate(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let repeated = super::access_input_support::xi1_event_class_for(
+    let repeated = super::access_input_support::xi1_pointer_class_for(
         4,
         crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
     );
     let classes = [repeated, repeated, (5u32 << 8) | 9];
-    body_xi1_dont_propagate_classes(&classes)
-}
-
-fn body_xi1_dont_propagate_denied_then_invalid(_fixture: &mut NotifyFixture) -> Vec<u8> {
-    let key_press = super::access_input_support::xi1_event_class_for(
-        5,
-        crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
-    );
-    let invalid_device_key_press = (u32::from(u16::MAX) << 8) | (key_press & u32::from(u8::MAX));
-    body_xi1_dont_propagate_classes(&[key_press, invalid_device_key_press])
+    super::xi1_select_extension_event_body(crate::resources::ROOT_WINDOW.0, &classes)
 }
 
 fn body_xi1_send_event(_fixture: &mut NotifyFixture) -> Vec<u8> {
@@ -1786,13 +1768,13 @@ fn expected_device_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutpu
 
 fn expected_xi1_dont_propagate_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let calls = &runs[1].calls;
+    let window = crate::resources::ROOT_WINDOW;
     let resource = calls
         .iter()
         .position(|call| {
             call.hook == ExtensionHook::Resource
                 && call.target.is_some_and(|target| {
-                    target.id == crate::resources::ROOT_WINDOW
-                        && target.kind == crate::access::ResourceKind::Window
+                    target.id == window && target.kind == crate::access::ResourceKind::Window
                 })
                 && call.mode == Some(AccessMode::SET_ATTR)
         })
@@ -2012,11 +1994,11 @@ fn xi_selection_requests_use_device_policy() {
         |_| {
             let classes = [
                 256u32 << 8,
-                super::access_input_support::xi1_event_class_for(
+                super::access_input_support::xi1_pointer_class_for(
                     4,
                     crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
                 ),
-                super::access_input_support::xi1_event_class_for(
+                super::access_input_support::xi1_pointer_class_for(
                     4,
                     crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
                 ),
@@ -2038,7 +2020,6 @@ fn xi_selection_requests_use_device_policy() {
 
     // Mutation: check the decoded map and skip NoExtensionEvent on device 5.
     // Mutation: remove shared USE de-duplication for repeated device 4.
-    // Mutation: skip zero-mask classes while checking CDDPL USE.
     let mut dont_propagate = row(
         "ChangeDeviceDontPropagateList checks raw zero-mask class",
         no_action,
@@ -2053,12 +2034,19 @@ fn xi_selection_requests_use_device_policy() {
         expected_call(5, AccessMode::USE, xi_opcodes(8)),
     ];
 
-    // Mutation: defer USE until the invalid second class is decoded, or check before window SET_ATTR.
     let mut dont_propagate_before_invalid = row(
         "ChangeDeviceDontPropagateList checks each class before the next",
         no_action,
-        xi_opcodes(8),
-        body_xi1_dont_propagate_denied_then_invalid,
+        xi_opcodes(8), // Mutation: defer USE or run it before window SET_ATTR.
+        |_| {
+            let key_press = (5u32 << 8)
+                | u32::from(
+                    crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
+                );
+            let invalid_device = u32::from(u16::MAX) << 8;
+            let classes = [key_press, invalid_device | (key_press & 0xff)];
+            super::xi1_select_extension_event_body(crate::resources::ROOT_WINDOW.0, &classes)
+        },
         5,
         AccessMode::USE,
         no_action,
