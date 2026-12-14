@@ -1247,6 +1247,38 @@ fn xi_get_selected_events_header_fields_use_client_byte_order() {
 }
 
 #[test]
+fn xi_get_selected_events_omits_removed_devices() {
+    // Xorg Xi/xiselectev.c:390-397 skips ids > 2 that dixLookupDevice no
+    // longer finds; the stale mask itself is not cleared on removal.
+    const W: u32 = 0x0040_0001;
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    seed_mapped_window_at_100(&mut state, W);
+    let slave = seed_pointer_for_t3(&mut state);
+    let body = xi_select_body(W, &[(1, &[1 << 3]), (slave, &[1 << 4])]);
+    assert!(send_xi_request(&mut state, &mut backend, &mut peer, 46, &body).is_empty());
+    let reply = send_xi_request(&mut state, &mut backend, &mut peer, 60, &W.to_le_bytes());
+    assert_eq!(
+        &reply[8..10],
+        &2u16.to_le_bytes(),
+        "num_masks while plugged"
+    );
+    assert_eq!(&reply[40..42], &slave.to_le_bytes());
+
+    assert!(state.xi_unregister_facet(slave).is_some());
+    let reply = send_xi_request(&mut state, &mut backend, &mut peer, 60, &W.to_le_bytes());
+    assert_eq!(reply.len(), 40, "{reply:02x?}");
+    assert_eq!(&reply[4..8], &2u32.to_le_bytes(), "reply length");
+    assert_eq!(
+        &reply[8..10],
+        &1u16.to_le_bytes(),
+        "num_masks after removal"
+    );
+    assert_eq!(&reply[32..], &[1, 0, 1, 0, 8, 0, 0, 0]);
+}
+
+#[test]
 fn xi_get_device_key_mapping_matches_core_keyboard_mapping() {
     // yserver models a single keyboard, so XI1 GetDeviceKeyMapping on
     // a key-class device must surface the same keysyms a client reads
