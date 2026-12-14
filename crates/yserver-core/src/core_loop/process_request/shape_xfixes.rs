@@ -1234,7 +1234,8 @@ pub(super) fn handle_xfixes_request(
                     ResourceKind::Window,
                     AccessMode::READ
                 );
-                // Xorg `Xi/xibarriers.c:594` validates each id before its device read.
+                // Xorg `Xi/xibarriers.c:594` does a concrete `DixReadAccess` lookup before its master-role check.
+                // Yserver checks pointer 2 after validating the first listed device id.
                 let mut checked_barrier_device = false;
                 for &d in &req.devices {
                     if !(d == 0 || d == 1 || d == 2) {

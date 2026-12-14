@@ -65,6 +65,7 @@ pub(super) struct DeviceRow {
     pub(super) expected_calls: Vec<DeviceCall>,
     pub(super) expected_denied_calls: Option<Vec<DeviceCall>>,
     pub(super) expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
+    pub(super) expected_wire_error: Option<(u8, u32)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -365,14 +366,17 @@ fn denied_error_stream(row: &DeviceRow) -> Streams {
     ]
 }
 fn barrier_snapshot(fixture: &NotifyFixture) -> Vec<(u32, u32)> {
-    let mut barriers: Vec<_> = fixture
+    let barriers: BTreeMap<_, _> = fixture
         .state
         .pointer_barriers
         .iter()
         .map(|(&id, barrier)| (id, barrier.release_event_id))
         .collect();
-    barriers.sort_unstable();
-    barriers
+    barriers.into_iter().collect()
+}
+fn wire_error(bytes: &[u8]) -> (u8, u32) {
+    let value = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    (bytes[1], value)
 }
 fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     let mut fixture = NotifyFixture::new();
@@ -483,6 +487,10 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
         let denied = run_row(row, true, true);
 
         assert_eq!(allow.output, plain.output, "{}: allow-all output", row.name);
+        if let Some(expected) = row.expected_wire_error {
+            let bytes = &plain.output.request_streams[0].1;
+            assert_eq!(wire_error(bytes), expected, "{}", row.name);
+        }
         assert_device_calls(&allow, row, "allow-all");
         let expected = row
             .expected_denied_calls
@@ -542,6 +550,7 @@ pub(super) fn row(
         expected_calls,
         expected_denied_calls: None,
         expected_denial: None,
+        expected_wire_error: None,
     }
 }
 fn drow(

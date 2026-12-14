@@ -524,7 +524,8 @@ pub(super) fn handle_xi_barrier_release_pointer(
                         XI2_MAJOR_OPCODE,
                     );
                 }
-                // Xorg `Xi/xibarriers.c:903`: after id validation, before barrier lookup.
+                // Xorg `Xi/xibarriers.c:903` does a concrete `DixReadAccess` lookup.
+                // Yserver checks pointer 2 after id validation and before barrier lookup.
                 if let Decision::Deny(error) = state.check_device(
                     client_id,
                     crate::xinput::DEVICEID_MASTER_POINTER,

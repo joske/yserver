@@ -188,6 +188,9 @@ fn xi_row(
         no_action,
     )
 }
+fn rrow(name: &'static str, setup: FixtureAction, body: BodyBuilder, device: u16) -> DeviceRow {
+    xi_row(name, 61, setup, body, device, AccessMode::READ)
+}
 macro_rules! xir {
     ($name:expr, $minor:expr, $body:expr, $device:expr, $mode:expr) => {
         xi_row($name, $minor, no_action, $body, $device, $mode)
@@ -892,9 +895,7 @@ fn xi_barrier_body(_f: &mut NotifyFixture, devices: &[u16]) -> Vec<u8> {
         0, 1, 0x51, 0, 0, 1, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     body.extend_from_slice(&(devices.len() as u16).to_le_bytes());
-    for device in devices {
-        body.extend_from_slice(&device.to_le_bytes());
-    }
+    body.extend(devices.iter().flat_map(|device| device.to_le_bytes()));
     body.resize(body.len().div_ceil(4) * 4, 0);
     body
 }
@@ -910,12 +911,16 @@ fn negotiate_xfixes5(f: &mut NotifyFixture, _device: u16) {
 
 #[test]
 fn pointer_barrier_create_checks_once_after_each_device_validates() {
-    // Mutations: check an empty list, repeat per entry, skip aliases, defer until after the list, or check before device validation.
+    // Mutations: check an empty list, repeat, skip aliases, defer, check before validation, or report a wrong BadDevice value.
+    let mut invalid_first = xrow("invalid first", |f| xi_barrier_body(f, &[5, 2]), 5);
+    invalid_first.expected_calls.clear();
+    invalid_first.denial.device_mode = None;
+    invalid_first.expected_wire_error = Some((crate::nested::XI2_FIRST_ERROR, 5));
     access_device::device_rows(&[
         xrow("device 2", |f| xi_barrier_body(f, &[2]), 2),
         xrow("empty", |f| xi_barrier_body(f, &[]), u16::MAX),
         xrow("aliases", |f| xi_barrier_body(f, &[1, 1]), 2),
-        xrow("invalid first", |f| xi_barrier_body(f, &[5, 2]), u16::MAX),
+        invalid_first,
         xrow("alias invalid", |f| xi_barrier_body(f, &[0, 5]), 2),
     ]);
 }
@@ -954,6 +959,11 @@ fn release_entries(_f: &mut NotifyFixture) -> Vec<u8> {
     ]
     .to_vec()
 }
+fn release_invalid_device(f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = release_entries(f);
+    body[..6].copy_from_slice(&[1, 0, 0, 0, 5, 0]);
+    body[..16].to_vec()
+}
 fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let mut expected = access_device::expected_device_denial(row, runs);
     expected.barriers[0].1 = EVENT_ONE;
@@ -962,21 +972,16 @@ fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> Devi
         .calls
         .iter()
         .filter(|call| call.hook != Dispatch)
-        .map(|call| {
-            (
-                call.hook,
-                call.device,
-                call.target.as_ref().map(|target| target.id.0),
-            )
-        })
         .collect();
+    let resource = calls.iter().position(|call| call.hook == Resource).unwrap();
     assert_eq!(
-        calls,
-        [
-            (Device, Some(2), None),
-            (Resource, None, Some(BARRIER_ONE)),
-            (Device, Some(2), None),
-        ],
+        (
+            calls[resource - 1].hook,
+            calls[resource].hook,
+            calls[resource + 1].hook,
+            calls[resource].target.as_ref().map(|target| target.id.0),
+        ),
+        (Device, Resource, Device, Some(BARRIER_ONE)),
         "Mutation: preflight, check after write/resource lookup, or deduplicate/skip an alias"
     );
     expected
@@ -984,75 +989,54 @@ fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> Devi
 
 #[test]
 fn barrier_release_checks_each_entry_before_its_resource_and_write() {
-    // Mutations: preflight entries, check after the release write or barrier resource check, deduplicate aliases, or skip alias ids 0/1.
-    let mut row = xi_row(
-        "barrier release per entry",
-        61,
-        barrier_release_setup,
-        release_entries,
-        2,
-        AccessMode::READ,
-    );
+    // Mutations: preflight entries, check after write/resource lookup, deduplicate aliases, skip aliases, check before id validation, or after a missing barrier lookup.
+    let mut row = rrow("release", barrier_release_setup, release_entries, 2);
     let device_call = (CLIENT, 2, AccessMode::READ, Some(xi_opcodes(61)));
     row.expected_calls = vec![device_call; 3];
     row.expected_denied_calls = Some(vec![device_call; 2]);
     row.denial.deny_matching_device_call = Some(1);
     row.expected_denial = Some(second_barrier_release_denied);
-    access_device::device_rows(&[row]);
+    access_device::device_rows(&[
+        row,
+        rrow("invalid id", no_action, release_invalid_device, u16::MAX),
+        rrow("missing barrier", no_action, release_entries, 2),
+    ]);
 }
 
-fn hierarchy_body(change_type: u16, device: u16, return_mode: u8) -> Vec<u8> {
-    let remove = change_type == 2;
-    let mut body = vec![1, 0, 0, 0];
-    body.extend(change_type.to_le_bytes());
-    body.extend((if remove { 3_u16 } else { 2 }).to_le_bytes());
-    body.extend(device.to_le_bytes());
-    body.extend(if remove {
-        [return_mode, 0, 0, 0]
-    } else {
-        [2, 0, 0, 0]
-    });
-    if remove {
-        body.extend([0, 0]);
-    }
-    body
-}
-fn add_master_body(_f: &mut NotifyFixture) -> Vec<u8> {
-    hierarchy_body(1, 0, 0)
-}
 fn hrow(name: &'static str, body: BodyBuilder, device: u16, mode: AccessMode) -> DeviceRow {
-    row(
-        name,
-        no_action,
-        xi_opcodes(43),
-        body,
-        device,
-        mode,
-        no_action,
-    )
+    xi_row(name, 43, no_action, body, device, mode)
 }
 macro_rules! hierarchy_body_fn {
-    ($name:ident, $kind:expr, $device:expr, $mode:expr) => {
+    ($name:ident, $record:expr) => {
         fn $name(_f: &mut NotifyFixture) -> Vec<u8> {
-            hierarchy_body($kind, $device, $mode)
+            super::xi2::xi_hierarchy_body(1, &[&$record])
         }
     };
 }
-hierarchy_body_fn!(remove_master4, 2, 4, 1);
-hierarchy_body_fn!(attach_slave4, 3, 4, 0);
-hierarchy_body_fn!(detach_slave4, 4, 4, 0);
-hierarchy_body_fn!(remove_unknown, 2, 99, 1);
-hierarchy_body_fn!(remove_bad_mode, 2, 4, 0);
+hierarchy_body_fn!(add_master_body, [1, 0, 2, 0, 0, 0, 0, 0]);
+hierarchy_body_fn!(remove_master4, super::xi2::remove_master_change(4, 1));
+hierarchy_body_fn!(attach_slave4, super::xi2::le_u16s(&[3, 2, 4, 2]));
+hierarchy_body_fn!(detach_slave4, super::xi2::le_u16s(&[4, 2, 4, 0]));
+hierarchy_body_fn!(attach_unknown, super::xi2::le_u16s(&[3, 2, 99, 2]));
+hierarchy_body_fn!(remove_unknown, super::xi2::remove_master_change(99, 1));
+hierarchy_body_fn!(remove_bad_mode, super::xi2::remove_master_change(4, 0));
 
 #[test]
 fn hierarchy_checks_only_valid_operands_after_return_mode_validation() {
-    // Mutations: check after BadDevice, check invalid ids/AddMaster, omit an Attach/Detach arm, use the wrong mode, or check before bad return_mode.
+    // Mutations: truncate a record, check after BadDevice, check invalid ids/AddMaster, omit an arm, use wrong mode/order, clear value 4, or return BadLength.
+    const DESTROY: AccessMode = AccessMode::DESTROY;
+    const MANAGE: AccessMode = AccessMode::MANAGE;
+    let mut remove = hrow("Remove slave", remove_master4, 4, DESTROY);
+    remove.expected_wire_error = Some((crate::nested::XI2_FIRST_ERROR, 4));
+    let mut bad_mode = hrow("bad mode", remove_bad_mode, u16::MAX, DESTROY);
+    bad_mode.expected_wire_error = Some((x11::error::BAD_VALUE, 0));
     access_device::device_rows(&[
-        hrow("Remove slave", remove_master4, 4, AccessMode::DESTROY),
-        hrow("Attach", attach_slave4, 4, AccessMode::MANAGE),
-        hrow("Detach", detach_slave4, 4, AccessMode::MANAGE),
-        hrow("unknown", remove_unknown, u16::MAX, AccessMode::DESTROY),
-        hrow("Add", add_master_body, u16::MAX, AccessMode::MANAGE),
-        hrow("bad mode", remove_bad_mode, u16::MAX, AccessMode::DESTROY),
+        remove,
+        hrow("Attach", attach_slave4, 4, MANAGE),
+        hrow("Detach", detach_slave4, 4, MANAGE),
+        hrow("unknown attach", attach_unknown, u16::MAX, MANAGE),
+        hrow("unknown", remove_unknown, u16::MAX, DESTROY),
+        hrow("Add", add_master_body, u16::MAX, MANAGE),
+        bad_mode,
     ]);
 }
