@@ -1,11 +1,11 @@
 use crate::{
-    access::{Decision, EventBatch, EventSubject},
+    access::{AccessMode, Decision, EventBatch, EventSubject, RequestOpcodes},
     backend::{Backend, OriginContext},
     core_loop::process_request::{
         RequestOutcome,
         input_ctl::{
             ModmapChangeOutcome, apply_keymap_change, change_modifier_mapping, fetch_merged_keymap,
-            legacy_keyboard_mapping_notify,
+            legacy_keyboard_mapping_notify, modifier_mapping_target,
         },
         motion_history_range,
         xi::{
@@ -26,15 +26,17 @@ use yserver_protocol::{
 
 // GetDeviceMotionEvents: { start, stop, deviceid }. Motion
 // history needs valuators; the reply axis count comes from the live
-// class (`Xi/gtmotion.c:107-120`).
+// class (`Xi/gtmotion.c:107-120`). Xorg checks `DixReadAccess`
+// (`Xi/gtmotion.c:104`); yserver's shared history belongs to pointer 2.
 pub(super) fn handle_xi1_get_device_motion_events(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.get(8).unwrap_or(&0));
@@ -50,6 +52,20 @@ pub(super) fn handle_xi1_get_device_motion_events(
         }
         if !xi1_device_has_valuators(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
+        }
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            AccessMode::READ,
+            Some(access_request),
+        ) {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         let start = u32::from_le_bytes(body[0..4].try_into().expect("four bytes"));
         let stop = u32::from_le_bytes(body[4..8].try_into().expect("four bytes"));
@@ -91,21 +107,21 @@ pub(super) fn handle_xi1_get_device_motion_events(
     xi_write_reply(state, client_id, buf)
 }
 
-// GetFeedbackControl: { deviceid }. yserver models one keyboard
-// control + one pointer control (the same state core
-// GetKeyboardControl/GetPointerControl expose). Report the device
-// class's single default feedback (id 0): a KbdFeedbackState for
-// key devices, a PtrFeedbackState for pointer devices — mirroring
-// Xorg Xi/getfctl.c, where the KbdFeedback ctrl *is* the keyboard
-// control.
+// GetFeedbackControl: { deviceid }. Xorg uses `DixGetAttrAccess`
+// (`Xi/getfctl.c:295`) on the looked-up device. yserver models one
+// shared keyboard control and one shared pointer control (the same
+// state core GetKeyboardControl/GetPointerControl expose). Report
+// the device class's single default feedback (id 0): a KbdFeedbackState
+// for key devices, a PtrFeedbackState for pointer devices.
 pub(super) fn handle_xi1_get_feedback_control(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -119,7 +135,29 @@ pub(super) fn handle_xi1_get_feedback_control(
                 minor,
             );
         }
-        let feedbacks = if xi1_device_has_keys(&state.xi_devices, dev) {
+        let has_keys = xi1_device_has_keys(&state.xi_devices, dev);
+        if state.policies_installed() {
+            let target = if has_keys {
+                crate::xinput::DEVICEID_MASTER_KEYBOARD
+            } else {
+                crate::xinput::DEVICEID_MASTER_POINTER
+            };
+            if let Decision::Deny(error) = state.check_device(
+                client_id,
+                target,
+                AccessMode::GET_ATTR,
+                Some(access_request),
+            ) {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
+            }
+        }
+        let feedbacks = if has_keys {
             let kc = &state.keyboard_control;
             x11::encode_kbd_feedback_state(
                 byte_order,
@@ -148,17 +186,19 @@ pub(super) fn handle_xi1_get_feedback_control(
 }
 
 // ChangeFeedbackControl (void): { mask, deviceid, feedbackclass }
-// followed by the class-specific control. Yserver advertises one
+// Xorg uses `DixManageAccess` (`Xi/chgfctl.c:442`) on the looked-up
+// device before changing its feedback. Yserver advertises one
 // KbdFeedback (class 0/id 0) on key devices and one PtrFeedback
-// (class 1/id 0) on pointer devices. Both alias the shared core
-// keyboard/pointer control, just like Xorg.
+// (class 1/id 0) on pointer devices; each updates the corresponding
+// shared core keyboard or pointer control.
 pub(super) fn handle_xi1_change_feedback_control(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     {
         let dev = u16::from(*body.get(4).unwrap_or(&0));
         if !xi1_device_valid(&state.xi_devices, dev) {
@@ -185,6 +225,20 @@ pub(super) fn handle_xi1_change_feedback_control(
                 }
                 if !xi1_device_has_keys(&state.xi_devices, dev) || body[9] != 0 {
                     return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
+                }
+                if let Decision::Deny(error) = state.check_device(
+                    client_id,
+                    crate::xinput::DEVICEID_MASTER_KEYBOARD,
+                    AccessMode::MANAGE,
+                    Some(access_request),
+                ) {
+                    return super::props::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
                 }
                 let mut control = state.keyboard_control.clone();
                 let mut bad_value = |value: i32| {
@@ -283,6 +337,20 @@ pub(super) fn handle_xi1_change_feedback_control(
                 if !xi1_device_has_valuators(&state.xi_devices, dev) || body[9] != 0 {
                     return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
                 }
+                if let Decision::Deny(error) = state.check_device(
+                    client_id,
+                    crate::xinput::DEVICEID_MASTER_POINTER,
+                    AccessMode::MANAGE,
+                    Some(access_request),
+                ) {
+                    return super::props::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
+                }
                 let mut control = state.pointer_control.clone();
                 let defaults = crate::server::PointerControlState::new();
                 for (bit, offset, target, default, denominator) in [
@@ -335,8 +403,9 @@ pub(super) fn handle_xi1_change_feedback_control(
     xi_write_reply(state, client_id, Vec::new())
 }
 
-// GetDeviceKeyMapping: { deviceid, firstKeyCode, count }. Range
-// checks against the advertised 8..=255 keycode space.
+// GetDeviceKeyMapping: { deviceid, firstKeyCode, count }. Xorg uses
+// `DixGetAttrAccess` (`Xi/getkmap.c:100`); yserver's keymap is shared
+// by the keyboard master and slaves. Range checks use 8..=255.
 pub(super) fn handle_xi1_get_device_key_mapping(
     state: &mut ServerState,
     backend: &mut dyn Backend,
@@ -345,8 +414,9 @@ pub(super) fn handle_xi1_get_device_key_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -364,6 +434,20 @@ pub(super) fn handle_xi1_get_device_key_mapping(
         }
         if !xi1_device_has_keys(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
+        }
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::GET_ATTR,
+            Some(access_request),
+        ) {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         if first < XI1_KEY_MIN {
             return xi1_error(
@@ -397,7 +481,8 @@ pub(super) fn handle_xi1_get_device_key_mapping(
 }
 
 // ChangeDeviceKeyMapping (void): { deviceid, firstKeyCode,
-// keySymsPerKeyCode, keyCodes }.
+// keySymsPerKeyCode, keyCodes }. Xorg uses `DixManageAccess`
+// (`Xi/chgkmap.c:106`); yserver's keymap is shared on master 3.
 pub(super) fn handle_xi1_change_device_key_mapping(
     state: &mut ServerState,
     backend: &mut dyn Backend,
@@ -405,8 +490,9 @@ pub(super) fn handle_xi1_change_device_key_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -420,6 +506,20 @@ pub(super) fn handle_xi1_change_device_key_mapping(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::MANAGE,
+            Some(access_request),
+        ) {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if first < XI1_KEY_MIN || u16::from(first) + u16::from(count) > 256 {
@@ -525,11 +625,10 @@ pub(super) fn handle_xi1_change_device_key_mapping(
     xi_write_reply(state, client_id, buf)
 }
 
-// GetDeviceModifierMapping: { deviceid }. Keyboard devices
-// share the core keymap, so the reply is the same
-// modifier→keycode table the core GetModifierMapping handler
-// serves (Xorg Xi/getmmap.c reads the per-device key class —
-// ours all alias the core keyboard).
+// GetDeviceModifierMapping: { deviceid }. yserver returns a per-device
+// modifier-map override when one exists; otherwise it returns the shared
+// core keyboard map, as the core GetModifierMapping handler does. Xorg
+// uses `DixGetAttrAccess` (`Xi/getmmap.c:96`) for the looked-up device.
 //
 // This MUST be real data, not a zero stub: XTS's
 // Setup_Extension_DeviceInfo only treats a device as
@@ -548,8 +647,9 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -566,19 +666,43 @@ pub(super) fn handle_xi1_get_device_modifier_mapping(
         if !xi1_device_has_keys(&state.xi_devices, dev) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
         }
+        let modifier_map = state.xi1_modifier_map.get(&dev);
+        // Xorg uses `DixGetAttrAccess` (`Xi/getmmap.c:96`). The
+        // per-device map is selected when present; its fallback is shared
+        // keyboard-master state on 3. Do the probe only with a policy.
+        if state.policies_installed() {
+            let target = if modifier_map.is_some() {
+                dev
+            } else {
+                crate::xinput::DEVICEID_MASTER_KEYBOARD
+            };
+            if let Decision::Deny(error) = state.check_device(
+                client_id,
+                target,
+                AccessMode::GET_ATTR,
+                Some(access_request),
+            ) {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
+            }
+        }
         // Prefer the per-device override stored by
         // `XSetDeviceModifierMapping`; fall back to the backend's
         // shared core map. xts5 SetDeviceModifierMapping-1 sets
         // the map and immediately reads it back.
-        let (kpm, keycodes) = state
-            .xi1_modifier_map
-            .get(&dev)
-            .cloned()
-            .unwrap_or_else(|| {
+        let (kpm, keycodes) = modifier_map.map_or_else(
+            || {
                 backend
                     .get_modifier_mapping(origin)
                     .unwrap_or((0, Vec::new()))
-            });
+            },
+            |(kpm, keycodes)| (*kpm, keycodes.clone()),
+        );
         debug_assert_eq!(keycodes.len(), 8 * usize::from(kpm));
         let length_words = u32::from(kpm) * 2; // 8*kpm bytes / 4
         // Byte 1 = RepType = X_GetDeviceModifierMapping (Xi/getmmap.c).
@@ -605,8 +729,9 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -628,6 +753,23 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
         let keycodes: Vec<u8> = (0..need).filter_map(|i| body.get(4 + i).copied()).collect();
         if keycodes.len() != need {
             return xi1_error(state, client_id, sequence, x11::error::BAD_LENGTH, 0, minor);
+        }
+        // Yserver's device/class/length checks precede its MANAGE check.
+        // Xorg `Xi/setmmap.c:108` asks DixManageAccess before duplicate checks.
+        let target = state
+            .policies_installed()
+            .then(|| modifier_mapping_target(backend, Some(dev)));
+        if let Some(target) = target
+            && let Decision::Deny(error) =
+                state.check_device(client_id, target, AccessMode::MANAGE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         // Xorg ProcXSetDeviceModifierMapping → change_modmap, the core
         // request's path: a keycode outside the keycode range (xts5
@@ -686,6 +828,9 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
             state,
             backend,
             origin,
+            client_id,
+            access_request,
+            target,
             kpm,
             &keycodes,
             Some(dev),
@@ -693,6 +838,15 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
         ) {
             ModmapChangeOutcome::Success => 0,
             ModmapChangeOutcome::Busy => 1,
+            ModmapChangeOutcome::Denied(error) => {
+                return super::props::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
+                );
+            }
             ModmapChangeOutcome::BadValue(value) => {
                 return xi1_error(
                     state,
@@ -713,7 +867,8 @@ pub(super) fn handle_xi1_set_device_modifier_mapping(
     xi_write_reply(state, client_id, buf)
 }
 
-// GetDeviceButtonMapping: { deviceid }. The map length follows the
+// GetDeviceButtonMapping: { deviceid }. Xorg uses `DixGetAttrAccess`
+// (`Xi/getbmap.c:103`). The map length follows the
 // device's current ButtonClass, including masters whose shape was
 // copied from their last slave; Xorg returns b->numButtons and
 // b->map (`Xi/getbmap.c:107-115`).
@@ -723,8 +878,9 @@ pub(super) fn handle_xi1_get_device_button_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -736,6 +892,17 @@ pub(super) fn handle_xi1_get_device_button_mapping(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::GET_ATTR, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if !xi1_device_has_buttons(&state.xi_devices, dev) {
@@ -773,7 +940,8 @@ pub(super) fn handle_xi1_get_device_button_mapping(
     xi_write_reply(state, client_id, buf)
 }
 
-// SetDeviceButtonMapping: { deviceid, map_length }. Xorg passes the
+// SetDeviceButtonMapping: { deviceid, map_length }. Xorg uses
+// `DixManageAccess` (`Xi/setbmap.c:99`) before mapping work. It passes the
 // supplied length directly to ApplyPointerMapping; it is not capped
 // by ButtonClass count (`Xi/setbmap.c:111-121`).
 pub(super) fn handle_xi1_set_device_button_mapping(
@@ -782,8 +950,9 @@ pub(super) fn handle_xi1_set_device_button_mapping(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -796,6 +965,17 @@ pub(super) fn handle_xi1_set_device_button_mapping(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::MANAGE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if !xi1_device_has_buttons(&state.xi_devices, dev) {
@@ -896,7 +1076,8 @@ pub(super) fn handle_xi1_set_device_button_mapping(
     xi_write_reply(state, client_id, buf)
 }
 
-// QueryDeviceState: { deviceid }. Snapshot of the device's
+// QueryDeviceState: { deviceid }. Xorg uses `DixReadAccess`
+// (`Xi/queryst.c:90`). Snapshot of the device's
 // key / button / valuator state (Xorg reads current classes at
 // `Xi/queryst.c:131-157`) — the same
 // source data DeviceStateNotify reports, in the request-reply
@@ -915,8 +1096,9 @@ pub(super) fn handle_xi1_query_device_state(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -928,6 +1110,17 @@ pub(super) fn handle_xi1_query_device_state(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::READ, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         let dev_state = state
@@ -992,7 +1185,8 @@ pub(super) fn handle_xi1_query_device_state(
 // DeviceBell (void): { deviceid, feedbackid, feedbackclass,
 // percent }. Yserver exposes KbdFeedback id 0 on key devices but has
 // no bell procedure, and exposes no BellFeedback. Xorg
-// `Xi/devbell.c::ProcXDeviceBell` returns BadValue for both cases;
+// uses `DixBellAccess` (`Xi/devbell.c:100`) before checking percent.
+// `ProcXDeviceBell` returns BadValue for both unsupported feedback cases;
 // unlike core Bell, this is not a successful bell-less no-op.
 #[allow(clippy::needless_return)]
 pub(super) fn handle_xi1_device_bell(
@@ -1000,8 +1194,9 @@ pub(super) fn handle_xi1_device_bell(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let dev = u16::from(*body.first().unwrap_or(&0));
     let feedback_id = *body.get(1).unwrap_or(&0);
     let feedback_class = *body.get(2).unwrap_or(&0);
@@ -1015,6 +1210,17 @@ pub(super) fn handle_xi1_device_bell(
             XI1_ERROR_BAD_DEVICE,
             u32::from(dev),
             minor,
+        );
+    }
+    if let Decision::Deny(error) =
+        state.check_device(client_id, dev, AccessMode::BELL, Some(access_request))
+    {
+        return super::props::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
         );
     }
     // Xorg validates percent before looking up the feedback.
@@ -1055,7 +1261,8 @@ pub(super) fn handle_xi1_device_bell(
 }
 
 // SetDeviceValuators: { deviceid, first_valuator, num_valuators,
-//   pad1, INT32 values[num_valuators] }. Body layout follows
+//   pad1, INT32 values[num_valuators] }. Xorg uses `DixSetAttrAccess`
+// (`Xi/setdval.c:107`). Body layout follows
 // `xSetDeviceValuatorsReq` (XIproto.h:1144-1153).
 pub(super) fn handle_xi1_set_device_valuators(
     state: &mut ServerState,
@@ -1063,8 +1270,9 @@ pub(super) fn handle_xi1_set_device_valuators(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let dev = u16::from(*body.first().unwrap_or(&0));
@@ -1078,6 +1286,17 @@ pub(super) fn handle_xi1_set_device_valuators(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if !xi1_device_has_valuators(&state.xi_devices, dev) {
@@ -1142,7 +1361,8 @@ pub(super) fn handle_xi1_set_device_valuators(
     xi_write_reply(state, client_id, buf)
 }
 
-// GetDeviceControl: { control, deviceid }. DEVICE_RESOLUTION(1)
+// GetDeviceControl: { control, deviceid }. Xorg uses `DixGetAttrAccess`
+// (`Xi/getdctl.c:181`). DEVICE_RESOLUTION(1)
 // is the only control defined for XI 1.x core; it needs
 // valuators. Reply layout (`xGetDeviceControlReply` +
 // `xDeviceResolutionState`, XIproto.h):
@@ -1163,8 +1383,9 @@ pub(super) fn handle_xi1_get_device_control(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         let control = u16::from_le_bytes([*body.first().unwrap_or(&0), *body.get(1).unwrap_or(&0)]);
@@ -1177,6 +1398,17 @@ pub(super) fn handle_xi1_get_device_control(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::GET_ATTR, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if control != 1 {
@@ -1231,7 +1463,9 @@ pub(super) fn handle_xi1_get_device_control(
     xi_write_reply(state, client_id, buf)
 }
 
-// ChangeDeviceControl: { control, deviceid } + xDeviceCtl
+// ChangeDeviceControl: { control, deviceid } + xDeviceCtl. Xorg uses
+// `DixManageAccess` (`Xi/chgdctl.c:121`).
+// xDeviceCtl
 // { control, length, first_valuator, num_valuators, pad2,
 //   resolutions[] }.
 pub(super) fn handle_xi1_change_device_control(
@@ -1240,8 +1474,9 @@ pub(super) fn handle_xi1_change_device_control(
     sequence: SequenceNumber,
     body: &[u8],
     byte_order: ClientByteOrder,
-    minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    let minor = access_request.minor;
     let mut buf: Vec<u8> = Vec::with_capacity(64);
     {
         if body.len() < 4 {
@@ -1257,6 +1492,17 @@ pub(super) fn handle_xi1_change_device_control(
                 XI1_ERROR_BAD_DEVICE,
                 u32::from(dev),
                 minor,
+            );
+        }
+        if let Decision::Deny(error) =
+            state.check_device(client_id, dev, AccessMode::MANAGE, Some(access_request))
+        {
+            return super::props::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
             );
         }
         if control != 1 {

@@ -1344,7 +1344,7 @@ fn xi_config_completion_readonly_descriptor_yields_bad_access() {
 /// Build an `xSendExtensionEventReq` body (the bytes after the
 /// 4-byte X request header) for a single 32-byte event payload and
 /// a single XEventClass.
-fn xi1_send_extension_event_body(
+pub(super) fn xi1_send_extension_event_body(
     destination: u32,
     deviceid: u8,
     propagate: bool,

@@ -41,28 +41,25 @@ pub(crate) fn encode_reply(
     byte_order: ClientByteOrder,
     sequence: SequenceNumber,
     devices: &[&XiDevice],
+    readable: Option<&[bool]>,
     class_data: XiQueryClassData,
 ) -> io::Result<Vec<u8>> {
     let mut infos = Vec::new();
 
-    for device in devices {
+    for (index, device) in devices.iter().enumerate() {
         let (use_type, attachment, class) = device_descriptor(device)?;
+        let can_read = readable.is_none_or(|decisions| decisions[index]);
         let (classes, num_classes) = match class {
-            DeviceClass::Pointer => build_pointer_classes_for_shape(
-                byte_order,
-                device.class_sourceid,
-                if device.id == super::DEVICEID_MASTER_POINTER {
-                    class_data
-                } else {
-                    XiQueryClassData {
-                        button_state: device.buttons_down,
-                        scroll: device.scroll_axis_values,
-                        ..class_data
-                    }
-                },
-                device.class_shape,
-                true,
-            ),
+            DeviceClass::Pointer => {
+                let class_data = class_data_for_device(device, class_data, can_read);
+                build_pointer_classes_for_shape(
+                    byte_order,
+                    device.class_sourceid,
+                    class_data,
+                    device.class_shape,
+                    true,
+                )
+            }
             DeviceClass::Keyboard => build_key_classes(byte_order, device.class_sourceid),
         };
         write_device_info(
@@ -84,6 +81,26 @@ pub(crate) fn encode_reply(
     reply.extend_from_slice(&[0; 22]);
     reply.extend_from_slice(&infos);
     Ok(reply)
+}
+
+fn class_data_for_device(
+    device: &XiDevice,
+    common: XiQueryClassData,
+    can_read: bool,
+) -> XiQueryClassData {
+    let (button_state, scroll) = if !can_read {
+        (0, [-1, -1])
+    } else if device.id == super::DEVICEID_MASTER_POINTER {
+        (common.button_state, common.scroll)
+    } else {
+        (device.buttons_down, device.scroll_axis_values)
+    };
+    XiQueryClassData {
+        button_state,
+        pointer: if can_read { common.pointer } else { (-1, -1) },
+        scroll,
+        ..common
+    }
 }
 
 fn device_descriptor(device: &XiDevice) -> io::Result<(u16, u16, DeviceClass)> {

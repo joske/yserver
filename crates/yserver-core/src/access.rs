@@ -51,6 +51,18 @@ impl AccessMode {
     pub const RECEIVE: Self = Self(1 << 17);
     pub const INSTALL: Self = Self(1 << 18);
     pub const UNINSTALL: Self = Self(1 << 19);
+    /// Grab a device (plan 1b).
+    pub const GRAB: Self = Self(1 << 20);
+    /// Freeze a device (plan 1b).
+    pub const FREEZE: Self = Self(1 << 21);
+    /// Force a device operation (plan 1b).
+    pub const FORCE: Self = Self(1 << 22);
+    /// Read the device focus.
+    pub const GET_FOCUS: Self = Self(1 << 23);
+    /// Change the device focus.
+    pub const SET_FOCUS: Self = Self(1 << 24);
+    /// Ring the device bell.
+    pub const BELL: Self = Self(1 << 25);
 
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
@@ -340,6 +352,18 @@ pub trait AccessPolicy: Send + Sync {
         _ctx: &AccessContext<'_>,
         _client: ClientId,
         _target: &ResourceTarget,
+        _mode: AccessMode,
+    ) -> Decision {
+        Decision::Allow
+    }
+
+    /// Decide whether a client may perform `mode` on an input device.
+    /// `device` is the effective id selected by the request handler.
+    fn device(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _device: u16,
         _mode: AccessMode,
     ) -> Decision {
         Decision::Allow

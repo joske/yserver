@@ -1,5 +1,5 @@
 use crate::{
-    access::{AccessMode, RequestOpcodes, ResourceKind, ResourceTarget},
+    access::{AccessMode, Decision, RequestOpcodes, ResourceKind, ResourceTarget},
     backend::{Backend, OriginContext},
     core_loop::{
         fanout::{emit_window_event_to_state_with_receive, emit_xi2_focus_event_to_state},
@@ -31,7 +31,7 @@ pub(super) fn handle_xi_warp_pointer(
     origin: Option<OriginContext>,
     client_id: ClientId,
     sequence: SequenceNumber,
-    header: RequestHeader,
+    access_request: RequestOpcodes,
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     // Length is gated to exactly 9 units above, so the body is 32 bytes.
@@ -49,6 +49,16 @@ pub(super) fn handle_xi_warp_pointer(
             41,
         );
     }
+    // Xorg `Xi/xiwarppointer.c:91` asks WRITE on the validated device before
+    // either window lookup or the source-visibility early return.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::WRITE,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     let req = WarpRequest {
         src: ResourceId(u32_at(0)),
         dst: ResourceId(u32_at(4)),
@@ -59,7 +69,6 @@ pub(super) fn handle_xi_warp_pointer(
         dst_x: fp1616_pixels(20),
         dst_y: fp1616_pixels(24),
     };
-    let access_request = RequestOpcodes::for_request(header);
     for window in [req.dst, req.src] {
         if window.0 != 0 && state.resources.window(window).is_none() {
             return xi1_error(
@@ -86,7 +95,7 @@ pub(super) fn handle_xi_warp_pointer(
                 code,
                 value,
                 41,
-                header.opcode,
+                access_request.major,
             );
         }
     }
@@ -104,7 +113,17 @@ pub(super) fn handle_get_input_focus(
     state: &mut ServerState,
     client_id: ClientId,
     sequence: SequenceNumber,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
+    // Xorg `dix/events.c:5049` asks GET_FOCUS on the master keyboard.
+    if let Decision::Deny(error) = state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_KEYBOARD,
+        AccessMode::GET_FOCUS,
+        Some(access_request),
+    ) {
+        return super::emit_device_access_denial(state, client_id, sequence, access_request, error);
+    }
     debug!("client {} #{} GetInputFocus", client_id.0, sequence.0);
     let focus = state.core_focus;
     let Some(client) = state.clients.get_mut(&client_id.0) else {
@@ -163,6 +182,16 @@ pub(super) fn handle_set_input_focus(
             )
         {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 42);
+        }
+        // Xorg `dix/events.c:4971` asks SET_FOCUS after focus/revert validation;
+        // this core denial is a silent success and leaves focus unchanged.
+        if let Decision::Deny(_) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            AccessMode::SET_FOCUS,
+            Some(RequestOpcodes::for_request(header)),
+        ) {
+            return Ok(RequestOutcome::Handled);
         }
         let time = body
             .get(4..8)
@@ -458,7 +487,26 @@ pub(super) fn handle_query_pointer(
     {
         return emit_x11_error(state, client_id, sequence, code, bad_value, 38);
     }
-    let pointer = backend.query_pointer(origin).ok().filter(|p| p.same_screen);
+    // Xorg `dix/events.c:5422` asks READ on the master pointer before it
+    // reads the position. BadAccess keeps the root and same-screen fields.
+    let pointer = match state.check_device(
+        client_id,
+        crate::xinput::DEVICEID_MASTER_POINTER,
+        AccessMode::READ,
+        Some(access_request),
+    ) {
+        Decision::Allow => backend.query_pointer(origin).ok().filter(|p| p.same_screen),
+        Decision::Deny(error) if error.code == x11::error::BAD_ACCESS => None,
+        Decision::Deny(error) => {
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
+    };
     let reply_data = if let Some(pointer) = pointer {
         // The KMS backend's PointerPosition carries cursor coordinates
         // in root-absolute screen space (win_x/win_y are misnamed
@@ -530,6 +578,23 @@ pub(super) fn handle_warp_pointer(
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     if body.len() >= 20 {
+        // Xorg `dix/events.c:3714` asks WRITE inside its attached-device
+        // loop, before window lookups and the source-visibility return.
+        // Yserver applies its one-effective-device rule once to master 2.
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            AccessMode::WRITE,
+            Some(access_request),
+        ) {
+            return super::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
         let rd16 = |o: usize| i16::from_le_bytes([body[o], body[o + 1]]);
         let rdu16 = |o: usize| u16::from_le_bytes([body[o], body[o + 1]]);
         let req = WarpRequest {

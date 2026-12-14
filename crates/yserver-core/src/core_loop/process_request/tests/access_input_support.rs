@@ -1913,6 +1913,7 @@ mod batch_naming {
             peer: None,
             admission: None,
             target: None,
+            device: None,
             property: None,
             mode: None,
             send: None,

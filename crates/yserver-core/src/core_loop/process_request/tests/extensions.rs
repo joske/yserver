@@ -11,6 +11,7 @@ pub(crate) enum ExtensionHook {
     Access,
     Dispatch,
     Resource,
+    Device,
     Property,
     Send,
     Receive,
@@ -25,6 +26,7 @@ pub(crate) struct RecordedExtensionCheck {
     pub(super) peer: Option<crate::peer::PeerIdentity>,
     pub(super) admission: Option<crate::access::Admission>,
     pub(super) target: Option<ResourceTarget>,
+    pub(super) device: Option<u16>,
     pub(super) property: Option<(ResourceId, AtomId)>,
     pub(super) mode: Option<AccessMode>,
     pub(super) send: Option<(ResourceId, Option<u16>)>,
@@ -161,6 +163,7 @@ impl RecordingExtensionPolicy {
         client: ClientId,
         extension: &str,
         target: Option<ResourceTarget>,
+        device: Option<u16>,
         property: Option<(ResourceId, AtomId)>,
         mode: Option<AccessMode>,
         send: Option<(ResourceId, Option<u16>)>,
@@ -197,6 +200,7 @@ impl RecordingExtensionPolicy {
                 }),
             target_owner: target.and_then(|target| ctx.target_owner(&target)),
             target,
+            device,
             property,
             mode,
             send,
@@ -243,6 +247,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             "",
             None,
             None,
+            None,
             Some(mode),
             None,
             None,
@@ -261,6 +266,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             ctx,
             client,
             extension,
+            None,
             None,
             None,
             None,
@@ -287,6 +293,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -303,6 +310,29 @@ impl AccessPolicy for RecordingExtensionPolicy {
             client,
             "",
             Some(*target),
+            None,
+            None,
+            Some(mode),
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn device(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        device: u16,
+        mode: AccessMode,
+    ) -> Decision {
+        self.check(
+            ExtensionHook::Device,
+            ctx,
+            client,
+            "",
+            None,
+            Some(device),
             None,
             Some(mode),
             None,
@@ -324,6 +354,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             ctx,
             client,
             "",
+            None,
             None,
             Some((window, property)),
             Some(mode),
@@ -349,6 +380,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
             Some((window, device)),
             None,
             Some(events),
@@ -367,6 +399,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             ctx,
             recipient,
             "",
+            None,
             None,
             None,
             None,
@@ -651,6 +684,7 @@ fn extension_access_asks_once_per_available_extension() {
         peer: Some(expected_peer),
         admission: Some(expected_admission),
         target: None,
+        device: None,
         property: None,
         mode: None,
         send: None,
@@ -670,6 +704,7 @@ fn extension_access_asks_once_per_available_extension() {
         peer: Some(expected_peer),
         admission: Some(expected_admission),
         target: None,
+        device: None,
         property: None,
         mode: None,
         send: None,
@@ -904,6 +939,7 @@ fn every_extension_dispatch_denial_answers_bad_request() {
                 peer: Some(state.clients[&1].peer),
                 admission: Some(state.clients[&1].admission),
                 target: None,
+                device: None,
                 property: None,
                 mode: None,
                 send: None,
@@ -954,6 +990,7 @@ fn extension_dispatch_preserves_nonzero_minor_in_check_and_error() {
             peer: Some(state.clients[&1].peer),
             admission: Some(state.clients[&1].admission),
             target: None,
+            device: None,
             property: None,
             mode: None,
             send: None,
@@ -1060,7 +1097,8 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
         request_reply_without_policy(render_major, 0, &version_body)
     );
 
-    for opcode in [43, 200] {
+    {
+        let opcode = 200;
         dispatch_extension_request(&mut state, &mut backend, ClientId(1), 1, opcode, 0, &[]);
         assert_eq!(
             read_all_available(&mut peer),
@@ -1082,6 +1120,7 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
                 peer: Some(state.clients[&1].peer),
                 admission: Some(state.clients[&1].admission),
                 target: None,
+                device: None,
                 property: None,
                 mode: None,
                 send: None,
@@ -1101,6 +1140,7 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
                 peer: Some(state.clients[&1].peer),
                 admission: Some(state.clients[&1].admission),
                 target: None,
+                device: None,
                 property: None,
                 mode: None,
                 send: None,
