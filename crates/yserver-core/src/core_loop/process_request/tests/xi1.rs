@@ -503,6 +503,35 @@ fn xi1_set_device_valuators_xtest_pointer_is_bad_match() {
 }
 
 #[test]
+fn xi1_change_device_control_xtest_device_is_bad_match() {
+    // Kills: let ChangeDeviceControl reach the control switch for an XTest
+    // device. Xorg answers BadMatch first for any control (Xi/chgdctl.c:126).
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    for (control, device) in [(4u8, 4u8), (4, 5), (1, 4)] {
+        let mut body = vec![control, 0, device, 0, control, 0, 8, 0];
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        let wire = dispatch_xi_request_wire(&mut state, &mut peer, 1, 35, &body);
+        assert_eq!(wire[0], 0, "X error for control {control} device {device}");
+        assert_eq!(wire[1], x11::error::BAD_MATCH);
+    }
+}
+
+#[test]
+fn xi1_change_device_control_retired_controls_are_bad_match() {
+    // Kills: answer BadValue for AbsCalib, Core and AbsArea; Xorg retired
+    // them as BadMatch (Xi/chgdctl.c:182-192).
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    for control in [2u8, 3, 5] {
+        let body = vec![control, 0, 2, 0, control, 0, 8, 0, 0, 0, 0, 0];
+        let wire = dispatch_xi_request_wire(&mut state, &mut peer, 1, 35, &body);
+        assert_eq!(wire[0], 0, "X error for control {control}");
+        assert_eq!(wire[1], x11::error::BAD_MATCH);
+    }
+}
+
+#[test]
 fn xi1_shape_sweep_change_pointer_device_matches_xorg_bad_device() {
     // Kills: keep axis-based ChangePointerDevice handling. Xorg's
     // ProcXChangePointerDevice returns BadDevice unconditionally after

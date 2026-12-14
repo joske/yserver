@@ -1512,6 +1512,15 @@ pub(super) fn handle_xi1_change_device_control(
                 error,
             );
         }
+        // XTest devices take no control; AbsCalib, Core and AbsArea are
+        // retired (Xorg `Xi/chgdctl.c:126-129,182-192`).
+        let xtest = matches!(
+            dev,
+            crate::xinput::DEVICEID_XTEST_POINTER | crate::xinput::DEVICEID_XTEST_KEYBOARD
+        );
+        if xtest || matches!(control, 2 | 3 | 5) {
+            return xi1_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, minor);
+        }
         if control != 1 {
             return xi1_error(
                 state,
