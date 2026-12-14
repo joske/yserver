@@ -4743,16 +4743,13 @@ fn pointer_event_fanout_inner(
         };
         let seq = SequenceNumber(target.last_sequence.load(Ordering::Relaxed));
         let mut buf = Vec::with_capacity(68);
-        let (val_x, val_y) = state
-            .lock()
-            .ok()
-            .map_or((event.raw_dx, event.raw_dy), |state| {
-                let transform =
-                    crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin);
-                let (tx, ty) = transform.relative(f64::from(event.raw_dx), f64::from(event.raw_dy));
-                #[allow(clippy::cast_possible_truncation)]
-                (tx as i32, ty as i32)
-            });
+        let (val_x, val_y) = state.lock().ok().map_or(
+            (f64::from(event.raw_dx), f64::from(event.raw_dy)),
+            |state| {
+                crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin)
+                    .relative(f64::from(event.raw_dx), f64::from(event.raw_dy))
+            },
+        );
         x11::encode_xi2_raw_event(
             &mut buf,
             target.byte_order,

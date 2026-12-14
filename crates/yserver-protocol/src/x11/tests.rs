@@ -1374,8 +1374,8 @@ fn xi2_raw_button_event_matches_xorg_empty_valuator_payload() {
         0x5436,
         1,
         4,
-        1483,
-        449,
+        1483.0,
+        449.0,
         1483,
         449,
     );
@@ -1388,6 +1388,32 @@ fn xi2_raw_button_event_matches_xorg_empty_valuator_payload() {
     assert_eq!(u16::from_le_bytes(event[22..24].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(event[32..36].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(event[36..40].try_into().unwrap()), 0);
+}
+
+/// FP3232 as Xorg's `double_to_fp3232`: floor integral, fraction * 2^32.
+#[test]
+fn xi2_raw_motion_axisvalues_keep_the_fraction() {
+    let mut event = Vec::new();
+    encode_xi2_raw_event(
+        &mut event,
+        ClientByteOrder::LittleEndian,
+        SequenceNumber(7),
+        137,
+        17,
+        2,
+        0,
+        0,
+        6,
+        0.5,
+        -0.5,
+        1,
+        -1,
+    );
+    let word = |i: usize| u32::from_le_bytes(event[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!(
+        (10..18).map(word).collect::<Vec<_>>(),
+        [0, 0x8000_0000, u32::MAX, 0x8000_0000, 1, 0, u32::MAX, 0]
+    );
 }
 
 #[test]
@@ -1403,8 +1429,8 @@ fn xi2_raw_motion_event_carries_xy_valuators() {
         0x5436,
         0,
         4,
-        1483,
-        449,
+        1483.0,
+        449.0,
         1483,
         449,
     );

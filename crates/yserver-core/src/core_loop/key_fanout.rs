@@ -1538,8 +1538,8 @@ fn raw_key_encoder(
             event.time,
             u32::from(event.keycode),
             sourceid,
-            0,
-            0,
+            0.0,
+            0.0,
             0,
             0,
         );

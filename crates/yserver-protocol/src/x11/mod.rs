@@ -2324,6 +2324,17 @@ pub fn encode_xi2_motion_with_scroll(
     debug_assert_eq!(out.len() - start, 144);
 }
 
+/// Xorg's `double_to_fp3232` (`dix/inpututils.c:1050`): floor integral,
+/// fraction scaled by 2^32.
+fn fp3232(v: f64) -> (i32, u32) {
+    let integral_f = v.floor();
+    #[allow(clippy::cast_possible_truncation)]
+    let integral = integral_f as i32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frac = ((v - integral_f) * 4_294_967_296.0_f64) as u32;
+    (integral, frac)
+}
+
 /// Encode an XInput2 raw device event (XI_RawKeyPress / XI_RawKeyRelease /
 /// XI_RawButtonPress / XI_RawButtonRelease / XI_RawMotion / XI_RawTouch*).
 /// Motion and touch events include X and Y valuators stored as FP3232
@@ -2346,8 +2357,8 @@ pub fn encode_xi2_raw_event(
     time: u32,
     detail: u32,
     sourceid: u16,
-    val_x: i32,
-    val_y: i32,
+    val_x: f64,
+    val_y: f64,
     raw_x: i32,
     raw_y: i32,
 ) {
@@ -2377,13 +2388,13 @@ pub fn encode_xi2_raw_event(
     write_u32(byte_order, out, 0); // Xorg-width second mask word
 
     if carries_valuators {
-        // axisvalues — FP3232, integer part (i32) + fractional part
-        // (u32 = 0). Post-transform values like Xorg's
-        // `raw->valuators.data`.
-        write_u32(byte_order, out, val_x as u32);
-        write_u32(byte_order, out, 0); // X fractional
-        write_u32(byte_order, out, val_y as u32);
-        write_u32(byte_order, out, 0); // Y fractional
+        // axisvalues: post-transform `raw->valuators.data`, FP3232 with the
+        // fraction kept (Xorg `eventToRawEvent`, `dix/eventconvert.c:808`).
+        for v in [val_x, val_y] {
+            let (integral, frac) = fp3232(v);
+            write_u32(byte_order, out, integral as u32);
+            write_u32(byte_order, out, frac);
+        }
 
         // axisvalues_raw — the untouched device values.
         write_u32(byte_order, out, raw_x as u32);
@@ -2418,15 +2429,6 @@ pub fn write_xi_barrier_event(
 ) -> io::Result<()> {
     fn fp1616(v: i32) -> i32 {
         v << 16
-    }
-
-    fn fp3232(v: f64) -> (i32, u32) {
-        let integral_f = v.floor();
-        #[allow(clippy::cast_possible_truncation)]
-        let integral = integral_f as i32;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let frac = ((v - integral_f) * 4_294_967_296.0_f64) as u32;
-        (integral, frac)
     }
 
     let mut buf = Vec::with_capacity(68);

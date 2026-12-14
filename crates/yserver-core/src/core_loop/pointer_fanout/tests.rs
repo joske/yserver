@@ -2431,6 +2431,56 @@ fn xi2_raw_motion_uses_master_device_and_slave_source_ids() {
     );
 }
 
+/// Xorg writes the transformed raw valuators with `double_to_fp3232`
+/// (`dix/eventconvert.c:808`): a 0.5 CTM on a 1-unit motion is 0.5, raw 1.
+#[test]
+fn xi2_raw_motion_carries_fractional_transformed_value() {
+    let mut state = ServerState::new();
+    let mut backend = crate::backend::recording::RecordingBackend::new();
+    let mut peer = install_client(&mut state, 1);
+    let facet = pointer_source(&mut state, 101, true);
+    state.xi_devices.device_mut(facet).expect("facet").transform = crate::xinput::DeviceTransform {
+        m: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    };
+    state
+        .clients
+        .get_mut(&1)
+        .expect("client")
+        .xi2_masks
+        .insert((ROOT_WINDOW, XI2_MASTER_POINTER_DEVICE_ID), 1 << 17);
+    let mut event = motion_event();
+    event.origin = crate::core_loop::InputOrigin::Physical(crate::xinput::InputSourceId(101));
+    event.raw_dx = 1;
+    event.raw_dy = 1;
+    let _ = pointer_event_fanout_to_state(
+        &mut state,
+        &mut backend,
+        &HostXidMap::new(),
+        event,
+        true,
+        false,
+    );
+    let bytes = read_all_available(&mut peer);
+    let raw = bytes
+        .chunks(4)
+        .collect::<Vec<_>>()
+        .chunks(18)
+        .find(|ev| ev[0][0] == 35 && u16::from_le_bytes([ev[2][0], ev[2][1]]) == 17)
+        .map(|ev| {
+            ev.iter()
+                .map(|w| u32::from_le_bytes((*w).try_into().unwrap()))
+                .collect::<Vec<_>>()
+        })
+        .expect("one RawMotion");
+    // Words 10..14: axisvalues x, y; 14..18: axisvalues_raw x, y.
+    assert_eq!(
+        &raw[10..14],
+        &[0, 0x8000_0000, 0, 0x8000_0000],
+        "axisvalues 0.5"
+    );
+    assert_eq!(&raw[14..18], &[1, 0, 1, 0], "axisvalues_raw 1");
+}
+
 #[test]
 fn xi2_raw_buttons_use_both_device_forms_per_selection() {
     let mut state = ServerState::new();

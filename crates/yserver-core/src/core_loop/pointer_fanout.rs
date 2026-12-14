@@ -2593,11 +2593,8 @@ fn pointer_event_fanout_to_state_inner(
         // `raw->valuators.data`); `axisvalues_raw` keeps the untouched
         // device values. The transform is the generating device's — the
         // same resolution the cursor-integration path used.
-        let transform = transform_for_origin(state, event.origin);
-        let (val_x, val_y) = {
-            let (tx, ty) = transform.relative(f64::from(event.raw_dx), f64::from(event.raw_dy));
-            (tx as i32, ty as i32)
-        };
+        let (val_x, val_y) = transform_for_origin(state, event.origin)
+            .relative(f64::from(event.raw_dx), f64::from(event.raw_dy));
         // mieq processes the attached slave first, then copies ET_Raw* to its
         // master by rewriting deviceid and retaining sourceid. Keep that
         // order for clients selecting both forms. Master-only origins have
