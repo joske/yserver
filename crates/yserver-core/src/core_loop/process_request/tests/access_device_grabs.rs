@@ -259,7 +259,9 @@ fn xi2_passive_body(
     body
 }
 fn p_button(_f: &mut NotifyFixture) -> Vec<u8> {
-    xi2_passive_body(4, 0, 1, 0, 1, &[0])
+    let mut body = xi2_passive_body(4, 0, 1, 0, 1, &[0]);
+    body[8..12].copy_from_slice(&CURSOR.0.to_le_bytes());
+    body
 }
 fn p_wildcard(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(1, 0, 0, 1, 1, &[0])
@@ -280,7 +282,7 @@ fn seed_passive_grab(f: &mut NotifyFixture, body: Vec<u8>) {
 fn seed_passive(f: &mut NotifyFixture, device: u16) {
     let body = match device {
         2 => xi2_passive_body(1, 0, 1, 1, 1, &[0]),
-        3 => xi2_passive_body(3, 1, 1, 0, 24, &[2]),
+        3 => xi2_passive_body(3, 1, 1, 1, 24, &[2]),
         _ => xi2_passive_body(4, 0, 1, 1, 1, &[0]),
     };
     seed_passive_grab(f, body);
@@ -368,10 +370,35 @@ fn cursor_use_precedes_grab(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOu
     );
     access_device::expected_device_denial(_row, runs)
 }
+fn passive_ungrab_device_precedes_window(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    use super::extensions::ExtensionHook::{Device, Resource};
+    let calls = &runs[1].calls;
+    let device = calls
+        .iter()
+        .position(|call| {
+            call.hook == Device && call.device == Some(4) && call.mode == Some(AccessMode::GRAB)
+        })
+        .expect("passive ungrab GRAB check in allow-all trace");
+    let window = calls
+        .iter()
+        .position(|call| {
+            call.hook == Resource
+                && call.mode == Some(AccessMode::SET_ATTR)
+                && call.target.is_some_and(|target| {
+                    target.id == ROOT_WINDOW && target.kind == crate::access::ResourceKind::Window
+                })
+        })
+        .expect("window SET_ATTR check in allow-all trace");
+    assert!(
+        device < window,
+        "Mutation: move passive ungrab GRAB below window SET_ATTR"
+    );
+    access_device::expected_device_denial(row, runs)
+}
 
 #[test]
 fn xi2_grabs_use_effective_modes_and_devices() {
-    // Mutations: count a slave's paired mode; FORCE a keyboard; use the button paired mode.
+    // Mutations: count a slave's paired mode; FORCE a keyboard or a passive button with a cursor; use the button paired mode.
     let grab = AccessMode::GRAB;
     let freeze = grab | AccessMode::FREEZE;
     let cursor_force = freeze | AccessMode::FORCE;
@@ -379,7 +406,7 @@ fn xi2_grabs_use_effective_modes_and_devices() {
         xir!("G2 sync cursor", 51, seed_cursor, g_master, 2, cursor_force),
         xir!("G4 slave sync", 51, g_slave, 4, grab),
         xir!("G3 keyboard", 51, seed_cursor, g_keyboard, 3, freeze),
-        xir!("P4 button", 54, p_button, 4, grab),
+        xir!("P4 button", 54, seed_cursor, p_button, 4, grab),
     ]);
 }
 
@@ -413,7 +440,7 @@ fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
 
 #[test]
 fn xi2_passive_key_checks_once_before_removing_any_modifier() {
-    // Mutations: ignore a key's paired mode, check once per modifier, or check after the first retain.
+    // Mutations: ignore paired mode, check per modifier, or move GRAB after the first retain, replacing the async seed.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     access_device::device_rows(&[xir!("P3 3 mods", 54, seed_passive, p_many, 3, freeze)]);
 }
@@ -422,10 +449,12 @@ fn xi2_passive_key_checks_once_before_removing_any_modifier() {
 fn xi2_ungrab_and_allow_are_denied_before_their_effects() {
     // Mutations: check XIUngrabDevice after release, XIAllowEvents after thaw, or passive ungrab after removal.
     let attr = AccessMode::GET_ATTR;
+    let mut passive_ungrab = xir!("P4 denied", 55, seed_passive, p_ungrab, 4, AccessMode::GRAB);
+    passive_ungrab.expected_denial = Some(passive_ungrab_device_precedes_window);
     access_device::device_rows(&[
         xir!("U2 denied", 52, seed_owned, xi_thaw_body, 2, attr),
         xir!("A2 denied", 53, seed_sync, xi_thaw_body, 2, attr),
-        xir!("P4 denied", 55, seed_passive, p_ungrab, 4, AccessMode::GRAB),
+        passive_ungrab,
     ]);
 }
 
@@ -979,16 +1008,10 @@ fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> Devi
         [Device, Resource, Device],
         "denied release must stop after the second device check"
     );
-    let resource = calls.iter().position(|call| call.hook == Resource).unwrap();
     assert_eq!(
-        (
-            calls[resource - 1].hook,
-            calls[resource].hook,
-            calls[resource + 1].hook,
-            calls[resource].target.as_ref().map(|target| target.id.0),
-        ),
-        (Device, Resource, Device, Some(BARRIER_ONE)),
-        "Mutation: preflight, check after write/resource lookup, or deduplicate/skip an alias"
+        calls[1].target.as_ref().map(|target| target.id.0),
+        Some(BARRIER_ONE),
+        "middle resource hook targets BARRIER_ONE"
     );
     expected
 }

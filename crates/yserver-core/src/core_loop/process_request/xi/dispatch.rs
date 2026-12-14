@@ -25,7 +25,9 @@ mod focus;
 mod grabs;
 mod props;
 
-pub(in crate::core_loop::process_request) use grabs::deactivate_xi2_device_grab;
+pub(in crate::core_loop::process_request) use grabs::{
+    check_device_access, deactivate_xi2_device_grab,
+};
 
 use crate::{
     access::RequestOpcodes,
