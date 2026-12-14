@@ -6,7 +6,8 @@ use crate::{
         key_fanout::replay_frozen_key_to_focus,
         pointer_fanout::{PointerReplay, replay_frozen_pointer_event_to_state},
         process_request::{
-            RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_x11_error_with_minor,
+            RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_device_access_denial,
+            emit_x11_error_with_minor,
             grabs::{
                 apply_allow_events, apply_xi2_allow_events_for_master_paired,
                 apply_xi2_allow_events_for_slave, deactivate_core_pointer_grab,
@@ -1259,6 +1260,49 @@ pub(super) fn handle_xi_passive_ungrab_device(
     return Ok(RequestOutcome::Handled);
 }
 
+fn xi1_check_class_use_once(
+    state: &mut ServerState,
+    request: (ClientId, SequenceNumber, RequestOpcodes),
+    device_id: u16,
+    class: u32,
+    checked: &mut bool,
+) -> io::Result<Option<RequestOutcome>> {
+    if !state.policies_installed()
+        || *checked
+        || xi1_event_class_device(class) != device_id
+        || xi1_class_mask(class) == 0
+    {
+        return Ok(None);
+    }
+    *checked = true;
+    let (client_id, sequence, access_request) = request;
+    let crate::access::Decision::Deny(error) =
+        state.check_device(client_id, device_id, AccessMode::USE, Some(access_request))
+    else {
+        return Ok(None);
+    };
+    emit_device_access_denial(state, client_id, sequence, access_request, error).map(Some)
+}
+
+fn xi1_check_passive_grab_access(
+    state: &mut ServerState,
+    request: (ClientId, SequenceNumber, RequestOpcodes),
+    device_id: u16,
+    this_mode: u8,
+    other_mode: u8,
+) -> io::Result<Option<RequestOutcome>> {
+    let (client_id, sequence, access_request) = request;
+    let crate::access::Decision::Deny(error) = state.check_device(
+        client_id,
+        device_id,
+        grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        Some(access_request),
+    ) else {
+        return Ok(None);
+    };
+    emit_device_access_denial(state, client_id, sequence, access_request, error).map(Some)
+}
+
 // GrabDevice: { grabWindow, time, event_count, this_device_mode,
 // other_devices_mode, ownerEvents, deviceid } + classes. Classes
 // must name the grabbed device (XTS XGrabDevice-4/-13).
@@ -1276,6 +1320,7 @@ pub(super) fn handle_xi1_grab_device(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let dev = u16::from(body[13]);
         if !xi1_device_valid(&state.xi_devices, dev) {
             return xi1_error(
@@ -1353,19 +1398,10 @@ pub(super) fn handle_xi1_grab_device(
                     minor,
                 );
             }
-            if state.policies_installed() && !device_use_checked && xi1_class_mask(class) != 0 {
-                device_use_checked = true;
-                if let crate::access::Decision::Deny(error) =
-                    state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
-                {
-                    return crate::core_loop::process_request::emit_device_access_denial(
-                        state,
-                        client_id,
-                        sequence,
-                        access_request,
-                        error,
-                    );
-                }
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
+            {
+                return Ok(outcome);
             }
         }
         crate::core_loop::process_request::return_on_access_denial!(
@@ -1547,6 +1583,7 @@ pub(super) fn handle_xi1_grab_device_key(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let mods = u16::from_le_bytes([body[6], body[7]]);
         let mod_dev = u16::from(body[8]);
         let dev = u16::from(body[9]);
@@ -1640,23 +1677,10 @@ pub(super) fn handle_xi1_grab_device_key(
                     minor,
                 );
             }
-            if state.policies_installed()
-                && !device_use_checked
-                && xi1_event_class_device(class) == dev
-                && xi1_class_mask(class) != 0
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
             {
-                device_use_checked = true;
-                if let crate::access::Decision::Deny(error) =
-                    state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
-                {
-                    return crate::core_loop::process_request::emit_device_access_denial(
-                        state,
-                        client_id,
-                        sequence,
-                        access_request,
-                        error,
-                    );
-                }
+                return Ok(outcome);
             }
         }
         crate::core_loop::process_request::return_on_access_denial!(
@@ -1687,19 +1711,10 @@ pub(super) fn handle_xi1_grab_device_key(
         }
         // Xorg checks after foreign conflicts and before replacing this
         // client's passive grab (dix/grabs.c:540-547).
-        if let crate::access::Decision::Deny(error) = state.check_device(
-            client_id,
-            dev,
-            grab_access_mode(this_mode == 0 || other_mode == 0, false),
-            Some(access_request),
-        ) {
-            return crate::core_loop::process_request::emit_device_access_denial(
-                state,
-                client_id,
-                sequence,
-                access_request,
-                error,
-            );
+        if let Some(outcome) =
+            xi1_check_passive_grab_access(state, request, dev, this_mode, other_mode)?
+        {
+            return Ok(outcome);
         }
         state.xi1_passive_grabs.retain(|g| {
             !(g.is_key
@@ -1861,6 +1876,7 @@ pub(super) fn handle_xi1_grab_device_button(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let dev = u16::from(body[4]);
         let mod_dev = u16::from(body[5]);
         let mods = u16::from_le_bytes([body[8], body[9]]);
@@ -1949,23 +1965,10 @@ pub(super) fn handle_xi1_grab_device_button(
                     minor,
                 );
             }
-            if state.policies_installed()
-                && !device_use_checked
-                && xi1_event_class_device(class) == dev
-                && xi1_class_mask(class) != 0
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
             {
-                device_use_checked = true;
-                if let crate::access::Decision::Deny(error) =
-                    state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
-                {
-                    return crate::core_loop::process_request::emit_device_access_denial(
-                        state,
-                        client_id,
-                        sequence,
-                        access_request,
-                        error,
-                    );
-                }
+                return Ok(outcome);
             }
         }
         crate::core_loop::process_request::return_on_access_denial!(
@@ -1994,19 +1997,10 @@ pub(super) fn handle_xi1_grab_device_button(
         }
         // Xorg checks after foreign conflicts and before replacing this
         // client's passive grab (dix/grabs.c:540-547).
-        if let crate::access::Decision::Deny(error) = state.check_device(
-            client_id,
-            dev,
-            grab_access_mode(this_mode == 0 || other_mode == 0, false),
-            Some(access_request),
-        ) {
-            return crate::core_loop::process_request::emit_device_access_denial(
-                state,
-                client_id,
-                sequence,
-                access_request,
-                error,
-            );
+        if let Some(outcome) =
+            xi1_check_passive_grab_access(state, request, dev, this_mode, other_mode)?
+        {
+            return Ok(outcome);
         }
         state.xi1_passive_grabs.retain(|g| {
             !(!g.is_key
