@@ -75,7 +75,7 @@ pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
     before_effects: String,
-    calls: Vec<RecordedExtensionCheck>,
+    pub(super) calls: Vec<RecordedExtensionCheck>,
     floating_keyboard_syncs: usize,
 }
 fn expected_call(device: u16, mode: AccessMode, opcodes: RequestOpcodes) -> DeviceCall {

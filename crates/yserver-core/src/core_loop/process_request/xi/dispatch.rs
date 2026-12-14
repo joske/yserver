@@ -229,8 +229,16 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             byte_order,
             access_request,
         ),
-        52 => handle_xi_ungrab_device(state, backend, origin, client_id, sequence, body),
-        53 => handle_xi_allow_events(state, backend, client_id, sequence, body),
+        52 => handle_xi_ungrab_device(
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            body,
+            access_request,
+        ),
+        53 => handle_xi_allow_events(state, backend, client_id, sequence, body, access_request),
         54 => handle_xi_passive_grab_device(
             state,
             client_id,

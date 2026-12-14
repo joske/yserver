@@ -91,12 +91,14 @@ pub(super) fn xi1_pointer_class_for(device: u16, offset: u8) -> u32 {
     (u32::from(device) << 8) | u32::from(crate::server::XI_FIRST_EVENT + offset)
 }
 
+type SentRequest = (u32, u8, u8, Option<u16>);
+
 thread_local! {
     /// Requests sent by the test helper since the runner's previous step.
-    static SENT_REQUESTS: RefCell<Vec<(u32, u8, u8)>> = const { RefCell::new(Vec::new()) };
+    static SENT_REQUESTS: RefCell<Vec<SentRequest>> = const { RefCell::new(Vec::new()) };
 }
 
-fn take_sent_requests() -> Vec<(u32, u8, u8)> {
+fn take_sent_requests() -> Vec<SentRequest> {
     SENT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()))
 }
 
@@ -294,7 +296,13 @@ pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, 
         data,
         length_units: u32::try_from((4 + body.len()) / 4).expect("request length"),
     };
-    SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode, data)));
+    let device = (opcode == XI2_MAJOR_OPCODE && data == 53)
+        .then(|| {
+            body.get(4..6)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        })
+        .flatten();
+    SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode, data, device)));
     let outcome = f
         .request(ClientId(client), SequenceNumber(sequence), header, body)
         .expect("request through process_request");
@@ -1056,7 +1064,7 @@ pub(super) struct PointerGrab {
 
 struct StepRun {
     events: Vec<Drive>,
-    request: Option<(u32, u8, u8)>,
+    request: Option<SentRequest>,
     hooks: Vec<RecordedExtensionCheck>,
     replies: Vec<(u32, u8)>,
     grab: Vec<Grab>,
@@ -1587,32 +1595,48 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
             Step::Event(_) => None,
             Step::Checkpoint(..) => None,
             Step::Request(..) => {
-                let (client, major, data) = step_run.request.unwrap_or_else(|| {
+                let (client, major, data, request_device) = step_run.request.unwrap_or_else(|| {
                     panic!("{name} [{mode}]: request step {step_index} did not record its request")
                 });
-                (major >= 128).then_some((client, RequestOpcodes { major, minor: data }))
+                (major >= 128).then_some((
+                    client,
+                    RequestOpcodes { major, minor: data },
+                    request_device,
+                ))
             }
         };
+        let expected_device = expected_dispatch.and_then(|(_, opcode, request_device)| {
+            (opcode.major == XI2_MAJOR_OPCODE && opcode.minor == 53).then(|| {
+                request_device.unwrap_or_else(|| {
+                    panic!("{name} [{mode}]: XIAllowEvents step {step_index} has no device id")
+                })
+            })
+        });
+        let expected_hooks =
+            usize::from(expected_dispatch.is_some()) + usize::from(expected_device.is_some());
         assert_eq!(
             actual.len(),
-            usize::from(expected_dispatch.is_some()),
+            expected_hooks,
             "{name} [{mode}]: step {step_index} non-Receive hooks"
         );
-        if let Some((client, opcode)) = expected_dispatch {
+        if let Some((client, opcode, _)) = expected_dispatch {
             let hook = actual[0];
-            assert_eq!(
-                hook.hook,
-                ExtensionHook::Dispatch,
-                "{name} [{mode}]: step {step_index} hook"
+            assert!(
+                hook.hook == ExtensionHook::Dispatch
+                    && hook.client.0 == client
+                    && hook.request == Some(opcode),
+                "{name} [{mode}]: step {step_index} dispatch hook: {hook:?}"
             );
-            assert_eq!(
-                hook.client.0, client,
-                "{name} [{mode}]: step {step_index} requester"
-            );
-            assert_eq!(
-                hook.request,
-                Some(opcode),
-                "{name} [{mode}]: step {step_index} dispatch opcode pair"
+        }
+        if let (Some((client, opcode, _)), Some(device)) = (expected_dispatch, expected_device) {
+            let hook = actual[1];
+            assert!(
+                hook.hook == ExtensionHook::Device
+                    && hook.client.0 == client
+                    && hook.request == Some(opcode)
+                    && hook.device == Some(device)
+                    && hook.mode == Some(crate::access::AccessMode::GET_ATTR),
+                "{name} [{mode}]: step {step_index} device hook: {hook:?}"
             );
         }
     }
@@ -2033,7 +2057,7 @@ mod batch_naming {
             clients: Vec::new(),
             steps: vec![StepRun {
                 events: vec![PRESS_DRIVE, PRESS_DRIVE],
-                request: Some((A, 35, 0)),
+                request: Some((A, 35, 0, None)),
                 hooks: vec![receive_check(4), receive_check(4)],
                 replies: Vec::new(),
                 grab: Vec::new(),
