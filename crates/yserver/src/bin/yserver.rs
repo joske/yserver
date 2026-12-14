@@ -15,6 +15,9 @@ fn main() -> ExitCode {
     {
         match std::fs::File::create(&path) {
             Ok(file) => {
+                // The logger keeps `file` open for the life of the process.
+                #[cfg(unix)]
+                yserver::fatal_signal::set_log_fd(std::os::fd::AsRawFd::as_raw_fd(&file));
                 logger.target(env_logger::Target::Pipe(Box::new(file)));
             }
             Err(err) => {
@@ -24,6 +27,8 @@ fn main() -> ExitCode {
         }
     }
     logger.init();
+    #[cfg(unix)]
+    yserver::fatal_signal::install();
     #[cfg(target_os = "macos")]
     startup.log();
 

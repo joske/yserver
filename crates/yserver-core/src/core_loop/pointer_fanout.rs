@@ -20,7 +20,7 @@ mod tests;
 mod buttons;
 mod owner_events;
 mod xi1;
-use buttons::{master_button_transition, pointer_button_transition};
+use buttons::{master_button_transition, pointer_button_transition, xtest_pointer_holds};
 pub(in crate::core_loop) use owner_events::xtest_wire_valuators;
 use owner_events::{
     OwnerEventsRoute, OwnerProtocol, Xi1SelectionFilter, grab_for_form, owner_events_route,
@@ -278,8 +278,33 @@ pub fn pointer_event_fanout_to_state(
     handle_grabs: bool,
     is_replay: bool,
 ) -> Vec<ClientId> {
-    let mut info = ImplicitGrabFanoutInfo::default();
-    let dropped = pointer_event_fanout_to_state_inner(
+    fanout_pointer_event(
+        state,
+        backend,
+        xid_map,
+        event,
+        handle_grabs,
+        is_replay,
+        false,
+    )
+}
+
+/// `generated`: an event the server posts itself, live even while a thawed
+/// queue is replayed (Xorg processes it through the normal master path).
+fn fanout_pointer_event(
+    state: &mut ServerState,
+    backend: &mut dyn crate::backend::Backend,
+    xid_map: &HostXidMap,
+    event: HostPointerEvent,
+    handle_grabs: bool,
+    is_replay: bool,
+    generated: bool,
+) -> Vec<ClientId> {
+    let mut info = ImplicitGrabFanoutInfo {
+        generated,
+        ..ImplicitGrabFanoutInfo::default()
+    };
+    let mut dropped = pointer_event_fanout_to_state_inner(
         state,
         backend,
         xid_map,
@@ -297,7 +322,37 @@ pub fn pointer_event_fanout_to_state(
     if !info.queued {
         release_passive_grab_on_button_release(state, event.kind, event.origin);
     }
+    release_xtest_hold(state, backend, xid_map, event, &info, &mut dropped);
     dropped
+}
+
+/// Post the XTEST release a physical release asked for, as Xorg's
+/// `XkbFakeDeviceButton` → `InjectPointerKeyEvents` does (xkb/xkbActions.c:1555-1647).
+fn release_xtest_hold(
+    state: &mut ServerState,
+    backend: &mut dyn crate::backend::Backend,
+    xid_map: &HostXidMap,
+    event: HostPointerEvent,
+    info: &ImplicitGrabFanoutInfo,
+    dropped: &mut Vec<ClientId>,
+) {
+    let Some(detail) = info.release_xtest_button else {
+        return;
+    };
+    let release = HostPointerEvent {
+        origin: crate::core_loop::InputOrigin::XTest(XI2_XTEST_POINTER_DEVICE_ID),
+        detail,
+        ..event
+    };
+    let more = fanout_pointer_event(state, backend, xid_map, release, true, false, true);
+    merge_dropped(dropped, more);
+    // InjectPointerKeyEvents' trailing DeviceChanged switches the master back.
+    if let Some(source) = resolve_pointer_xi_source(state, event.origin, event.tree_change) {
+        merge_dropped(
+            dropped,
+            update_from_pointer_master(state, source, true, true),
+        );
+    }
 }
 
 /// Fan out the events of a warp: `WarpPointer`, a confine grab pulling the
@@ -385,7 +440,7 @@ fn play_queued_master_pointer_event(
         grab_window: ROOT_WINDOW,
     };
     let mut info = ImplicitGrabFanoutInfo::default();
-    let dropped = pointer_event_fanout_to_state_inner(
+    let mut dropped = pointer_event_fanout_to_state_inner(
         state,
         backend,
         xid_map,
@@ -403,6 +458,7 @@ fn play_queued_master_pointer_event(
     if !info.queued {
         release_passive_grab_on_button_release(state, event.kind, event.origin);
     }
+    release_xtest_hold(state, backend, xid_map, event, &info, &mut dropped);
     dropped
 }
 
@@ -450,6 +506,11 @@ struct ImplicitGrabFanoutInfo {
     /// must not drive grab lifecycle. The lifecycle for this event runs
     /// when `xi1_compute_freezes` replays it.
     queued: bool,
+    /// Physical button whose XTEST hold this release ends after its slave
+    /// pass (Xorg master `ProcessPointerEvent`, xkb/xkbAccessX.c:729-746).
+    release_xtest_button: Option<u8>,
+    /// Posted by the server itself (the XTEST release above), never a replay.
+    generated: bool,
     source_button_transition: bool,
     master_button_transition: bool,
     core_press: Option<DeliveredPress>,
@@ -593,7 +654,10 @@ fn pointer_event_fanout_to_state_inner(
     });
     let replay_has_slave_form = replay.is_none_or(|_| replay_is_slave);
     let replay_has_master_form = replay.is_none_or(|_| replay_is_master);
-    let replaying = replay.is_some() || state.playing_sync_events || is_replay || suppress_raw;
+    let replaying = replay.is_some()
+        || (state.playing_sync_events && !info.generated)
+        || is_replay
+        || suppress_raw;
 
     // Resolve the same unified freeze predicate here that the enqueue path
     // below uses. Xorg calls DeviceEventCallback while enqueueing a frozen
@@ -629,6 +693,19 @@ fn pointer_event_fanout_to_state_inner(
         && freeze_device == xi_source.attached_master;
     let queued_while_frozen = freezable_event && !master_part_only;
 
+    // The master pass of a release from any source but the XTEST pointer first
+    // releases the button XTEST holds; this event's own master half is then a no-op.
+    // A thawed queue replays the whole event, so its master pass runs then.
+    let release_xtest = event.kind == PointerEventKind::ButtonRelease
+        && xi_source.sourceid != XI2_XTEST_POINTER_DEVICE_ID
+        && !queued_while_frozen
+        && !master_part_only
+        && (deferred_master || (replay.is_none() && !is_replay && !suppress_raw))
+        && xi_source.attached_master == Some(XI2_MASTER_POINTER_DEVICE_ID)
+        && xtest_pointer_holds(state, event.detail);
+    if release_xtest {
+        info.release_xtest_button = Some(physical_detail);
+    }
     let mut button_transition = if matches!(
         event.kind,
         PointerEventKind::ButtonPress | PointerEventKind::ButtonRelease
@@ -665,7 +742,7 @@ fn pointer_event_fanout_to_state_inner(
                 xi_source,
                 event.detail,
                 event.kind == PointerEventKind::ButtonPress,
-                !master_part_only,
+                !master_part_only && !release_xtest,
             )
         };
         if deferred_master {
@@ -673,7 +750,7 @@ fn pointer_event_fanout_to_state_inner(
             // pass did; the master's runs now, as Xorg's master pass does.
             PointerButtonTransition {
                 source_accepted: true,
-                ..if (1..=16).contains(&event.detail) {
+                ..if (1..=16).contains(&event.detail) && !release_xtest {
                     master_button_transition(
                         state,
                         xi_source,
@@ -710,7 +787,7 @@ fn pointer_event_fanout_to_state_inner(
                 // state transition was already applied.
                 PointerButtonTransition {
                     source_accepted: true,
-                    master_accepted: true,
+                    master_accepted: !release_xtest,
                     master_changed: transition.master_changed,
                 }
             }

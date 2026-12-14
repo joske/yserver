@@ -3,6 +3,8 @@ pub mod app_bundle;
 pub mod clock;
 #[cfg(kms)]
 pub mod drm;
+#[cfg(unix)]
+pub mod fatal_signal;
 #[cfg(kms)]
 pub mod input;
 #[cfg(kms)]

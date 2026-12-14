@@ -5,7 +5,7 @@ use crate::{
         XI2_SERVER_MINOR_VERSION, emit_x11_error_with_minor,
         xi::{
             XI1_ERROR_BAD_DEVICE, XI1_KEY_MAX, XI1_KEY_MIN, dispatch::xi_write_reply,
-            record_xi2_client_version, xi1_device_has_keys, xi1_device_has_valuators,
+            negotiate_xi2_client_version, xi1_device_has_keys, xi1_device_has_valuators,
             xi1_device_is_master, xi1_device_valid, xi1_error, xi1_zero_reply,
         },
     },
@@ -192,7 +192,19 @@ pub(super) fn handle_xi_query_version(
         } else {
             (XI2_SERVER_MAJOR_VERSION, XI2_SERVER_MINOR_VERSION)
         };
-        record_xi2_client_version(state, client_id, (reply_major, reply_minor));
+        let Some((reply_major, reply_minor)) =
+            negotiate_xi2_client_version(state, client_id, (reply_major, reply_minor))
+        else {
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                x11::error::BAD_VALUE,
+                u32::from(requested_major),
+                47,
+                XI2_MAJOR_OPCODE,
+            );
+        };
         let mut reply = x11::fixed_reply(byte_order, sequence, 0, 0);
         x11::write_u16(byte_order, &mut reply, reply_major);
         x11::write_u16(byte_order, &mut reply, reply_minor);
