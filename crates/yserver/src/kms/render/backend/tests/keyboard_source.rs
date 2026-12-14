@@ -1905,7 +1905,8 @@ fn xi_source_removal_releases_source_holds_before_unregister_and_drops_stale_reu
 
     // The source is a mixed keyboard/pointer facet. Explicit XTEST holds
     // aimed at its physical XI facets belong to those facets and drain
-    // with them; virtual XTEST 4/5 holds remain independent.
+    // with them; virtual XTEST 4/5 holds remain, except a button the removed
+    // facet also held (Xorg xkb/xkbAccessX.c:729-746 releases it with it).
     backend.on_host_input(
         &mut state,
         key(InputOrigin::Physical(REMOVED), CTRL_L, true),
@@ -2033,19 +2034,22 @@ fn xi_source_removal_releases_source_holds_before_unregister_and_drops_stale_reu
         0,
         "HyperX still holds button 1, so its master release is suppressed",
     );
+    // Xorg's ReleaseButtonsAndKeys posts through the master's ProcessPointerEvent
+    // (dix/devices.c:2618-2636), which releases XTEST's button 2 too (xkb/xkbAccessX.c:729-746).
     assert_eq!(
         removal_events
             .iter()
-            .filter(|event| event.0 == 5 && event.1 == 2 && event.3 == 2)
-            .count(),
-        0,
-        "virtual XTEST still holds button 2, so its master release is suppressed",
+            .filter(|event| event.0 == 5 && event.3 == 2 && matches!(event.1, 2 | 4))
+            .map(|event| (event.1, event.2))
+            .collect::<Vec<_>>(),
+        [(4, 4), (2, 4)],
+        "the removal release of button 2 also releases virtual XTEST's, and the master",
     );
     assert!(
-        removal_events
-            .iter()
-            .all(|event| { !(matches!(event.0, 3 | 5) && matches!(event.1, 4 | 5)) }),
-        "virtual XTEST facets do not receive removal releases"
+        removal_events.iter().all(|event| {
+            !(event.0 == 3 && event.1 == 5) && !(event.0 == 5 && event.3 == 1 && event.1 == 4)
+        }),
+        "virtual XTEST keyboard keeps its keys; XTEST pointer never held button 1"
     );
     for (keycode, expected_slave_events) in [(CTRL_L, 1), (ALT_L, 1), (SUPER_L, 1)] {
         let slave_release = removal_events
@@ -2168,14 +2172,14 @@ fn xi_source_removal_releases_source_holds_before_unregister_and_drops_stale_reu
         hyperx_pointer_properties,
         "HyperX's independent property state remains intact",
     );
-    assert_eq!(state.xi_devices.device(4).unwrap().buttons_down, 2);
+    assert_eq!(state.xi_devices.device(4).unwrap().buttons_down, 0);
     assert_eq!(
         state.xi_devices.device(5).unwrap().source_id,
         None,
         "virtual XTEST keyboard identity remains present",
     );
-    assert_eq!(state.buttons_down, 3);
-    assert_eq!(backend.core.button_mask, 0x0300);
+    assert_eq!(state.buttons_down, 1);
+    assert_eq!(backend.core.button_mask, 0x0100);
     let mut expected_keys = [0u8; 32];
     for keycode in [HYPERX_KEY, SHIFT_L] {
         expected_keys[usize::from(keycode / 8)] |= 1 << (keycode % 8);
