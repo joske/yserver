@@ -1,7 +1,8 @@
 # Xorg Integration Tests baseline
 
-The first baseline was recorded on 2026-12-10 with the XIT revision in
-[`tools/xit/XIT_COMMIT`](../tools/xit/XIT_COMMIT) (`4f556d1`). The oracle was
+The first baseline was recorded on 2026-12-10 with XIT revision `117d9ae`; the
+CI filter row below is the 2026-12-14 run at `4f556d1`, the revision now in
+[`tools/xit/XIT_COMMIT`](../tools/xit/XIT_COMMIT). The oracle was
 Xorg 21.1.26 with the dummy video and inputtest drivers. yserver ran headless
 with `--features xit` on lavapipe.
 
