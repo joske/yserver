@@ -1382,8 +1382,9 @@ pub(super) fn handle_xi1_grab_device(
             sequence,
             access_request,
         );
-        // Xorg checks the XI1 grab device before evaluating grab status
-        // (Xi/grabdev.c:127; dix/events.c:5283).
+        // Yserver checks once after window validation and before grab status.
+        // Xorg calls the grab helper at Xi/grabdev.c:134; its device check is
+        // in dix/events.c:5283.
         if let crate::access::Decision::Deny(error) = state.check_device(
             client_id,
             dev,
@@ -1492,7 +1493,8 @@ pub(super) fn handle_xi1_ungrab_device(
                 minor,
             );
         }
-        // Xorg checks access immediately after lookup (Xi/ungrdev.c:97).
+        // Xorg requests access during dixLookupDevice (Xi/ungrdev.c:97);
+        // yserver checks GET_ATTR once after its local device validation.
         if let crate::access::Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_ATTR, Some(access_request))
         {
