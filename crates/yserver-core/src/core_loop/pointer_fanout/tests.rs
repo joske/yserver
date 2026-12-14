@@ -5868,3 +5868,77 @@ fn xtest_release_on_the_physical_pointer_releases_the_xtest_held_button() {
     );
     assert_eq!(state.buttons_down, 0);
 }
+
+/// The XTEST release a thawed release generates is live input: Xorg counts
+/// its buttons on the normal master path (Xi/exevents.c:960-991), so the
+/// master stays down while a second mouse still holds the button.
+#[test]
+fn thawed_release_keeps_the_master_down_while_another_mouse_holds() {
+    use crate::core_loop::InputOrigin;
+
+    const CLIENT: u32 = 0xB881;
+    const FIRST: u64 = 0xB8811;
+    const SECOND: u64 = 0xB8812;
+    const XI_BUTTONS: u64 = (1 << 4) | (1 << 5);
+
+    let mut state = ServerState::new();
+    let mut backend = RecordingBackend::new();
+    let mut peer = install_capture_client(&mut state, CLIENT);
+    let first = pointer_source(&mut state, FIRST, true);
+    let second = pointer_source(&mut state, SECOND, true);
+    for device in [first, second, 4, 2] {
+        select_xi2(&mut state, CLIENT, device, XI_BUTTONS);
+    }
+    let first_origin = InputOrigin::Physical(crate::xinput::InputSourceId(FIRST));
+    let second_origin = InputOrigin::Physical(crate::xinput::InputSourceId(SECOND));
+    let xtest = InputOrigin::XTest(crate::xinput::DEVICEID_XTEST_POINTER);
+    let fan = |state: &mut ServerState, backend: &mut RecordingBackend, kind, origin| {
+        let event = source_button_event(kind, origin, 1, 60);
+        let dropped =
+            pointer_event_fanout_to_state(state, backend, &HostXidMap::new(), event, true, false);
+        assert!(dropped.is_empty());
+    };
+    for origin in [first_origin, second_origin, xtest] {
+        fan(
+            &mut state,
+            &mut backend,
+            PointerEventKind::ButtonPress,
+            origin,
+        );
+    }
+    let _ = read_all_capture_available(&mut peer);
+
+    state.xi1_frozen.insert(
+        first,
+        crate::server::Xi1Freeze {
+            state: crate::server::Xi1SyncState::FrozenNoEvent,
+            ..Default::default()
+        },
+    );
+    fan(
+        &mut state,
+        &mut backend,
+        PointerEventKind::ButtonRelease,
+        first_origin,
+    );
+    xi1_thaw_device(&mut state, &mut backend, &HostXidMap::new(), first);
+    assert_eq!(
+        xi2_event_ids(&read_all_capture_available(&mut peer)),
+        [(5, first, first), (5, 4, 4)],
+        "the second mouse still holds the master"
+    );
+    assert_eq!(state.buttons_down, 1);
+
+    fan(
+        &mut state,
+        &mut backend,
+        PointerEventKind::ButtonRelease,
+        second_origin,
+    );
+    assert_eq!(
+        xi2_event_ids(&read_all_capture_available(&mut peer)),
+        [(5, second, second), (5, 2, second)],
+        "one master release, from the last holder"
+    );
+    assert_eq!(state.buttons_down, 0);
+}

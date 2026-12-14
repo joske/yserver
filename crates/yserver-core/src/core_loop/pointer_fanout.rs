@@ -278,7 +278,32 @@ pub fn pointer_event_fanout_to_state(
     handle_grabs: bool,
     is_replay: bool,
 ) -> Vec<ClientId> {
-    let mut info = ImplicitGrabFanoutInfo::default();
+    fanout_pointer_event(
+        state,
+        backend,
+        xid_map,
+        event,
+        handle_grabs,
+        is_replay,
+        false,
+    )
+}
+
+/// `generated`: an event the server posts itself, live even while a thawed
+/// queue is replayed (Xorg processes it through the normal master path).
+fn fanout_pointer_event(
+    state: &mut ServerState,
+    backend: &mut dyn crate::backend::Backend,
+    xid_map: &HostXidMap,
+    event: HostPointerEvent,
+    handle_grabs: bool,
+    is_replay: bool,
+    generated: bool,
+) -> Vec<ClientId> {
+    let mut info = ImplicitGrabFanoutInfo {
+        generated,
+        ..ImplicitGrabFanoutInfo::default()
+    };
     let mut dropped = pointer_event_fanout_to_state_inner(
         state,
         backend,
@@ -319,7 +344,7 @@ fn release_xtest_hold(
         detail,
         ..event
     };
-    let more = pointer_event_fanout_to_state(state, backend, xid_map, release, true, false);
+    let more = fanout_pointer_event(state, backend, xid_map, release, true, false, true);
     merge_dropped(dropped, more);
     // InjectPointerKeyEvents' trailing DeviceChanged switches the master back.
     if let Some(source) = resolve_pointer_xi_source(state, event.origin, event.tree_change) {
@@ -484,6 +509,8 @@ struct ImplicitGrabFanoutInfo {
     /// Physical button whose XTEST hold this release ends after its slave
     /// pass (Xorg master `ProcessPointerEvent`, xkb/xkbAccessX.c:729-746).
     release_xtest_button: Option<u8>,
+    /// Posted by the server itself (the XTEST release above), never a replay.
+    generated: bool,
     source_button_transition: bool,
     master_button_transition: bool,
     core_press: Option<DeliveredPress>,
@@ -627,7 +654,10 @@ fn pointer_event_fanout_to_state_inner(
     });
     let replay_has_slave_form = replay.is_none_or(|_| replay_is_slave);
     let replay_has_master_form = replay.is_none_or(|_| replay_is_master);
-    let replaying = replay.is_some() || state.playing_sync_events || is_replay || suppress_raw;
+    let replaying = replay.is_some()
+        || (state.playing_sync_events && !info.generated)
+        || is_replay
+        || suppress_raw;
 
     // Resolve the same unified freeze predicate here that the enqueue path
     // below uses. Xorg calls DeviceEventCallback while enqueueing a frozen
