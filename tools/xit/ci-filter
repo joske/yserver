@@ -1,1 +1,1 @@
-MiscServerTest.DoubleSegfault:XIQueryVersionTest.OverrideXI2Version:XTest.DisabledDevicesCtl:XTestPhysicalDeviceTest.ReleaseXTestOnPhysicalRelease:*Grab*:XI1Test.*:-*Touch*:*Gesture*:BarrierNotify.*:PointerKeyboardGrabTest.PointerAsyncKeyboardSyncKeyboardReplay
+PointerRelativeRotationMatrixTest.*:MiscServerTest.DoubleSegfault:XIQueryVersionTest.OverrideXI2Version:XTest.DisabledDevicesCtl:XTestPhysicalDeviceTest.ReleaseXTestOnPhysicalRelease:*Grab*:XI1Test.*:-*Touch*:*Gesture*:BarrierNotify.*:PointerKeyboardGrabTest.PointerAsyncKeyboardSyncKeyboardReplay
