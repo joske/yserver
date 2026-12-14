@@ -1,6 +1,7 @@
 use crate::{
     access::{
-        AccessMode, EventBatch, EventDescription, RequestOpcodes, ResourceKind, ResourceTarget,
+        AccessMode, Decision, EventBatch, EventDescription, RequestOpcodes, ResourceKind,
+        ResourceTarget,
     },
     backend::Backend,
     core_loop::{
@@ -21,6 +22,20 @@ use yserver_protocol::{
     x11,
     x11::{ClientId, RequestHeader, ResourceId, SequenceNumber},
 };
+
+pub(in crate::core_loop::process_request) fn grab_access_mode(
+    any_sync: bool,
+    force: bool,
+) -> AccessMode {
+    let mut mode = AccessMode::GRAB;
+    if any_sync {
+        mode = mode | AccessMode::FREEZE;
+    }
+    if force {
+        mode = mode | AccessMode::FORCE;
+    }
+    mode
+}
 
 pub(super) fn handle_allow_events(
     state: &mut ServerState,
@@ -869,6 +884,22 @@ pub(super) fn handle_grab_pointer(
         {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 26);
         }
+        // Xorg dix/events.c:5283 checks after cursor access and before GrabSuccess.
+        let access_request = RequestOpcodes::for_request(header);
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            grab_access_mode(body[6] == 0 || body[7] == 0, cursor.0 != 0),
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
         // Grab status, in Xorg GrabDevice's check order (X.h values:
         // GrabSuccess 0, AlreadyGrabbed 1, GrabInvalidTime 2,
         // GrabNotViewable 3, GrabFrozen 4). Failure leaves all grab
@@ -1452,6 +1483,22 @@ pub(super) fn handle_grab_button(
         if conflicts {
             return emit_x11_error(state, client_id, sequence, x11::error::BAD_ACCESS, 0, 28);
         }
+        // Xorg dix/grabs.c:547 checks after foreign conflicts and before replacing a passive grab.
+        let access_request = RequestOpcodes::for_request(header);
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            grab_access_mode(pointer_mode == 0 || keyboard_mode == 0, false),
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
+        }
         state.button_grabs.retain(|g| {
             !(g.owner == client_id
                 && !g.via_xi2
@@ -1682,6 +1729,22 @@ pub(super) fn handle_grab_keyboard(
             RequestOpcodes::for_request(header),
         ) {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 31);
+        }
+        // Xorg dix/events.c:5283 checks after validation and before GrabSuccess.
+        let access_request = RequestOpcodes::for_request(header);
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            grab_access_mode(body[8] == 0 || body[9] == 0, false),
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         // Grab status, mirroring handle_grab_pointer (Xorg GrabDevice
         // check order). Failure leaves all grab state untouched.
@@ -2045,6 +2108,22 @@ pub(super) fn handle_grab_key(
         });
         if conflicts {
             return emit_x11_error(state, client_id, sequence, x11::error::BAD_ACCESS, 0, 33);
+        }
+        // Xorg dix/grabs.c:547 checks after foreign conflicts and before replacing a passive grab.
+        let access_request = RequestOpcodes::for_request(header);
+        if let Decision::Deny(error) = state.check_device(
+            client_id,
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            grab_access_mode(req.pointer_mode == 0 || req.keyboard_mode == 0, false),
+            Some(access_request),
+        ) {
+            return crate::core_loop::process_request::emit_device_access_denial(
+                state,
+                client_id,
+                sequence,
+                access_request,
+                error,
+            );
         }
         state.key_grabs.retain(|g| {
             !(g.owner == client_id

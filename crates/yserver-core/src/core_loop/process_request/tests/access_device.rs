@@ -15,6 +15,10 @@ use crate::{
     },
     xinput::{XI2_PROPERTY_EVENT_MASK, XiProperty},
 };
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::Hash,
+};
 use yserver_protocol::x11::{
     self, AtomId, ClientByteOrder, ClientId, RequestHeader, SequenceNumber,
 };
@@ -33,8 +37,8 @@ const DENIAL: DenyError = DenyError {
     value: 0x00de_ad01,
 };
 
-type BodyBuilder = fn(&mut NotifyFixture) -> Vec<u8>;
-type FixtureAction = fn(&mut NotifyFixture, u16);
+pub(super) type BodyBuilder = fn(&mut NotifyFixture) -> Vec<u8>;
+pub(super) type FixtureAction = fn(&mut NotifyFixture, u16);
 
 #[derive(Clone, Copy)]
 struct DeviceRequest {
@@ -42,10 +46,10 @@ struct DeviceRequest {
     body: BodyBuilder,
     data: Option<u8>,
 }
-type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>);
+pub(super) type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>);
 #[derive(Clone, Copy)]
-struct DenialScript {
-    device_mode: Option<(u16, AccessMode)>,
+pub(super) struct DenialScript {
+    pub(super) device_mode: Option<(u16, AccessMode)>,
     error: DenyError,
     errors_by_call: Option<&'static [DenyError]>,
 }
@@ -54,21 +58,21 @@ pub(super) struct DeviceRow {
     device: u16,
     setup: FixtureAction,
     requests: Vec<DeviceRequest>,
-    denial: DenialScript,
+    pub(super) denial: DenialScript,
     observe: FixtureAction,
-    expected_calls: Vec<DeviceCall>,
+    pub(super) expected_calls: Vec<DeviceCall>,
     expected_denied_calls: Option<Vec<DeviceCall>>,
-    expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
+    pub(super) expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct DeviceOutput {
-    request_streams: Streams,
+pub(super) struct DeviceOutput {
+    pub(super) request_streams: Streams,
     observe_streams: Streams,
     effects: String,
 }
-struct DeviceRun {
-    output: DeviceOutput,
+pub(super) struct DeviceRun {
+    pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
     before_effects: String,
     calls: Vec<RecordedExtensionCheck>,
@@ -248,7 +252,7 @@ fn observe_accel_property(fixture: &mut NotifyFixture, device: u16) {
     let body = body_xi2_get_accel(fixture, device);
     fixture.dispatch(CLIENT, 5, XI_MAJOR, 59, &body);
 }
-fn no_action(_fixture: &mut NotifyFixture, _device: u16) {}
+pub(super) fn no_action(_fixture: &mut NotifyFixture, _device: u16) {}
 fn peers(fixture: &NotifyFixture) -> Vec<ClientId> {
     let mut clients = fixture
         .peers
@@ -265,14 +269,32 @@ fn drain_streams(fixture: &mut NotifyFixture, clients: &[ClientId]) -> Streams {
         .map(|client| (*client, fixture.drain(*client)))
         .collect()
 }
+fn sorted<K: Eq + Hash + Ord, V>(map: &HashMap<K, V>) -> BTreeMap<&K, &V> {
+    map.iter().collect()
+}
 fn effects(fixture: &NotifyFixture) -> String {
     format!(
         "{:?}",
         (
-            fixture.backend.calls(),
-            fixture.backend.change_keyboard_mapping_calls,
-            &fixture.backend.started_device_configs,
-            fixture.backend.warped_to
+            (
+                fixture.backend.calls(),
+                fixture.backend.change_keyboard_mapping_calls,
+                &fixture.backend.started_device_configs,
+                fixture.backend.warped_to,
+            ),
+            (
+                &fixture.state.active_pointer_grab,
+                &fixture.state.active_keyboard_grab,
+                sorted(&fixture.state.xi2_pointer_grabs),
+                sorted(&fixture.state.xi2_keyboard_grabs),
+                sorted(&fixture.state.xi2_detached_masters),
+                &fixture.state.button_grabs,
+                &fixture.state.key_grabs,
+                &fixture.state.xi1_passive_grabs,
+                sorted(&fixture.state.xi1_active_grabs),
+                sorted(&fixture.state.xi1_frozen),
+                &fixture.backend.grab_cursor_calls
+            )
         )
     )
 }
@@ -464,7 +486,7 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
     }
 }
 
-fn row(
+pub(super) fn row(
     name: &'static str,
     setup: FixtureAction,
     opcodes: RequestOpcodes,
@@ -515,7 +537,7 @@ fn drow(
     )
 }
 
-fn core_opcodes(major: u8) -> RequestOpcodes {
+pub(super) fn core_opcodes(major: u8) -> RequestOpcodes {
     RequestOpcodes { major, minor: 0 }
 }
 
@@ -1758,7 +1780,7 @@ fn expected_send_write_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceO
     expected_send_denial(row, runs)
 }
 
-fn expected_device_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+pub(super) fn expected_device_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     DeviceOutput {
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),

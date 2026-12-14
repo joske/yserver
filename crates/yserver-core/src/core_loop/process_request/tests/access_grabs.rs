@@ -450,7 +450,7 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
             "opcode {opcode} unexpectedly errored"
         );
         let recorded = calls.lock().unwrap().clone();
-        let resource_recorded = if opcode == 42 {
+        let resource_recorded = if matches!(opcode, 26 | 28 | 31 | 33 | 42) {
             assert_eq!(
                 recorded.len(),
                 checks.len() + 1,
