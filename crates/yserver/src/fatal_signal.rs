@@ -97,45 +97,58 @@ fn log_caught(signo: libc::c_int) {
 
 #[cfg(test)]
 mod tests {
-    /// Run `body` in a forked child, with the handler installed if `install`,
-    /// and its log and stderr on a pipe; return the wait status and output.
-    fn in_child(install: bool, body: fn()) -> (libc::c_int, String) {
-        let mut fds = [0; 2];
-        // SAFETY: plain pipe/fork/waitpid; the child only makes async-signal-safe calls.
-        unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            let pid = libc::fork();
-            assert!(pid >= 0);
-            if pid == 0 {
-                libc::close(fds[0]);
-                let no_core = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core);
-                libc::dup2(fds[1], libc::STDERR_FILENO);
-                super::set_log_fd(fds[1]);
-                if install {
-                    super::install();
-                }
-                body();
-                libc::_exit(0);
-            }
-            libc::close(fds[1]);
-            let mut status = 0;
-            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
-            let mut log = Vec::new();
-            let mut chunk = [0u8; 512];
-            loop {
-                let n = libc::read(fds[0], chunk.as_mut_ptr().cast(), chunk.len());
-                if n <= 0 {
-                    break;
-                }
-                log.extend_from_slice(&chunk[..n.cast_unsigned()]);
-            }
-            libc::close(fds[0]);
-            (status, String::from_utf8_lossy(&log).into_owned())
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const CHILD_ENV: &str = "YSERVER_FATAL_SIGNAL_CHILD";
+
+    /// Run `case` in a fresh copy of this test binary (forking the threaded test
+    /// process could inherit std's signal-handler lock held), with the handler
+    /// installed if `install`; return the terminating signal and stderr.
+    fn in_child(install: bool, case: &str) -> (Option<i32>, String) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["fatal_signal::tests::child", "--exact", "--nocapture"])
+            .args(["--test-threads", "1"])
+            .env(CHILD_ENV, format!("{case}:{install}"))
+            .output()
+            .expect("run child");
+        (
+            out.status.signal(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// The child side of `in_child`; does nothing in a normal test run.
+    #[test]
+    fn child() {
+        let Ok(spec) = std::env::var(CHILD_ENV) else {
+            return;
+        };
+        let (case, install) = spec.split_once(':').expect("case:install");
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain setrlimit.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) };
+        if install == "true" {
+            super::install();
         }
+        match case {
+            // SAFETY: sends a signal to this process.
+            "kill" => unsafe {
+                libc::kill(libc::getpid(), libc::SIGSEGV);
+            },
+            "overflow" => {
+                std::hint::black_box(recurse(0));
+            }
+            _ => panic!("unknown case {case}"),
+        }
+    }
+
+    #[allow(unconditional_recursion)]
+    fn recurse(depth: u64) -> u64 {
+        let frame = std::hint::black_box([depth; 64]);
+        recurse(depth + 1) + frame[0]
     }
 
     fn caught_segv() -> String {
@@ -149,37 +162,25 @@ mod tests {
     /// after logging one line.
     #[test]
     fn sigsegv_logs_once_and_aborts() {
-        let (status, log) = in_child(true, || {
-            // SAFETY: sends a signal to this process.
-            unsafe { libc::kill(libc::getpid(), libc::SIGSEGV) };
-        });
-        assert!(libc::WIFSIGNALED(status), "child exited: {status:#x}");
-        assert_eq!(libc::WTERMSIG(status), libc::SIGABRT);
-        assert_eq!(log, caught_segv());
+        let (signal, log) = in_child(true, "kill");
+        assert_eq!(signal, Some(libc::SIGABRT), "{log}");
+        assert_eq!(log.matches("Caught signal").count(), 1, "{log}");
+        assert!(log.contains(&caught_segv()), "{log}");
     }
 
     /// The handler keeps std's stack-overflow report wherever std makes one; std
-    /// alone is the baseline because FreeBSD and macOS CI showed no report here.
+    /// alone is the baseline because FreeBSD CI showed no report from a forked child.
     #[test]
     #[cfg_attr(
         target_os = "macos",
-        ignore = "on macOS CI the forked child's overflow never reaches the handler; cause unknown"
+        ignore = "on macOS CI the child's overflow never reached the handler; cause unknown"
     )]
     fn stack_overflow_is_still_reported() {
-        #[allow(unconditional_recursion)]
-        fn recurse(depth: u64) -> u64 {
-            let frame = std::hint::black_box([depth; 64]);
-            recurse(depth + 1) + frame[0]
-        }
-        fn overflow() {
-            std::hint::black_box(recurse(0));
-        }
         const REPORT: &str = "has overflowed its stack";
-        let (_, std_alone) = in_child(false, overflow);
-        let (status, log) = in_child(true, overflow);
-        assert!(libc::WIFSIGNALED(status), "child exited: {status:#x}");
-        assert_eq!(libc::WTERMSIG(status), libc::SIGABRT);
-        assert!(log.starts_with("Caught signal "), "{log}");
+        let (_, std_alone) = in_child(false, "overflow");
+        let (signal, log) = in_child(true, "overflow");
+        assert_eq!(signal, Some(libc::SIGABRT), "{log}");
+        assert_eq!(log.matches("Caught signal").count(), 1, "{log}");
         assert_eq!(log.contains(REPORT), std_alone.contains(REPORT), "{log}");
         if cfg!(target_os = "linux") {
             assert!(log.contains(REPORT), "{log}");
