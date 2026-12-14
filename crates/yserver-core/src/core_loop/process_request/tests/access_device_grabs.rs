@@ -1,7 +1,7 @@
 use super::{
     access_device::{
         self, BodyBuilder, DeviceOutput, DeviceRow, DeviceRun, FixtureAction, core_opcodes,
-        no_action,
+        no_action, row,
     },
     access_notify_support::NotifyFixture,
 };
@@ -15,8 +15,7 @@ const UNKNOWN_CURSOR: ResourceId = ResourceId(0x0051_0091);
 
 fn pointer_body(cursor: ResourceId, pointer_mode: u8, keyboard_mode: u8) -> Vec<u8> {
     let mut body = ROOT_WINDOW.0.to_le_bytes().to_vec();
-    body.extend_from_slice(&[0, 0, pointer_mode, keyboard_mode]);
-    body.extend_from_slice(&0_u32.to_le_bytes());
+    body.extend_from_slice(&[0, 0, pointer_mode, keyboard_mode, 0, 0, 0, 0]);
     body.extend_from_slice(&cursor.0.to_le_bytes());
     body.extend_from_slice(&0_u32.to_le_bytes());
     body
@@ -28,8 +27,7 @@ fn keyboard_body(pointer_mode: u8, keyboard_mode: u8) -> Vec<u8> {
 }
 fn button_body(pointer_mode: u8, keyboard_mode: u8) -> Vec<u8> {
     let mut body = ROOT_WINDOW.0.to_le_bytes().to_vec();
-    body.extend_from_slice(&[0, 0, pointer_mode, keyboard_mode]);
-    body.extend_from_slice(&0_u32.to_le_bytes());
+    body.extend_from_slice(&[0, 0, pointer_mode, keyboard_mode, 0, 0, 0, 0]);
     body.extend_from_slice(&CURSOR.0.to_le_bytes());
     body.extend_from_slice(&[1, 0, 0, 0]);
     body
@@ -78,10 +76,9 @@ fn send(f: &mut NotifyFixture, client: ClientId, opcode: u8, body: &[u8]) {
     }
 }
 fn active_setup(f: &mut NotifyFixture, device: u16) {
-    let (opcode, body) = if device == 2 {
-        (26, pointer_body(ResourceId(0), 1, 1))
-    } else {
-        (31, keyboard_body(1, 1))
+    let (opcode, body) = match device {
+        2 => (26, pointer_body(ResourceId(0), 1, 1)),
+        _ => (31, keyboard_body(1, 1)),
     };
     send(f, OTHER, opcode, &body);
 }
@@ -104,7 +101,7 @@ fn core_row(
     device: u16,
     mode: AccessMode,
 ) -> DeviceRow {
-    let mut row = access_device::row(
+    let mut row = row(
         name,
         setup,
         core_opcodes(opcode),
@@ -124,24 +121,19 @@ fn core_status(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     access_device::expected_device_denial(row, runs)
 }
 fn bad_cursor_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert_eq!(
-        runs[0].output.request_streams[0].1[1],
-        x11::error::BAD_CURSOR
-    );
+    let error_code = runs[0].output.request_streams[0].1[1];
+    assert_eq!(error_code, x11::error::BAD_CURSOR);
     runs[0].output.clone()
 }
 fn bad_access_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert_eq!(
-        runs[0].output.request_streams[0].1[1],
-        x11::error::BAD_ACCESS
-    );
+    let error_code = runs[0].output.request_streams[0].1[1];
+    assert_eq!(error_code, x11::error::BAD_ACCESS);
     runs[0].output.clone()
 }
 
 #[test]
 fn core_grabs_check_device_modes_before_status_or_effects() {
-    // Mutations: omit check, wrong master/mode, passive FORCE, late activation/cursor, wrong reply type/status,
-    // success-only, ignored seed error, late passive retain, or check before cursor/conflict validation.
+    // Mutations: omit/wrong hook, device or mode, passive FORCE, late effects, status, seed, or precedence.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     let grab = AccessMode::GRAB;
     let pointer_force = AccessMode::GRAB | AccessMode::FORCE;

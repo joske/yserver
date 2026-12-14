@@ -259,14 +259,14 @@ fn access_cases(fixture: &Fixture) -> Vec<(u8, u8, Vec<u8>, Vec<ExpectedCheck>)>
 
     let mut grab_pointer = words(&[fixture.window.0]);
     append_u16(&mut grab_pointer, 0);
-    grab_pointer.extend_from_slice(&[1, 1]);
+    grab_pointer.extend_from_slice(&[1, 0]);
     grab_pointer.extend_from_slice(&fixture.confine.0.to_le_bytes());
     grab_pointer.extend_from_slice(&fixture.cursor.0.to_le_bytes());
     grab_pointer.extend_from_slice(&0u32.to_le_bytes());
 
     let mut grab_button = words(&[fixture.window.0]);
     append_u16(&mut grab_button, 0);
-    grab_button.extend_from_slice(&[1, 1]);
+    grab_button.extend_from_slice(&[1, 0]);
     grab_button.extend_from_slice(&fixture.confine.0.to_le_bytes());
     grab_button.extend_from_slice(&fixture.cursor.0.to_le_bytes());
     grab_button.extend_from_slice(&[1, 0]);
@@ -278,10 +278,10 @@ fn access_cases(fixture: &Fixture) -> Vec<(u8, u8, Vec<u8>, Vec<ExpectedCheck>)>
     append_u16(&mut change_pointer_grab, 4);
     append_u16(&mut change_pointer_grab, 0);
     let mut grab_keyboard = words(&[fixture.window.0, 0]);
-    grab_keyboard.extend_from_slice(&[1, 1, 0, 0]);
+    grab_keyboard.extend_from_slice(&[0, 1, 0, 0]);
     let mut grab_key = words(&[fixture.window.0]);
     append_u16(&mut grab_key, 0);
-    grab_key.extend_from_slice(&[24, 1, 1, 0, 0, 0]);
+    grab_key.extend_from_slice(&[24, 0, 1, 0, 0, 0]);
     let mut ungrab_key = words(&[fixture.window.0]);
     append_u16(&mut ungrab_key, 0);
     ungrab_key.extend_from_slice(&[0, 0]);
@@ -458,9 +458,9 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
             );
             assert_eq!(recorded[checks.len()].hook, ExtensionHook::Device);
             let device_mode = match opcode {
-                26 => AccessMode::GRAB | AccessMode::FORCE,
+                26 => AccessMode::GRAB | AccessMode::FREEZE | AccessMode::FORCE,
                 42 => AccessMode::SET_FOCUS,
-                _ => AccessMode::GRAB,
+                _ => AccessMode::GRAB | AccessMode::FREEZE,
             };
             assert_eq!(recorded[checks.len()].mode, Some(device_mode));
             &recorded[..checks.len()]
