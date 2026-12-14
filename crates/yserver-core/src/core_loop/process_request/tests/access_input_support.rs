@@ -296,12 +296,14 @@ pub(super) fn request(f: &mut NotifyFixture, client: u32, opcode: u8, data: u8, 
         data,
         length_units: u32::try_from((4 + body.len()) / 4).expect("request length"),
     };
-    let device = (opcode == XI2_MAJOR_OPCODE && data == 53)
-        .then(|| {
-            body.get(4..6)
-                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-        })
-        .flatten();
+    let device = if opcode == XI2_MAJOR_OPCODE && data == 53 {
+        body.get(4..6)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+    } else if opcode == XI2_MAJOR_OPCODE && data == 19 {
+        body.get(5).map(|&device| u16::from(device))
+    } else {
+        None
+    };
     SENT_REQUESTS.with(|requests| requests.borrow_mut().push((client, opcode, data, device)));
     let outcome = f
         .request(ClientId(client), SequenceNumber(sequence), header, body)
@@ -1606,7 +1608,7 @@ fn check_hooks(name: &str, mode: &str, scenario: &Scenario, run: &Run) {
             }
         };
         let expected_device = expected_dispatch.and_then(|(_, opcode, request_device)| {
-            (opcode.major == XI2_MAJOR_OPCODE && opcode.minor == 53).then(|| {
+            (opcode.major == XI2_MAJOR_OPCODE && matches!(opcode.minor, 19 | 53)).then(|| {
                 request_device.unwrap_or_else(|| {
                     panic!("{name} [{mode}]: XIAllowEvents step {step_index} has no device id")
                 })

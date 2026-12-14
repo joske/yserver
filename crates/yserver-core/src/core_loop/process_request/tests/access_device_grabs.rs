@@ -416,3 +416,351 @@ fn xi2_grab_checks_after_cursor_resource_validation() {
     row.expected_denial = Some(cursor_use_precedes_grab);
     access_device::device_rows(&[row]);
 }
+
+const XI1_GRAB_DEVICE: u8 = 13;
+const XI1_UNGRAB_DEVICE: u8 = 14;
+const XI1_GRAB_DEVICE_KEY: u8 = 15;
+const XI1_UNGRAB_DEVICE_KEY: u8 = 16;
+const XI1_GRAB_DEVICE_BUTTON: u8 = 17;
+const XI1_UNGRAB_DEVICE_BUTTON: u8 = 18;
+const XI1_ALLOW_DEVICE_EVENTS: u8 = 19;
+
+fn xi1_class(device: u8, event: u8) -> u32 {
+    (u32::from(device) << 8) | u32::from(event)
+}
+fn xi1_key_press_class(device: u8) -> u32 {
+    xi1_class(
+        device,
+        crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_KEY_PRESS_OFFSET,
+    )
+}
+fn xi1_button_press_class(device: u8) -> u32 {
+    xi1_class(
+        device,
+        crate::server::XI_FIRST_EVENT + crate::xinput::XI_DEVICE_BUTTON_PRESS_OFFSET,
+    )
+}
+fn xi1_device_grab_body(device: u8, this_mode: u8, other_mode: u8, classes: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + classes.len() * 4);
+    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&0_u32.to_le_bytes());
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[this_mode, other_mode, 0, device, 0, 0]);
+    for class in classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
+    body
+}
+fn xi1_key_grab_body(
+    device: u8,
+    modifier_device: u8,
+    key: u8,
+    this_mode: u8,
+    other_mode: u8,
+    classes: &[u32],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + classes.len() * 4);
+    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    body.extend_from_slice(&[modifier_device, device, key, this_mode, other_mode, 0, 0, 0]);
+    for class in classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
+    body
+}
+fn xi1_button_grab_body(
+    device: u8,
+    modifier_device: u8,
+    button: u8,
+    this_mode: u8,
+    other_mode: u8,
+    classes: &[u32],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + classes.len() * 4);
+    body.extend_from_slice(&ROOT_WINDOW.0.to_le_bytes());
+    body.extend_from_slice(&[device, modifier_device]);
+    body.extend_from_slice(&u16::try_from(classes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    body.extend_from_slice(&[this_mode, other_mode, button, 0, 0, 0]);
+    for class in classes {
+        body.extend_from_slice(&class.to_le_bytes());
+    }
+    body
+}
+fn xi1_ungrab_device_body(device: u8) -> Vec<u8> {
+    [0_u32.to_le_bytes().as_slice(), &[device, 0, 0, 0]].concat()
+}
+fn xi1_ungrab_key_body(device: u8) -> Vec<u8> {
+    [
+        ROOT_WINDOW.0.to_le_bytes().as_slice(),
+        0_u16.to_le_bytes().as_slice(),
+        &[3, 24, device, 0, 0, 0],
+    ]
+    .concat()
+}
+fn xi1_ungrab_button_body(device: u8) -> Vec<u8> {
+    [
+        ROOT_WINDOW.0.to_le_bytes().as_slice(),
+        0_u16.to_le_bytes().as_slice(),
+        &[3, 1, device, 0, 0, 0],
+    ]
+    .concat()
+}
+fn xi1_allow_body(mode: u8, device: u8) -> Vec<u8> {
+    [0_u32.to_le_bytes().as_slice(), &[mode, device, 0, 0]].concat()
+}
+fn xi1_call(device: u16, mode: AccessMode, minor: u8) -> access_device::DeviceCall {
+    (CLIENT, device, mode, Some(xi_opcodes(minor)))
+}
+fn g_xi1_device(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_grab_body(4, 1, 0, &[xi1_button_press_class(4)])
+}
+fn g_xi1_device_async_empty(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi1_device_grab_body(4, 1, 1, &[])
+}
+fn g_xi1_key(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi1_key_grab_body(
+        5,
+        3,
+        24,
+        1,
+        0,
+        &[xi1_key_press_class(4), xi1_key_press_class(5)],
+    )
+}
+fn g_xi1_button(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi1_button_grab_body(
+        4,
+        3,
+        1,
+        0,
+        1,
+        &[xi1_key_press_class(5), xi1_button_press_class(4)],
+    )
+}
+fn seed_xi1_device_grab(f: &mut NotifyFixture, client: ClientId, device: u8, sync: bool) {
+    let class = if device == 4 {
+        xi1_button_press_class(device)
+    } else {
+        xi1_key_press_class(device)
+    };
+    let body = xi1_device_grab_body(device, u8::from(!sync), 1, &[class]);
+    f.dispatch(client, 5, XI_MAJOR, XI1_GRAB_DEVICE, &body);
+    assert_eq!(f.drain(client)[8], 0, "XI1 GrabDevice setup succeeds");
+}
+fn seed_xi1_active_other(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_device_grab(f, OTHER, 4, false);
+}
+fn seed_xi1_active_owned(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_device_grab(f, CLIENT, 4, false);
+}
+fn seed_xi1_active_sync(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_device_grab(f, CLIENT, 4, true);
+}
+fn seed_xi1_key(f: &mut NotifyFixture, client: ClientId) {
+    let body = xi1_key_grab_body(5, 3, 24, 1, 1, &[xi1_key_press_class(5)]);
+    f.dispatch(client, 5, XI_MAJOR, XI1_GRAB_DEVICE_KEY, &body);
+    f.drain(client);
+}
+fn seed_xi1_button(f: &mut NotifyFixture, client: ClientId) {
+    let body = xi1_button_grab_body(4, 3, 1, 1, 1, &[xi1_button_press_class(4)]);
+    f.dispatch(client, 5, XI_MAJOR, XI1_GRAB_DEVICE_BUTTON, &body);
+    f.drain(client);
+}
+fn seed_xi1_key_owned(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_key(f, CLIENT);
+}
+fn seed_xi1_button_owned(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_button(f, CLIENT);
+}
+fn seed_xi1_key_other(f: &mut NotifyFixture, _device: u16) {
+    seed_xi1_key(f, OTHER);
+}
+fn xi1_already_grabbed(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    assert_eq!(runs[1].output.request_streams[0].1[8], 1);
+    access_device::expected_device_denial(row, runs)
+}
+fn xi1_bad_class_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    assert_eq!(
+        runs[0].output.request_streams,
+        runs[2].output.request_streams
+    );
+    runs[0].output.clone()
+}
+
+#[test]
+fn xi1_grabs_check_modes_before_status_and_keep_owned_passive_grabs() {
+    // Mutations: drop FREEZE, use the modifier device, check only successful status, or deny after re-grab replacement.
+    let freeze = AccessMode::GRAB | AccessMode::FREEZE;
+    let use4 = xi1_call(4, AccessMode::USE, XI1_GRAB_DEVICE);
+    let use5_key = xi1_call(5, AccessMode::USE, XI1_GRAB_DEVICE_KEY);
+    let use4_button = xi1_call(4, AccessMode::USE, XI1_GRAB_DEVICE_BUTTON);
+    let mut active = xir!("XI1 device sync", XI1_GRAB_DEVICE, g_xi1_device, 4, freeze);
+    active.expected_calls = vec![use4, xi1_call(4, freeze, XI1_GRAB_DEVICE)];
+    let mut key = xi_row(
+        "XI1 key re-grab",
+        XI1_GRAB_DEVICE_KEY,
+        seed_xi1_key_owned,
+        g_xi1_key,
+        5,
+        freeze,
+    );
+    key.expected_calls = vec![use5_key, xi1_call(5, freeze, XI1_GRAB_DEVICE_KEY)];
+    let mut button = xi_row(
+        "XI1 button re-grab",
+        XI1_GRAB_DEVICE_BUTTON,
+        seed_xi1_button_owned,
+        g_xi1_button,
+        4,
+        freeze,
+    );
+    button.expected_calls = vec![use4_button, xi1_call(4, freeze, XI1_GRAB_DEVICE_BUTTON)];
+    let mut status = xir!(
+        "XI1 device already grabbed",
+        XI1_GRAB_DEVICE,
+        seed_xi1_active_other,
+        g_xi1_device_async_empty,
+        4,
+        AccessMode::GRAB
+    );
+    status.expected_denial = Some(xi1_already_grabbed);
+    access_device::device_rows(&[active, key, button, status]);
+}
+
+#[test]
+fn xi1_class_use_is_interleaved_deduplicated_and_limited_to_contributing_classes() {
+    // Mutations: ask USE after validation, before validation, once per duplicate, for a zero mask, or for a foreign class.
+    let use5 = xi1_call(5, AccessMode::USE, XI1_GRAB_DEVICE);
+    let mut denied_first = xir!(
+        "XI1 class USE before invalid class",
+        XI1_GRAB_DEVICE,
+        |_f| xi1_device_grab_body(
+            5,
+            1,
+            1,
+            &[
+                xi1_key_press_class(5),
+                xi1_key_press_class(5),
+                xi1_key_press_class(7),
+            ],
+        ),
+        5,
+        AccessMode::USE
+    );
+    denied_first.expected_calls = vec![use5];
+    let mut invalid_first = xir!(
+        "XI1 invalid class before denied USE",
+        XI1_GRAB_DEVICE,
+        |_f| xi1_device_grab_body(5, 1, 1, &[xi1_key_press_class(7), xi1_key_press_class(5)],),
+        5,
+        AccessMode::USE
+    );
+    invalid_first.expected_calls.clear();
+    invalid_first.expected_denied_calls = Some(Vec::new());
+    invalid_first.expected_denial = Some(xi1_bad_class_precedence);
+    let mut zero_mask = xir!(
+        "XI1 zero-mask class",
+        XI1_GRAB_DEVICE,
+        |_f| xi1_device_grab_body(5, 1, 1, &[xi1_class(5, 0xff)]),
+        5,
+        AccessMode::GRAB
+    );
+    zero_mask.expected_calls = vec![xi1_call(5, AccessMode::GRAB, XI1_GRAB_DEVICE)];
+
+    let use5_key = xi1_call(5, AccessMode::USE, XI1_GRAB_DEVICE_KEY);
+    let mut key_order = xir!(
+        "XI1 passive key USE before invalid class",
+        XI1_GRAB_DEVICE_KEY,
+        |_f| xi1_key_grab_body(
+            5,
+            3,
+            24,
+            0,
+            1,
+            &[xi1_key_press_class(5), xi1_key_press_class(7)],
+        ),
+        5,
+        AccessMode::USE
+    );
+    key_order.expected_calls = vec![use5_key];
+    let use4_button = xi1_call(4, AccessMode::USE, XI1_GRAB_DEVICE_BUTTON);
+    let mut button_order = xir!(
+        "XI1 passive button USE before invalid class",
+        XI1_GRAB_DEVICE_BUTTON,
+        |_f| xi1_button_grab_body(
+            4,
+            3,
+            1,
+            0,
+            1,
+            &[xi1_button_press_class(4), xi1_button_press_class(7)],
+        ),
+        4,
+        AccessMode::USE
+    );
+    button_order.expected_calls = vec![use4_button];
+    access_device::device_rows(&[
+        denied_first,
+        invalid_first,
+        zero_mask,
+        key_order,
+        button_order,
+    ]);
+}
+
+#[test]
+fn xi1_ungrabs_and_allow_check_before_changing_grab_state() {
+    // Mutations: check after active/passive release or allow thaw, check a modifier device, or omit AllowDeviceEvents.
+    access_device::device_rows(&[
+        xir!(
+            "XI1 ungrab device denied",
+            XI1_UNGRAB_DEVICE,
+            seed_xi1_active_owned,
+            |_f| xi1_ungrab_device_body(4),
+            4,
+            AccessMode::GET_ATTR
+        ),
+        xir!(
+            "XI1 ungrab key denied",
+            XI1_UNGRAB_DEVICE_KEY,
+            seed_xi1_key_owned,
+            |_f| xi1_ungrab_key_body(5),
+            5,
+            AccessMode::GRAB
+        ),
+        xir!(
+            "XI1 ungrab button denied",
+            XI1_UNGRAB_DEVICE_BUTTON,
+            seed_xi1_button_owned,
+            |_f| xi1_ungrab_button_body(4),
+            4,
+            AccessMode::GRAB
+        ),
+        xir!(
+            "XI1 allow denied before thaw",
+            XI1_ALLOW_DEVICE_EVENTS,
+            seed_xi1_active_sync,
+            |_f| xi1_allow_body(0, 4),
+            4,
+            AccessMode::GET_ATTR
+        ),
+    ]);
+}
+
+#[test]
+fn xi1_passive_grab_conflict_precedes_device_grab_denial() {
+    // Mutation: ask GRAB before the foreign-client BadAccess conflict check.
+    let use5 = xi1_call(5, AccessMode::USE, XI1_GRAB_DEVICE_KEY);
+    let mut row = xir!(
+        "XI1 key foreign conflict",
+        XI1_GRAB_DEVICE_KEY,
+        seed_xi1_key_other,
+        |_f| xi1_key_grab_body(5, 3, 24, 1, 1, &[xi1_key_press_class(5)]),
+        5,
+        AccessMode::GRAB
+    );
+    row.expected_calls = vec![use5];
+    row.expected_denial = Some(bad_access_precedence);
+    access_device::device_rows(&[row]);
+}

@@ -327,7 +327,7 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             minor,
             access_request,
         ),
-        14 => handle_xi1_ungrab_device(state, client_id, sequence, body, minor),
+        14 => handle_xi1_ungrab_device(state, client_id, sequence, body, minor, access_request),
         15 => handle_xi1_grab_device_key(state, client_id, sequence, body, minor, access_request),
         16 => handle_xi1_ungrab_device_key(state, client_id, sequence, body, minor, access_request),
         17 => {
@@ -336,7 +336,15 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
         18 => {
             handle_xi1_ungrab_device_button(state, client_id, sequence, body, minor, access_request)
         }
-        19 => handle_xi1_allow_device_events(state, backend, client_id, sequence, body, minor),
+        19 => handle_xi1_allow_device_events(
+            state,
+            backend,
+            client_id,
+            sequence,
+            body,
+            minor,
+            access_request,
+        ),
         20 => handle_xi1_get_device_focus(
             state,
             client_id,

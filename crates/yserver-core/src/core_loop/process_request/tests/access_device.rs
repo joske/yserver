@@ -61,7 +61,7 @@ pub(super) struct DeviceRow {
     pub(super) denial: DenialScript,
     observe: FixtureAction,
     pub(super) expected_calls: Vec<DeviceCall>,
-    expected_denied_calls: Option<Vec<DeviceCall>>,
+    pub(super) expected_denied_calls: Option<Vec<DeviceCall>>,
     pub(super) expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
 }
 
