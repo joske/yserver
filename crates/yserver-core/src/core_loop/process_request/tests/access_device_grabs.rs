@@ -3,6 +3,7 @@ use super::{
         self, BodyBuilder, DeviceOutput, DeviceRow, DeviceRun, FixtureAction, core_opcodes,
         no_action, row,
     },
+    access_input_support::register_physical_pointer,
     access_notify_support::NotifyFixture,
 };
 use crate::{
@@ -257,9 +258,6 @@ fn xi2_passive_body(
 fn p_button(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(4, 0, 1, 0, 1, &[0])
 }
-fn p_key(_f: &mut NotifyFixture) -> Vec<u8> {
-    xi2_passive_body(3, 1, 1, 0, 24, &[0])
-}
 fn p_wildcard(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(1, 0, 0, 1, 1, &[0])
 }
@@ -278,7 +276,7 @@ fn seed_passive_grab(f: &mut NotifyFixture, body: Vec<u8>) {
 }
 fn seed_passive(f: &mut NotifyFixture, device: u16) {
     let body = match device {
-        1 => xi2_passive_body(1, 0, 1, 1, 1, &[0]),
+        2 => xi2_passive_body(1, 0, 1, 1, 1, &[0]),
         3 => xi2_passive_body(3, 1, 1, 0, 24, &[2]),
         _ => xi2_passive_body(4, 0, 1, 1, 1, &[0]),
     };
@@ -345,7 +343,7 @@ fn cursor_use_precedes_grab(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOu
 
 #[test]
 fn xi2_grabs_use_effective_modes_and_devices() {
-    // Mutations: count a slave's paired mode; FORCE a keyboard; use the button paired mode; ignore a key paired mode.
+    // Mutations: count a slave's paired mode; FORCE a keyboard; use the button paired mode.
     let grab = AccessMode::GRAB;
     let freeze = grab | AccessMode::FREEZE;
     let cursor_force = freeze | AccessMode::FORCE;
@@ -354,7 +352,6 @@ fn xi2_grabs_use_effective_modes_and_devices() {
         xir!("G4 slave sync", 51, g_slave, 4, grab),
         xir!("G3 keyboard", 51, seed_cursor, g_keyboard, 3, freeze),
         xir!("P4 button", 54, p_button, 4, grab),
-        xir!("P3 key", 54, p_key, 3, freeze),
     ]);
 }
 
@@ -374,14 +371,21 @@ fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
     access_device::device_rows(&[
         xir!("P1 own", 54, seed_passive, p_wildcard, 2, freeze),
         xir!("P0 all", 54, p_all, 0, grab),
-        xir!("P6 Enter", 54, p_enter, u16::MAX, grab),
+        xir!(
+            "P6 Enter",
+            54,
+            |f, _| register_physical_pointer(f),
+            p_enter,
+            u16::MAX,
+            grab
+        ),
         xir!("U1 wildcard", 55, u_wildcard, u16::MAX, grab),
     ]);
 }
 
 #[test]
 fn xi2_passive_key_checks_once_before_removing_any_modifier() {
-    // Mutations: check once per modifier or after the first retain.
+    // Mutations: ignore a key's paired mode, check once per modifier, or check after the first retain.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     access_device::device_rows(&[xir!("P3 3 mods", 54, seed_passive, p_many, 3, freeze)]);
 }

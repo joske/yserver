@@ -176,8 +176,9 @@ pub(super) fn handle_xi_grab_device(
             role,
             crate::xinput::XiDeviceRole::MasterPointer | crate::xinput::XiDeviceRole::SlavePointer
         );
-        // Xorg Xi/xigrabdev.c:81 and dix/events.c:5283 check after window
-        // and cursor validation, before evaluating the grab status.
+        // Xorg looks up the device in Xi/xigrabdev.c:81 and checks again
+        // in dix/events.c:5283. Yserver collapses those points to one policy
+        // check after window/cursor validation and before status evaluation.
         if let crate::access::Decision::Deny(error) = state.check_device(
             client_id,
             deviceid,
@@ -307,14 +308,12 @@ pub(super) fn handle_xi_grab_device(
             // correctly a no-op — its grab is already gone).
             // Wire: body[14]=grab_mode, body[15]=paired_device_mode;
             // XI2 GrabModeSync=0 / GrabModeAsync=1.
-            let grab_mode = body.get(14).copied().unwrap_or(1);
-            let paired_mode = body.get(15).copied().unwrap_or(1);
             crate::core_loop::pointer_fanout::xi1_check_grab_for_syncs(
                 state,
                 deviceid,
                 client_id,
                 grab_mode == 0,
-                paired_mode == 0,
+                paired_device_mode == 0,
             );
             if grab_mode != 0 {
                 // The withheld sync-passive replay candidate was already
@@ -537,7 +536,7 @@ pub(super) fn handle_xi_ungrab_device(
             );
         }
     };
-    // Xorg Xi/ungrdev.c:97 checks after role lookup and before releasing
+    // Xorg Xi/xigrabdev.c:162 checks after role lookup and before releasing
     // the active grab.
     if let crate::access::Decision::Deny(error) = state.check_device(
         client_id,
@@ -1025,8 +1024,9 @@ pub(super) fn handle_xi_passive_grab_device(
         }
         if matches!(grab_type, 0 | 1) {
             let any_sync = grab_mode == 0 || (grab_type == 1 && paired_device_mode == 0);
-            // Xorg Xi/xipassivegrab.c:107 and dix/grabs.c:547 check once
-            // before replacing or storing any modifier-specific grab.
+            // Yserver checks once before replacing or storing a
+            // modifier-specific grab. Xorg resolves the device in
+            // Xi/xipassivegrab.c:107 and checks each modifier in dix/grabs.c:547.
             if let crate::access::Decision::Deny(error) = state.check_device(
                 client_id,
                 deviceid,
@@ -1174,8 +1174,9 @@ pub(super) fn handle_xi_passive_ungrab_device(
                 XI2_MAJOR_OPCODE,
             );
         }
-        // Xorg Xi/xipassivegrab.c:317 checks a concrete device after role
-        // validation and before the window check or passive-grab removal.
+        // Yserver checks the concrete device after role validation and
+        // before the window check or passive-grab removal. Xorg's matching
+        // ungrab path is in Xi/xipassivegrab.c:317.
         if let crate::access::Decision::Deny(error) =
             state.check_device(client_id, device_id, AccessMode::GRAB, Some(access_request))
         {
