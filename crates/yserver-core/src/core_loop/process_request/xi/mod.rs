@@ -588,24 +588,29 @@ fn xi2_request_has_complete_dynamic_tail(minor: u8, body: &[u8]) -> bool {
     }
 }
 
-/// Record a client's XI version the way Xorg `ProcXIQueryVersion` stores
-/// it in `XIClientRec`: the first query sets it; a later query raises it
-/// only when both the stored and the new version are 2.2 or newer
-/// ("Peter promises to never again break backward compatibility").
-/// Otherwise the stored version stays — Xorg then answers a lower request
-/// with BadValue and a higher one with the stored version; yserver keeps
-/// answering with the negotiated version, so only the stored value (what
-/// `FilterRawEvents` reads) follows Xorg here.
-fn record_xi2_client_version(state: &mut ServerState, client_id: ClientId, version: (u16, u16)) {
-    match state.xi2_client_versions.get(&client_id) {
-        None => {
+/// Negotiate a client's XI version as Xorg `ProcXIQueryVersion` does
+/// (`Xi/xiqueryversion.c:82-115`); `version` is the request capped at the
+/// server's. The first query stores it. Once both are 2.2 or newer the
+/// reply is `version` and the stored one only rises; otherwise a lower
+/// `version` is BadValue (`None`) and the reply is the stored version.
+fn negotiate_xi2_client_version(
+    state: &mut ServerState,
+    client_id: ClientId,
+    version: (u16, u16),
+) -> Option<(u16, u16)> {
+    let Some(&stored) = state.xi2_client_versions.get(&client_id) else {
+        state.xi2_client_versions.insert(client_id, version);
+        return Some(version);
+    };
+    if version >= (2, 2) && stored >= (2, 2) {
+        if version > stored {
             state.xi2_client_versions.insert(client_id, version);
         }
-        Some(&stored) => {
-            if version >= (2, 2) && stored >= (2, 2) && version > stored {
-                state.xi2_client_versions.insert(client_id, version);
-            }
-        }
+        Some(version)
+    } else if version < stored {
+        None
+    } else {
+        Some(stored)
     }
 }
 

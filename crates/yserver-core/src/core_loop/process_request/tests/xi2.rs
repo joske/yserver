@@ -3635,3 +3635,54 @@ fn a_seat_slaves_button_names_the_slave_as_its_source() {
         "raw buttons sourced from the slave: {raw:?}"
     );
 }
+
+/// A repeated XIQueryVersion answers like Xorg `ProcXIQueryVersion`
+/// (`Xi/xiqueryversion.c:82-111`): once either side is below 2.2, a lower
+/// version is BadValue and any other gets the stored version back.
+#[test]
+fn xi_query_version_repeat_answers_like_xorg() {
+    let header = RequestHeader {
+        opcode: 131,
+        data: 47,
+        length_units: 2,
+    };
+    // Some(minor) for a reply, None for BadValue, per query.
+    let answers = |minors: &[u16]| {
+        let mut state = ServerState::new();
+        let mut peer = install_client(&mut state, 1);
+        let mut backend = RecordingBackend::new();
+        minors
+            .iter()
+            .enumerate()
+            .map(|(i, minor)| {
+                let m = minor.to_le_bytes();
+                handle_xi2_request(
+                    &mut state,
+                    &mut backend,
+                    None,
+                    ClientId(1),
+                    SequenceNumber(u16::try_from(i + 1).unwrap()),
+                    header,
+                    &[2, 0, m[0], m[1]],
+                )
+                .expect("XIQueryVersion");
+                let wire = read_all_available(&mut peer);
+                match wire[0] {
+                    1 => Some(u16::from_le_bytes([wire[10], wire[11]])),
+                    0 => {
+                        assert_eq!(wire[1], x11::error::BAD_VALUE);
+                        None
+                    }
+                    other => panic!("unexpected wire type {other}"),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(answers(&[0, 1]), [Some(0), Some(0)]);
+    assert_eq!(answers(&[1, 0]), [Some(1), None]);
+    assert_eq!(answers(&[1, 3]), [Some(1), Some(1)]);
+    assert_eq!(answers(&[2, 0]), [Some(2), None]);
+    assert_eq!(answers(&[2, 3]), [Some(2), Some(3)]);
+    assert_eq!(answers(&[3, 2]), [Some(3), Some(2)]);
+    assert_eq!(answers(&[3, 9]), [Some(3), Some(4)]);
+}
