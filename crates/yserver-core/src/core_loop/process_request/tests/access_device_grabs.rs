@@ -11,7 +11,7 @@ use crate::{
     backend::CursorHandle,
     resources::ROOT_WINDOW,
 };
-use yserver_protocol::x11::{self, ClientId, ResourceId};
+use yserver_protocol::x11::{self, ClientId, ResourceId, xfixes};
 
 const CLIENT: ClientId = ClientId(1);
 const OTHER: ClientId = ClientId(2);
@@ -869,4 +869,190 @@ fn xi1_passive_grab_conflict_precedes_device_grab_denial() {
     row.expected_calls = vec![use5];
     row.expected_denial = Some(bad_access_precedence);
     access_device::device_rows(&[row]);
+}
+
+const XFIXES_MAJOR: u8 = crate::nested::XFIXES_MAJOR_OPCODE;
+const XFIXES_CREATE: RequestOpcodes = RequestOpcodes {
+    major: XFIXES_MAJOR,
+    minor: xfixes::CREATE_POINTER_BARRIER,
+};
+fn xrow(name: &'static str, body: BodyBuilder, device: u16) -> DeviceRow {
+    row(
+        name,
+        negotiate_xfixes5,
+        XFIXES_CREATE,
+        body,
+        device,
+        AccessMode::READ,
+        no_action,
+    )
+}
+fn xi_barrier_body(_f: &mut NotifyFixture, devices: &[u16]) -> Vec<u8> {
+    let mut body = vec![
+        0, 1, 0x51, 0, 0, 1, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    body.extend_from_slice(&(devices.len() as u16).to_le_bytes());
+    for device in devices {
+        body.extend_from_slice(&device.to_le_bytes());
+    }
+    body.resize(body.len().div_ceil(4) * 4, 0);
+    body
+}
+fn negotiate_xfixes5(f: &mut NotifyFixture, _device: u16) {
+    f.dispatch(
+        CLIENT,
+        1,
+        XFIXES_MAJOR,
+        xfixes::QUERY_VERSION,
+        &[5, 0, 0, 0, 0, 0, 0, 0],
+    );
+}
+
+#[test]
+fn pointer_barrier_create_checks_once_after_each_device_validates() {
+    // Mutations: check an empty list, repeat per entry, skip aliases, defer until after the list, or check before device validation.
+    access_device::device_rows(&[
+        xrow("device 2", |f| xi_barrier_body(f, &[2]), 2),
+        xrow("empty", |f| xi_barrier_body(f, &[]), u16::MAX),
+        xrow("aliases", |f| xi_barrier_body(f, &[1, 1]), 2),
+        xrow("invalid first", |f| xi_barrier_body(f, &[5, 2]), u16::MAX),
+        xrow("alias invalid", |f| xi_barrier_body(f, &[0, 5]), 2),
+    ]);
+}
+
+const BARRIER_ONE: u32 = 0x0051_00b1;
+const BARRIER_TWO: u32 = 0x0051_00b2;
+const EVENT_ONE: u32 = 0x1101;
+const EVENT_TWO: u32 = 0x2202;
+
+fn barrier_release_setup(f: &mut NotifyFixture, _device: u16) {
+    let mut barrier = crate::server::PointerBarrier {
+        owner: CLIENT,
+        window: ROOT_WINDOW,
+        x1: 0,
+        y1: 0,
+        x2: 100,
+        y2: 0,
+        directions: 0,
+        devices: Vec::new(),
+        hit: false,
+        seen: false,
+        event_id: EVENT_ONE,
+        release_event_id: 0,
+        last_timestamp: 0,
+    };
+    f.state
+        .pointer_barriers
+        .insert(BARRIER_ONE, barrier.clone());
+    barrier.event_id = EVENT_TWO;
+    f.state.pointer_barriers.insert(BARRIER_TWO, barrier);
+}
+fn release_entries(_f: &mut NotifyFixture) -> Vec<u8> {
+    [
+        3, 0, 0, 0, 0, 0, 0, 0, 0xb1, 0, 0x51, 0, 1, 0x11, 0, 0, 1, 0, 0, 0, 0xb2, 0, 0x51, 0, 2,
+        0x22, 0, 0, 2, 0, 0, 0, 0xb1, 0, 0x51, 0, 1, 0x11, 0, 0,
+    ]
+    .to_vec()
+}
+fn second_barrier_release_denied(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let mut expected = access_device::expected_device_denial(row, runs);
+    expected.barriers[0].1 = EVENT_ONE;
+    use super::extensions::ExtensionHook::{Device, Dispatch, Resource};
+    let calls: Vec<_> = runs[2]
+        .calls
+        .iter()
+        .filter(|call| call.hook != Dispatch)
+        .map(|call| {
+            (
+                call.hook,
+                call.device,
+                call.target.as_ref().map(|target| target.id.0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (Device, Some(2), None),
+            (Resource, None, Some(BARRIER_ONE)),
+            (Device, Some(2), None),
+        ],
+        "Mutation: preflight, check after write/resource lookup, or deduplicate/skip an alias"
+    );
+    expected
+}
+
+#[test]
+fn barrier_release_checks_each_entry_before_its_resource_and_write() {
+    // Mutations: preflight entries, check after the release write or barrier resource check, deduplicate aliases, or skip alias ids 0/1.
+    let mut row = xi_row(
+        "barrier release per entry",
+        61,
+        barrier_release_setup,
+        release_entries,
+        2,
+        AccessMode::READ,
+    );
+    let device_call = (CLIENT, 2, AccessMode::READ, Some(xi_opcodes(61)));
+    row.expected_calls = vec![device_call; 3];
+    row.expected_denied_calls = Some(vec![device_call; 2]);
+    row.denial.deny_matching_device_call = Some(1);
+    row.expected_denial = Some(second_barrier_release_denied);
+    access_device::device_rows(&[row]);
+}
+
+fn hierarchy_body(change_type: u16, device: u16, return_mode: u8) -> Vec<u8> {
+    let remove = change_type == 2;
+    let mut body = vec![1, 0, 0, 0];
+    body.extend(change_type.to_le_bytes());
+    body.extend((if remove { 3_u16 } else { 2 }).to_le_bytes());
+    body.extend(device.to_le_bytes());
+    body.extend(if remove {
+        [return_mode, 0, 0, 0]
+    } else {
+        [2, 0, 0, 0]
+    });
+    if remove {
+        body.extend([0, 0]);
+    }
+    body
+}
+fn add_master_body(_f: &mut NotifyFixture) -> Vec<u8> {
+    hierarchy_body(1, 0, 0)
+}
+fn hrow(name: &'static str, body: BodyBuilder, device: u16, mode: AccessMode) -> DeviceRow {
+    row(
+        name,
+        no_action,
+        xi_opcodes(43),
+        body,
+        device,
+        mode,
+        no_action,
+    )
+}
+macro_rules! hierarchy_body_fn {
+    ($name:ident, $kind:expr, $device:expr, $mode:expr) => {
+        fn $name(_f: &mut NotifyFixture) -> Vec<u8> {
+            hierarchy_body($kind, $device, $mode)
+        }
+    };
+}
+hierarchy_body_fn!(remove_master4, 2, 4, 1);
+hierarchy_body_fn!(attach_slave4, 3, 4, 0);
+hierarchy_body_fn!(detach_slave4, 4, 4, 0);
+hierarchy_body_fn!(remove_unknown, 2, 99, 1);
+hierarchy_body_fn!(remove_bad_mode, 2, 4, 0);
+
+#[test]
+fn hierarchy_checks_only_valid_operands_after_return_mode_validation() {
+    // Mutations: check after BadDevice, check invalid ids/AddMaster, omit an Attach/Detach arm, use the wrong mode, or check before bad return_mode.
+    access_device::device_rows(&[
+        hrow("Remove slave", remove_master4, 4, AccessMode::DESTROY),
+        hrow("Attach", attach_slave4, 4, AccessMode::MANAGE),
+        hrow("Detach", detach_slave4, 4, AccessMode::MANAGE),
+        hrow("unknown", remove_unknown, u16::MAX, AccessMode::DESTROY),
+        hrow("Add", add_master_body, u16::MAX, AccessMode::MANAGE),
+        hrow("bad mode", remove_bad_mode, u16::MAX, AccessMode::DESTROY),
+    ]);
 }

@@ -1,5 +1,5 @@
 use crate::{
-    access::{EventBatch, EventDescription, EventSubject},
+    access::{Decision, EventBatch, EventDescription, EventSubject},
     backend::{Backend, OriginContext},
     core_loop::{
         fanout::fanout_event_to_clients_with_receive,
@@ -1234,6 +1234,8 @@ pub(super) fn handle_xfixes_request(
                     ResourceKind::Window,
                     AccessMode::READ
                 );
+                // Xorg `Xi/xibarriers.c:594` validates each id before its device read.
+                let mut checked_barrier_device = false;
                 for &d in &req.devices {
                     if !(d == 0 || d == 1 || d == 2) {
                         return emit_x11_error_with_minor(
@@ -1245,6 +1247,23 @@ pub(super) fn handle_xfixes_request(
                             u16::from(x11xfixes::CREATE_POINTER_BARRIER),
                             XFIXES_MAJOR_OPCODE,
                         );
+                    }
+                    if !checked_barrier_device {
+                        checked_barrier_device = true;
+                        if let Decision::Deny(error) = state.check_device(
+                            client_id,
+                            crate::xinput::DEVICEID_MASTER_POINTER,
+                            crate::access::AccessMode::READ,
+                            Some(access_request),
+                        ) {
+                            return crate::core_loop::process_request::emit_device_access_denial(
+                                state,
+                                client_id,
+                                sequence,
+                                access_request,
+                                error,
+                            );
+                        }
                     }
                 }
                 if state.xid_occupied(req.barrier) {

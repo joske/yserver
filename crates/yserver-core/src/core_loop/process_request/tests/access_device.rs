@@ -18,6 +18,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     hash::Hash,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use yserver_protocol::x11::{
     self, AtomId, ClientByteOrder, ClientId, RequestHeader, SequenceNumber,
@@ -50,6 +51,7 @@ pub(super) type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>)
 #[derive(Clone, Copy)]
 pub(super) struct DenialScript {
     pub(super) device_mode: Option<(u16, AccessMode)>,
+    pub(super) deny_matching_device_call: Option<usize>,
     error: DenyError,
     errors_by_call: Option<&'static [DenyError]>,
 }
@@ -61,7 +63,7 @@ pub(super) struct DeviceRow {
     pub(super) denial: DenialScript,
     observe: FixtureAction,
     pub(super) expected_calls: Vec<DeviceCall>,
-    expected_denied_calls: Option<Vec<DeviceCall>>,
+    pub(super) expected_denied_calls: Option<Vec<DeviceCall>>,
     pub(super) expected_denial: Option<fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput>,
 }
 
@@ -70,11 +72,13 @@ pub(super) struct DeviceOutput {
     pub(super) request_streams: Streams,
     observe_streams: Streams,
     effects: String,
+    pub(super) barriers: Vec<(u32, u32)>,
 }
 pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
     before_effects: String,
+    pub(super) before_barriers: Vec<(u32, u32)>,
     pub(super) calls: Vec<RecordedExtensionCheck>,
     floating_keyboard_syncs: usize,
 }
@@ -360,10 +364,21 @@ fn denied_error_stream(row: &DeviceRow) -> Streams {
         (ClientId(3), Vec::new()),
     ]
 }
+fn barrier_snapshot(fixture: &NotifyFixture) -> Vec<(u32, u32)> {
+    let mut barriers: Vec<_> = fixture
+        .state
+        .pointer_barriers
+        .iter()
+        .map(|(&id, barrier)| (id, barrier.release_event_id))
+        .collect();
+    barriers.sort_unstable();
+    barriers
+}
 fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     let mut fixture = NotifyFixture::new();
     fixture.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
     (row.setup)(&mut fixture, row.device);
+    let before_barriers = barrier_snapshot(&fixture);
     let clients = peers(&fixture);
     let _ = drain_streams(&mut fixture, &clients);
     let (pre_observe_streams, before_effects, pre_observer_call_start) = if policy {
@@ -393,12 +408,19 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
 
     let calls = if policy {
         let script = row.denial;
+        let matching_device_calls = AtomicUsize::new(0);
         Some(fixture.install_policy(move |index, call| {
-            if deny
-                && call.hook == ExtensionHook::Device
+            let matching_device = call.hook == ExtensionHook::Device
                 && script.device_mode.is_none_or(|(device, mode)| {
                     call.device == Some(device) && call.mode == Some(mode)
-                })
+                });
+            let matching_ordinal =
+                matching_device.then(|| matching_device_calls.fetch_add(1, Ordering::Relaxed));
+            if deny
+                && matching_device
+                && script
+                    .deny_matching_device_call
+                    .is_none_or(|ordinal| matching_ordinal == Some(ordinal))
             {
                 Decision::Deny(
                     script
@@ -441,11 +463,13 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         request_streams,
         observe_streams,
         effects: effects(&fixture),
+        barriers: barrier_snapshot(&fixture),
     };
     DeviceRun {
         output,
         pre_observe_streams,
         before_effects,
+        before_barriers,
         calls: calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone()),
         floating_keyboard_syncs: syncs_after_requests - syncs_before_requests,
     }
@@ -510,6 +534,7 @@ pub(super) fn row(
         }],
         denial: DenialScript {
             device_mode: (device != u16::MAX).then_some((device, mode)),
+            deny_matching_device_call: None,
             error: DENIAL,
             errors_by_call: None,
         },
@@ -655,6 +680,7 @@ fn query_keymap_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
         ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -672,6 +698,7 @@ fn empty_modifier_mapping_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> Dev
         ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -694,6 +721,7 @@ fn modifier_mapping_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -737,6 +765,7 @@ fn keyboard_control_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutp
         ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -1752,6 +1781,7 @@ fn expected_send_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput 
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -1785,6 +1815,7 @@ pub(super) fn expected_device_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> 
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -1826,6 +1857,7 @@ fn expected_xtest_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -2228,6 +2260,7 @@ fn expected_query_pointer_redaction(row: &DeviceRow, runs: [&DeviceRun; 3]) -> D
         ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -2451,6 +2484,7 @@ fn expected_core_focus_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceO
         ],
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 
@@ -2460,6 +2494,7 @@ fn expected_xi_focus_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOut
         request_streams: denied_error_stream(row),
         observe_streams: runs[0].pre_observe_streams.clone(),
         effects: runs[0].before_effects.clone(),
+        barriers: runs[0].before_barriers.clone(),
     }
 }
 

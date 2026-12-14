@@ -524,6 +524,21 @@ pub(super) fn handle_xi_barrier_release_pointer(
                         XI2_MAJOR_OPCODE,
                     );
                 }
+                // Xorg `Xi/xibarriers.c:903`: after id validation, before barrier lookup.
+                if let Decision::Deny(error) = state.check_device(
+                    client_id,
+                    crate::xinput::DEVICEID_MASTER_POINTER,
+                    AccessMode::READ,
+                    Some(access_request),
+                ) {
+                    return crate::core_loop::process_request::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
+                }
                 if !state.pointer_barriers.contains_key(&barrier_id) {
                     return emit_x11_error_with_minor(
                         state,

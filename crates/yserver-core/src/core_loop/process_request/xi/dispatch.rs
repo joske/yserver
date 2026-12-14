@@ -471,7 +471,9 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             access_request,
             body,
         ),
-        43 => handle_xi_change_hierarchy(state, client_id, sequence, byte_order, body),
+        43 => {
+            handle_xi_change_hierarchy(state, client_id, sequence, byte_order, body, access_request)
+        }
         49 => handle_xi_set_focus(state, client_id, sequence, body, access_request),
         // Every minor in 1..=XINPUT_LAST_REQUEST has an arm above; like
         // Xorg's ProcIDispatch, anything else is BadRequest.
