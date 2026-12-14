@@ -171,10 +171,6 @@ mod tests {
     /// The handler keeps std's stack-overflow report wherever std makes one; std
     /// alone is the baseline because FreeBSD CI showed no report from a forked child.
     #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "on macOS CI the child's overflow never reached the handler; cause unknown"
-    )]
     fn stack_overflow_is_still_reported() {
         const REPORT: &str = "has overflowed its stack";
         let (_, std_alone) = in_child(false, "overflow");
