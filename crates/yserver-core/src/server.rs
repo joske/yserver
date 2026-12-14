@@ -4737,19 +4737,22 @@ fn pointer_event_fanout_inner(
         }
     }
 
+    // One matrix lookup for every raw copy.
+    let raw_delta = (f64::from(event.raw_dx), f64::from(event.raw_dy));
+    let (val_x, val_y) = if xi2_raw_targets.is_empty() {
+        raw_delta
+    } else {
+        state.lock().ok().map_or(raw_delta, |state| {
+            crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin)
+                .relative(raw_delta.0, raw_delta.1)
+        })
+    };
     for target in xi2_raw_targets {
         let Some(raw_evtype) = xi2_raw_evtype else {
             break;
         };
         let seq = SequenceNumber(target.last_sequence.load(Ordering::Relaxed));
         let mut buf = Vec::with_capacity(68);
-        let (val_x, val_y) = state.lock().ok().map_or(
-            (f64::from(event.raw_dx), f64::from(event.raw_dy)),
-            |state| {
-                crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin)
-                    .relative(f64::from(event.raw_dx), f64::from(event.raw_dy))
-            },
-        );
         x11::encode_xi2_raw_event(
             &mut buf,
             target.byte_order,

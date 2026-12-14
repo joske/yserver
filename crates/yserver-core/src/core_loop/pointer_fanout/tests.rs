@@ -2481,6 +2481,47 @@ fn xi2_raw_motion_carries_fractional_transformed_value() {
     assert_eq!(&raw[14..18], &[1, 0, 1, 0], "axisvalues_raw 1");
 }
 
+/// The nested-host fanout writes the same FP3232 raw value to every
+/// selector, from one CTM lookup.
+#[test]
+fn nested_xi2_raw_motion_carries_fractional_transformed_value() {
+    let mut state = ServerState::new();
+    let mut peers = [install_client(&mut state, 1), install_client(&mut state, 2)];
+    state
+        .xi_devices
+        .device_mut(XI2_MASTER_POINTER_DEVICE_ID)
+        .expect("master")
+        .transform = crate::xinput::DeviceTransform {
+        m: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0],
+    };
+    for id in [1, 2] {
+        let client = state.clients.get_mut(&id).expect("client");
+        client
+            .xi2_masks
+            .insert((ROOT_WINDOW, XI2_MASTER_POINTER_DEVICE_ID), 1 << 17);
+    }
+    let mut event = motion_event();
+    event.origin = crate::core_loop::InputOrigin::NestedHost;
+    event.host_xid = 0xCAFE;
+    event.raw_dx = 1;
+    event.raw_dy = 3;
+    crate::server::pointer_event_fanout(
+        &std::sync::Mutex::new(state),
+        &HostXidMap::from([(0xCAFE, ROOT_WINDOW)]),
+        event,
+    );
+    for peer in &mut peers {
+        let bytes = read_all_available(peer);
+        assert_eq!(bytes.len(), 72, "one RawMotion");
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(
+            (10..18).map(word).collect::<Vec<_>>(),
+            [0, 0x8000_0000, 1, 0x8000_0000, 1, 0, 3, 0],
+            "axisvalues 0.5, 1.5; raw 1, 3"
+        );
+    }
+}
+
 #[test]
 fn xi2_raw_buttons_use_both_device_forms_per_selection() {
     let mut state = ServerState::new();
