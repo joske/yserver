@@ -1529,6 +1529,7 @@ fn coordinate_transform_matrix_scales_motion_and_keeps_raw_delta() {
             dx: 0,
             dy: 0,
             motion_delta: None,
+            device_axes: None,
         },
     );
     let (cx, cy) = (backend.core.cursor_x, backend.core.cursor_y);
@@ -1553,6 +1554,7 @@ fn coordinate_transform_matrix_scales_motion_and_keeps_raw_delta() {
             dx: 10,
             dy: 20,
             motion_delta: Some([10.0, 20.0]),
+            device_axes: None,
         },
     );
     assert_eq!(
@@ -1575,6 +1577,7 @@ fn coordinate_transform_matrix_scales_motion_and_keeps_raw_delta() {
         10,
         20,
         InputOrigin::Physical(source),
+        None,
     );
     let emitted = std::mem::take(&mut backend.core.pending_pointer_events);
     let motion = emitted
@@ -1646,6 +1649,7 @@ fn ctm_property_write_drives_motion_transform() {
             dx: 4,
             dy: 0,
             motion_delta: Some([4.0, 0.0]),
+            device_axes: None,
         },
     );
     assert_eq!(
@@ -1674,6 +1678,7 @@ fn ctm_property_write_drives_motion_transform() {
                 dx: 10,
                 dy: 20,
                 motion_delta: Some([10.0, 20.0]),
+                device_axes: None,
             },
         );
         assert_eq!(
