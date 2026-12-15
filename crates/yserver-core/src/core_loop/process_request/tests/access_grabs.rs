@@ -458,7 +458,8 @@ fn task8_core_resource_requests_ask_in_protocol_order() {
             );
             assert_eq!(recorded[checks.len()].hook, ExtensionHook::Device);
             let device_mode = match opcode {
-                26 => AccessMode::GRAB | AccessMode::FREEZE | AccessMode::FORCE,
+                // Mutation: dropping FORCE for cursor-bearing GrabButton loses this mode bit.
+                26 | 28 => AccessMode::GRAB | AccessMode::FREEZE | AccessMode::FORCE,
                 42 => AccessMode::SET_FOCUS,
                 _ => AccessMode::GRAB | AccessMode::FREEZE,
             };

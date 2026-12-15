@@ -829,26 +829,35 @@ yserver's handlers in the plan, with these rules:
 - *Grabs* are authorized when they are established, for core, XI1 and XI2,
   with the grab yserver actually stores. Every request asks `GRAB` on the
   device it grabs, plus `FREEZE` when a mode yserver keeps is synchronous, plus
-  `FORCE` only where yserver keeps a cursor. Active grabs (`GrabPointer`,
+  `FORCE` where yserver keeps a cursor, and on core `GrabButton` when the
+  request carries a cursor (`dix/events.c:5815`), although yserver discards it.
+  Active grabs (`GrabPointer`,
   `GrabKeyboard`, XI1 `GrabDevice`, `XIGrabDevice`) ask once, after the
   existing request validation and before the grab status is evaluated, as
-  Xorg's active-grab helper does (`dix/events.c:5269-5283`). Passive grabs (core
-  `GrabButton`/`GrabKey`, XI1 `GrabDeviceButton`/`GrabDeviceKey`,
-  `XIPassiveGrabDevice`) ask once, after the existing conflict detection and
-  before the first modifier is replaced or stored (XI2 has no conflict pass and
-  starts each modifier with a removal, so its check runs before the first
-  removal), as Xorg's insertion check does
-  (`dix/grabs.c:529-547`): `GRAB`, plus `FREEZE` when a stored mode is
-  synchronous, and no `FORCE`. yserver discards the cursor of both passive
-  button forms, so Xorg's earlier cursor-bearing stages
-  (`dix/events.c:5805`; `Xi/xipassivegrab.c:213`, which adds `FORCE` at
-  `Xi/exevents.c:2513`) collapse into this one check. An XI2 passive button
-  grab's `FREEZE` follows only its own mode, because yserver stores its paired
-  mode as async; an XI2 passive key grab stores both modes and asks `FREEZE`
-  when either is synchronous. An XI2 passive grab on `XIAllMasterDevices`
+  Xorg's active-grab helper does (`dix/events.c:5269-5283`). Passive checks
+  follow each request's Xorg order: core `GrabButton` asks after cursor
+  validation and before `AddPassiveGrabToList` checks foreign conflicts
+  (`dix/events.c:5815-5828`, `dix/grabs.c:535`); Xorg's XI1
+  `GrabDeviceButton` and `GrabDeviceKey` ask during device lookup before their
+  conflict checks (`Xi/grabdevb.c:114`, `Xi/grabdevk.c:112`) and again before
+  insertion (`Xi/exevents.c:2518`, `:2574`). yserver combines those XI1
+  stages into one grab check after its existing validation and before conflict
+  detection; `GrabDeviceButton` has no cursor field. Core `GrabKey` keeps its
+  check after foreign conflicts and before insertion (`dix/grabs.c:547`).
+  `XIPassiveGrabDevice` checks before its first modifier removal; Xorg resolves
+  the device before the modifier loop (`Xi/xipassivegrab.c:102-112`, `:183-218`). It has no
+  separate conflict pass. Each asks `GRAB`, plus `FREEZE` when a stored mode is
+  synchronous. In yserver, XI1 and XI2 passive grabs ask no `FORCE`; it discards the
+  cursor of XI2 passive button grabs, and Xorg's XI2 cursor-bearing stage is
+  `Xi/xipassivegrab.c:213` (which adds `FORCE` at `Xi/exevents.c:2513`). An
+  XI2 passive button grab's `FREEZE` follows only its own mode, because yserver
+  stores its paired mode as async; an XI2 passive key grab stores both modes
+  and asks `FREEZE` when either is synchronous. An XI2 passive grab on `XIAllMasterDevices`
   checks the master yserver stores it on; one on `XIAllDevices` is stored as
   selector 0 and can match any device, so it is checked once on
-  `XIAllDevices` itself. A denial fails the whole request with the policy's
+  `XIAllDevices` itself. A per-device grab policy (PR 6) needs an explicit
+  rule for selector 0, since the grab is authorized once on selector 0 and can
+  later match any device. A denial fails the whole request with the policy's
   error; Xorg checks per modifier at its lower stage and can fail earlier at
   its concrete lookup (`Xi/xipassivegrab.c:107`). The single check, the
   collapsed stages and the whole-request denial are yserver rules. XI2 passive

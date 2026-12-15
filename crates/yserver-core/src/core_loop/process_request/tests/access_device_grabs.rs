@@ -64,6 +64,11 @@ fn button_sync(_f: &mut NotifyFixture) -> Vec<u8> {
 fn btn_async(_f: &mut NotifyFixture) -> Vec<u8> {
     button_body(1, 1)
 }
+fn button_async_cursorless(f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = btn_async(f);
+    body[12..16].fill(0);
+    body
+}
 fn key_sync(_f: &mut NotifyFixture) -> Vec<u8> {
     key_body(1, 0)
 }
@@ -131,15 +136,9 @@ fn bad_cursor_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutpu
     assert_eq!(error_code, x11::error::BAD_CURSOR);
     runs[0].output.clone()
 }
-fn bad_access_precedence(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    let error_code = runs[0].output.request_streams[0].1[1];
-    assert_eq!(error_code, x11::error::BAD_ACCESS);
-    runs[0].output.clone()
-}
-
 #[test]
 fn core_grabs_check_device_modes_before_status_or_effects() {
-    // Mutations: omit/wrong hook, device or mode, passive FORCE, late effects, status, seed, or precedence.
+    // Mutations: omit/wrong hook, device or mode, late effects, status, seed, or precedence.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     let grab = AccessMode::GRAB;
     let pointer_force = AccessMode::GRAB | AccessMode::FORCE;
@@ -147,15 +146,33 @@ fn core_grabs_check_device_modes_before_status_or_effects() {
     let mut bad_cursor = core_row("BadCursor", no_action, 26, pointer_bad, 2, pointer_force);
     bad_cursor.expected_calls.clear();
     bad_cursor.expected_denial = Some(bad_cursor_precedence);
-    let mut conflict = core_row("conflict", btn_conflict, 28, btn_async, 2, grab);
-    conflict.expected_calls.clear();
-    conflict.expected_denial = Some(bad_access_precedence);
+    let mut conflict = core_row("conflict", btn_conflict, 28, btn_async, 2, pointer_force);
+    // Mutation: moving GrabButton's check below the conflict reports BadAccess instead.
+    conflict.expected_calls = vec![(CLIENT, 2, pointer_force, Some(core_opcodes(28)))];
+    conflict.expected_denial = Some(access_device::expected_device_denial);
     let pointer_status = core_row("ptr status", active_setup, 26, ptr_async, 2, grab);
     let keyboard_status = core_row("kbd status", active_setup, 31, keyboard_async, 3, grab);
     access_device::device_rows(&[
         core_row("pointer", seed_cursor, 26, ptr_sync, 2, pointer_sync_force),
         core_row("keyboard", no_action, 31, keyboard_sync, 3, freeze),
-        core_row("button", button_regrab_setup, 28, button_sync, 2, freeze),
+        // Mutation: dropping FORCE for a cursor-bearing core GrabButton loses this mode bit.
+        core_row(
+            "button",
+            button_regrab_setup,
+            28,
+            button_sync,
+            2,
+            pointer_sync_force,
+        ),
+        // Mutation: replace `cursor.0 != 0` with `true`; this row must stay GRAB-only.
+        core_row(
+            "button async cursorless",
+            no_action,
+            28,
+            button_async_cursorless,
+            2,
+            grab,
+        ),
         core_row("key", key_regrab_setup, 33, key_sync, 3, freeze),
         pointer_status,
         keyboard_status,
@@ -887,10 +904,11 @@ fn xi1_ungrabs_and_allow_check_before_changing_grab_state() {
 }
 
 #[test]
-fn xi1_passive_grab_conflict_precedes_device_grab_denial() {
-    // Mutation: ask GRAB before the foreign-client BadAccess conflict check.
+fn xi1_passive_device_denial_precedes_foreign_grab_conflict() {
+    // Mutation: moving either XI1 passive check below conflict returns BadAccess first.
     let use5 = xi1_call(5, AccessMode::USE, XI1_GRAB_DEVICE_KEY);
-    let mut row = xir!(
+    // Mutation: putting GrabDeviceKey's check after conflict drops this GRAB call.
+    let mut key = xir!(
         "XI1 key foreign conflict",
         XI1_GRAB_DEVICE_KEY,
         seed_xi1_key_other,
@@ -898,9 +916,22 @@ fn xi1_passive_grab_conflict_precedes_device_grab_denial() {
         5,
         AccessMode::GRAB
     );
-    row.expected_calls = vec![use5];
-    row.expected_denial = Some(bad_access_precedence);
-    access_device::device_rows(&[row]);
+    key.expected_calls = vec![use5, xi1_call(5, AccessMode::GRAB, XI1_GRAB_DEVICE_KEY)];
+    key.expected_denial = Some(access_device::expected_device_denial);
+
+    let use4 = xi1_call(4, AccessMode::USE, XI1_GRAB_DEVICE_BUTTON);
+    // Mutation: putting GrabDeviceButton's check after conflict drops this GRAB call.
+    let mut button = xir!(
+        "XI1 button foreign conflict",
+        XI1_GRAB_DEVICE_BUTTON,
+        |f, _device| seed_xi1_button(f, OTHER),
+        |_f| xi1_button_grab_body(4, 3, 1, 1, 1, &[xi1_button_press_class(4)]),
+        4,
+        AccessMode::GRAB
+    );
+    button.expected_calls = vec![use4, xi1_call(4, AccessMode::GRAB, XI1_GRAB_DEVICE_BUTTON)];
+    button.expected_denial = Some(access_device::expected_device_denial);
+    access_device::device_rows(&[key, button]);
 }
 
 const XFIXES_MAJOR: u8 = crate::nested::XFIXES_MAJOR_OPCODE;

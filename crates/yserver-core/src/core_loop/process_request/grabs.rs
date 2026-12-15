@@ -1458,6 +1458,17 @@ pub(super) fn handle_grab_button(
         {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 28);
         }
+        // Xorg dix/events.c:5815-5828 checks device access after cursor validation
+        // and before AddPassiveGrabToList's foreign-conflict check at :535.
+        let access_request = RequestOpcodes::for_request(header);
+        if let Some(outcome) = super::xi::check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            grab_access_mode(pointer_mode == 0 || keyboard_mode == 0, cursor.0 != 0),
+        )? {
+            return Ok(outcome);
+        }
         // A passive grab that would override another client's grab on
         // the same window is a BadAccess (Xorg GrabMatchesSecond via
         // AddPassiveGrabToList): button details overlap when either
@@ -1475,16 +1486,6 @@ pub(super) fn handle_grab_button(
         });
         if conflicts {
             return emit_x11_error(state, client_id, sequence, x11::error::BAD_ACCESS, 0, 28);
-        }
-        // Xorg dix/grabs.c:547 checks after foreign conflicts and before replacing a passive grab.
-        let access_request = RequestOpcodes::for_request(header);
-        if let Some(outcome) = super::xi::check_device_access(
-            state,
-            (client_id, sequence, access_request),
-            crate::xinput::DEVICEID_MASTER_POINTER,
-            grab_access_mode(pointer_mode == 0 || keyboard_mode == 0, false),
-        )? {
-            return Ok(outcome);
         }
         state.button_grabs.retain(|g| {
             !(g.owner == client_id

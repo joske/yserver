@@ -1651,6 +1651,16 @@ pub(super) fn handle_xi1_grab_device_key(
             sequence,
             access_request,
         );
+        // Xorg checks during device lookup (Xi/grabdevk.c:112) and before
+        // insertion (Xi/exevents.c:2574), ahead of the conflict check here.
+        if let Some(outcome) = check_device_access(
+            state,
+            request,
+            dev,
+            grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        )? {
+            return Ok(outcome);
+        }
         // Conflicting grab by another client → BadAccess (XTS
         // XGrabDeviceKey-16).
         if state.xi1_passive_grabs.iter().any(|g| {
@@ -1662,16 +1672,6 @@ pub(super) fn handle_xi1_grab_device_key(
                 && (g.modifiers == mods || g.modifiers == 0x8000 || mods == 0x8000)
         }) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_ACCESS, 0, minor);
-        }
-        // Xorg checks after foreign conflicts and before replacing this
-        // client's passive grab (dix/grabs.c:540-547).
-        if let Some(outcome) = check_device_access(
-            state,
-            request,
-            dev,
-            grab_access_mode(this_mode == 0 || other_mode == 0, false),
-        )? {
-            return Ok(outcome);
         }
         state.xi1_passive_grabs.retain(|g| {
             !(g.is_key
@@ -1939,6 +1939,16 @@ pub(super) fn handle_xi1_grab_device_button(
             sequence,
             access_request,
         );
+        // Xorg checks during device lookup (Xi/grabdevb.c:114) and before
+        // insertion (Xi/exevents.c:2518), ahead of the conflict check here.
+        if let Some(outcome) = check_device_access(
+            state,
+            request,
+            dev,
+            grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        )? {
+            return Ok(outcome);
+        }
         if state.xi1_passive_grabs.iter().any(|g| {
             !g.is_key
                 && g.owner != client_id
@@ -1948,16 +1958,6 @@ pub(super) fn handle_xi1_grab_device_button(
                 && (g.modifiers == mods || g.modifiers == 0x8000 || mods == 0x8000)
         }) {
             return xi1_error(state, client_id, sequence, x11::error::BAD_ACCESS, 0, minor);
-        }
-        // Xorg checks after foreign conflicts and before replacing this
-        // client's passive grab (dix/grabs.c:540-547).
-        if let Some(outcome) = check_device_access(
-            state,
-            request,
-            dev,
-            grab_access_mode(this_mode == 0 || other_mode == 0, false),
-        )? {
-            return Ok(outcome);
         }
         state.xi1_passive_grabs.retain(|g| {
             !(!g.is_key
