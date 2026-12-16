@@ -1064,12 +1064,14 @@ pub(super) fn handle_xi_passive_grab_device(
                     bad_modifier = Some(raw);
                     break;
                 }
-                // XI2 `Any` = bit 31; map to core X11 AnyModifier (0x8000).
+                // XIAnyModifier is the XI2 wildcard, stored as AnyModifier
+                // (0x8000). A literal 0x8000 passes validation but stays an
+                // exact value in Xorg (dix/grabs.c:406), so it never matches.
                 #[allow(clippy::cast_possible_truncation)]
-                let m = if raw & 0x8000_0000 != 0 {
-                    0x8000u16
-                } else {
-                    (raw & 0xFFFF) as u16
+                let m = match raw {
+                    XI_ANY_MODIFIER => 0x8000u16,
+                    0x8000 => crate::server::XI2_EXACT_ANY_MODIFIER,
+                    _ => raw as u16,
                 };
                 modifier_masks.push(m);
             }
@@ -1172,7 +1174,7 @@ pub(super) fn handle_xi_passive_grab_device(
         // Reply: num_modifiers(2) + pad(22). With 0 failed
         // modifiers the client treats every requested combination
         // as grabbed.
-        let mut reply = x11::fixed_reply(byte_order, sequence, 0, 0);
+        let mut reply = x11::fixed_reply(byte_order, sequence, 54, 0);
         reply.extend_from_slice(&[0u8; 24]);
         buf.extend_from_slice(&reply);
     }

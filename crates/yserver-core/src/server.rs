@@ -305,6 +305,12 @@ impl AtomTable {
     }
 }
 
+/// How an XI2 grab stores a literal core `AnyModifier` (0x8000): Xorg keeps it
+/// as an exact value that no modifier state equals (`dix/grabs.c:406`).
+/// Outside the core modifier and button bits, and distinct from the stored
+/// wildcard 0x8000.
+pub const XI2_EXACT_ANY_MODIFIER: u16 = 0x4000;
+
 #[derive(Debug, Clone)]
 pub struct PassiveButtonGrab {
     pub owner: ClientId,

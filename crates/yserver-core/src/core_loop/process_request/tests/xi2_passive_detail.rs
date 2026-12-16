@@ -377,9 +377,76 @@ fn passive_grab_invalid_modifier_is_bad_value_after_earlier_grabs() {
         &grab_body(7, pointer, 0, &[0x8000, 0x8000_0000]),
     );
     assert_eq!(reply[0], 1, "AnyModifier and XIAnyModifier are accepted");
+    assert_eq!(reply[1], 54, "success reply carries the minor opcode");
+    // XIAnyModifier is the wildcard; a literal 0x8000 stays exact
+    // (dix/grabs.c:406), so the two are separate grabs.
+    let exact = crate::server::XI2_EXACT_ANY_MODIFIER;
     assert_eq!(
         grab_lists(&state).0,
-        vec![(3, 0), (5, 1), (7, 0x8000)],
-        "both map to AnyModifier; the second replaces the first"
+        vec![(3, 0), (5, 1), (7, exact), (7, 0x8000)],
     );
+}
+
+/// An XI2 grab on the literal 0x8000 never activates: no modifier state
+/// equals it (Xorg dix/grabs.c:406). One on XIAnyModifier matches any state.
+#[test]
+fn passive_grab_literal_any_modifier_never_activates() {
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, CLIENT);
+    let pointer = crate::xinput::DEVICEID_MASTER_POINTER;
+    let keyboard = crate::xinput::DEVICEID_MASTER_KEYBOARD;
+    send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        1,
+        &grab_body(5, pointer, 0, &[0x8000]),
+    );
+    send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        2,
+        &grab_body(38, keyboard, 1, &[0x8000]),
+    );
+    for mods in [0, 4, 0xff] {
+        assert!(
+            state
+                .find_passive_grab(ROOT_WINDOW, 5, mods, pointer, None, None, None)
+                .is_none(),
+            "button, state {mods:#x}"
+        );
+        assert!(
+            state
+                .find_key_grab(ROOT_WINDOW, 38, mods, keyboard, None)
+                .is_none(),
+            "key, state {mods:#x}"
+        );
+    }
+    send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        3,
+        &grab_body(5, pointer, 0, &[0x8000_0000]),
+    );
+    send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        4,
+        &grab_body(38, keyboard, 1, &[0x8000_0000]),
+    );
+    for mods in [0, 4, 0xff] {
+        assert!(
+            state
+                .find_passive_grab(ROOT_WINDOW, 5, mods, pointer, None, None, None)
+                .is_some()
+        );
+        assert!(
+            state
+                .find_key_grab(ROOT_WINDOW, 38, mods, keyboard, None)
+                .is_some()
+        );
+    }
 }
