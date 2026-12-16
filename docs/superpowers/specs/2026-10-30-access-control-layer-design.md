@@ -867,7 +867,9 @@ yserver's handlers in the plan, with these rules:
   event-class list contributes a class of the grabbed device to the stored
   mask also asks `USE` on that device, as Xorg does when it builds the class
   mask (`Xi/grabdev.c:185`); classes the existing handlers drop ask nothing.
-  Existing resource checks keep their order.
+  Existing resource checks keep their order, except `XIPassiveGrabDevice`,
+  which asks the cursor's `USE` before the window's `SET_ATTR`, as Xorg does
+  (`Xi/xipassivegrab.c:174,184`).
 - *Removing grabs.* Active ungrab and allow requests ask `GET_ATTR` on their
   device: XI1 `UngrabDevice` and `AllowDeviceEvents` (`Xi/ungrdev.c:97`,
   `Xi/allowev.c:98`), `XIUngrabDevice` and `XIAllowEvents`
@@ -901,7 +903,11 @@ yserver's handlers in the plan, with these rules:
   concrete keyboard ids, slaves included) checks keyboard 3, because it updates
   the same per-client flags, and the local LED reads check keyboard 3 because
   they read the shared description; XKB id 1 is distinct from XI's selector 1. Existing
-  selector validation keeps its order. Each request is checked once on that
+  selector validation keeps its order. In the shared XKB handler only the
+  minimum-length and initialization errors precede the check; the exact-length
+  tests of `LatchLockState` and `SetControls` follow it, a yserver rule. The
+  local `PerClientFlags` path keeps its length, initialization and selector
+  errors first. Each request is checked once on that
   device, with Xorg's mode (`xkb/xkb.c`): `GetKbdByName` asks
   `GET_ATTR | MANAGE`, even when it only queries (`:6018`); `PerClientFlags`
   asks `GET_ATTR | SET_ATTR` (`:5802`); `UseExtension` has no device operand.

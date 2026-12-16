@@ -447,6 +447,10 @@ fn input_request_cases() -> Vec<InputRequestCase> {
         check(WINDOW, Window, M::SET_ATTR),
         check(CURSOR, Cursor, M::USE),
     ];
+    let passive_grab_checks = vec![
+        check(CURSOR, Cursor, M::USE),
+        check(WINDOW, Window, M::SET_ATTR),
+    ];
     let warp_checks = vec![
         check(WINDOW, Window, M::GET_ATTR),
         check(OTHER_WINDOW, Window, M::GET_ATTR),
@@ -476,7 +480,7 @@ fn input_request_cases() -> Vec<InputRequestCase> {
         ic(R_XI2_GET_SEL, window_body.clone(), get_win.clone()),
         ic(R_XI2_QUERY, xi2_query_pointer, get_win.clone()),
         ic(R_XI2_GRAB, xi2_grab, grab_checks.clone()),
-        ic(R_XI2_PGRAB, xi2_passive_grab, grab_checks.clone()),
+        ic(R_XI2_PGRAB, xi2_passive_grab, passive_grab_checks),
         ic(R_XI2_PUNGRAB, xi2_passive_ungrab, set_win.clone()),
         ic(R_XI2_WARP, xi_warp, warp_checks.clone()),
         ic(R_XI2_CHANGE_CUR, change_cur, cchecks.clone()),
@@ -645,6 +649,7 @@ fn earlier_operand_denial_precedes_later_invalid_operand() {
 fn input_operands_ask_every_site_in_table_order() {
     // Mutation: omit any listed check or read XKB Bell's name atom as its window; the exact target
     // table must fail.
+    // Mutation: restore XIPassiveGrabDevice's window-before-cursor policy order; its table row fails.
     for case in input_request_cases() {
         let (mut state, mut peer, mut backend) = input_fixture();
         if case.major == XKB_MAJOR {
