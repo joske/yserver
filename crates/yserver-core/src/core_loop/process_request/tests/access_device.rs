@@ -382,6 +382,10 @@ fn barrier_snapshot(fixture: &NotifyFixture) -> Vec<(u32, u32)> {
     barriers.into_iter().collect()
 }
 fn wire_error(bytes: &[u8]) -> (u8, u32) {
+    if bytes.len() < 8 {
+        // Let the device row name a missing error frame in its assertion.
+        return (u8::MAX, u32::MAX);
+    }
     let value = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     (bytes[1], value)
 }

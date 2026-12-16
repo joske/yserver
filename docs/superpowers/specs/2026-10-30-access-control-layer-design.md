@@ -869,7 +869,11 @@ yserver's handlers in the plan, with these rules:
   mask (`Xi/grabdev.c:185`); classes the existing handlers drop ask nothing.
   Existing resource checks keep their order, except `XIPassiveGrabDevice`,
   which asks the cursor's `USE` before the window's `SET_ATTR`, as Xorg does
-  (`Xi/xipassivegrab.c:174,184`).
+  (`Xi/xipassivegrab.c:174,184`). With a policy installed, the XI2 grab
+  device check comes after the window and cursor checks and their
+  `BadWindow`/`BadCursor`; Xorg checks a concrete device in its lookup,
+  first (`Xi/xigrabdev.c:81`, `Xi/xipassivegrab.c:107`). This follows the
+  single-check rule above; the plan 2 rows pin the order.
 - *Removing grabs.* Active ungrab and allow requests ask `GET_ATTR` on their
   device: XI1 `UngrabDevice` and `AllowDeviceEvents` (`Xi/ungrdev.c:97`,
   `Xi/allowev.c:98`), `XIUngrabDevice` and `XIAllowEvents`
@@ -896,26 +900,36 @@ yserver's handlers in the plan, with these rules:
   `Detach` entry with `MANAGE` (`Xi/xichangehierarchy.c:243,361,393`), before that
   rejection, so a policy sees the attempt. `AddMaster` and later hierarchy
   stages have no operation in yserver and no check.
-- *XKB.* Each XKB device operand that yserver handles locally names the
-  keyboard yserver uses: `XkbUseCoreKbd` (`0x0100`), yserver's reported XKB
-  keyboard id 1 and master keyboard 3 are one device here; every selector the
-  local `PerClientFlags` path accepts (`XkbDfltXIId` `0x0400`, XKB id 1, and
-  concrete keyboard ids, slaves included) checks keyboard 3, because it updates
-  the same per-client flags, and the local LED reads check keyboard 3 because
-  they read the shared description; XKB id 1 is distinct from XI's selector 1. Existing
-  selector validation keeps its order. In the shared XKB handler only the
-  minimum-length and initialization errors precede the check; the exact-length
-  tests of `LatchLockState` and `SetControls` follow it, a yserver rule. The
-  local `PerClientFlags` path keeps its length, initialization and selector
-  errors first. Each request is checked once on that
-  device, with Xorg's mode (`xkb/xkb.c`): `GetKbdByName` asks
-  `GET_ATTR | MANAGE`, even when it only queries (`:6018`); `PerClientFlags`
-  asks `GET_ATTR | SET_ATTR` (`:5802`); `UseExtension` has no device operand.
-  There are no secondary checks on slaves, because yserver keeps one XKB
-  description. In nested mode, yserver checks the local keyboard before the
-  first local effect or the forward to the host, which receives the selector
-  unchanged and interprets it as its own; this proxy admission check is a
+- *XKB.* `XkbUseCorePtr` (`0x0200`) resolves to pointer 2 for every XKB minor
+  with a device mode, following Xorg's `_XkbLookupAnyDevice`
+  (`xkb/xkbUtils.c:82`). `XkbDfltXIId` (`0x0400`) resolves to pointer 2 on
+  `GetNamedIndicator` and `SetNamedIndicator`, following Xorg's
+  `_XkbLookupLedDevice` (`:143`); on keyboard minors Xorg's
+  `_XkbLookupKeyboard` (`:99`) treats it as the core keyboard, which yserver
+  maps to master keyboard 3. On `SelectEvents`, `Bell`, `GetDeviceInfo` and
+  `SetDeviceInfo`, Xorg leaves `0x0400` unmapped; checking keyboard 3 there is
+  a yserver rule. `XkbUseCoreKbd` (`0x0100`), yserver's reported XKB id 1 and
+  concrete keyboard ids (slaves included) also map to master keyboard 3,
+  because yserver has one XKB description; XKB id 1 is distinct from XI's
+  selector 1. In the shared path the selector read is bounded and only occurs
+  with a policy; a body shorter than two bytes (possible on minors 22, 23 and
+  25) defaults to keyboard 3. Nested mode asks about the same resolved device
+  before its first local effect or forwarding the unchanged selector to the
+  host, which interprets it as its own; this proxy admission check is a
   yserver rule.
+
+  Each XKB request's length is checked first: an exact length for Xorg's
+  `REQUEST_SIZE_MATCH` requests, with or without a policy, and the existing
+  minimum for the others (none for ListComponents, GetKbdByName and
+  SetDeviceInfo, a yserver gap left as is). Then initialization, then the
+  device. On the local `PerClientFlags` path a missing device answers
+  `BadDevice` before the check and a device of the wrong class answers
+  `BadClass` after it. Each request is checked once on its resolved device,
+  with Xorg's mode (`xkb/xkb.c`): `GetKbdByName` asks `GET_ATTR | MANAGE`,
+  even when it only queries (`:6018`); `PerClientFlags` asks
+  `GET_ATTR | SET_ATTR` (`:5802`); `UseExtension` has no device operand. There
+  are no secondary checks on slaves, because yserver keeps one XKB
+  description.
 - *Device properties* follow Xorg's sites: listing asks `LIST_PROP`, reading
   `GET_PROP`, changing and deleting `SET_PROP`, and a read with delete asks
   `SET_PROP` alone (`Xi/xiproperty.c:862,956`).
@@ -965,7 +979,8 @@ no counterpart to Xorg's host-management bypass in `AuthorizedClient`
 Every addition above, including lookups, scans, snapshots, redaction and RECORD
 registration bookkeeping, runs only when a policy is installed; with no policy
 the replies, their order and the error precedence are unchanged, and no device
-or client check reaches input activation or replay.
+or client check reaches input activation or replay. XKB's exact-length
+`BadLength` is the exception: it applies with no policy, as a protocol fix.
 
 **Client state.** The policy is told three things, in this order of a client's
 life:
