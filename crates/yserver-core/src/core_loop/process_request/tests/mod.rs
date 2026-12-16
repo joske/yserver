@@ -4,6 +4,7 @@ mod access_crossing_notify;
 mod access_cursors;
 mod access_device;
 mod access_device_grabs;
+mod access_device_xkb;
 mod access_dri3;
 mod access_ext_notify;
 mod access_gc_font;

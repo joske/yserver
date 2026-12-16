@@ -299,6 +299,13 @@ fn effects(fixture: &NotifyFixture) -> String {
                 sorted(&fixture.state.xi1_active_grabs),
                 sorted(&fixture.state.xi1_frozen),
                 &fixture.backend.grab_cursor_calls
+            ),
+            (
+                sorted(&fixture.state.xkb_interests),
+                sorted(&fixture.state.xkb_clients),
+                &fixture.state.keyboard_control,
+                fixture.backend.xkb_mods,
+                fixture.backend.locked_group
             )
         )
     )

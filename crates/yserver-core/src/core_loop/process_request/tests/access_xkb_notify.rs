@@ -155,7 +155,7 @@ fn mapping_change(map_notify: XkbMapNotify, repeats: Vec<(u8, bool)>) -> XkbSetE
     })
 }
 
-fn new_keyboard_info() -> XkbNewKeyboardInfo {
+pub(super) fn new_keyboard_info() -> XkbNewKeyboardInfo {
     XkbNewKeyboardInfo {
         min_keycode: 8,
         max_keycode: 255,
