@@ -1,3 +1,4 @@
+mod access_client_server;
 mod access_colormap;
 mod access_composite_damage;
 mod access_crossing_notify;
@@ -271,8 +272,9 @@ fn read_all_available(peer: &mut impl TestPeer) -> Vec<u8> {
 
 fn read_all_or_buffered(state: &mut ServerState, client_id: u32, peer: &mut UnixStream) -> Vec<u8> {
     let mut out = read_all_available(peer);
-    let client = state.clients.get_mut(&client_id).expect("test client");
-    out.extend(client.outbound.drain(..));
+    if let Some(client) = state.clients.get_mut(&client_id) {
+        out.extend(client.outbound.drain(..));
+    }
     out
 }
 

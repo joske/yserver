@@ -502,6 +502,19 @@ pub(super) fn handle_set_close_down_mode(
         "client {} #{} SetCloseDownMode mode={}",
         client_id.0, sequence.0, header.data
     );
+    // Xorg ProcChangeCloseDownMode asks the client hook before mode validation
+    // (`dix/dispatch.c:3430`).
+    if let Decision::Deny(error) = state.check_client(
+        client_id,
+        client_id,
+        AccessMode::MANAGE,
+        Some(RequestOpcodes {
+            major: 112,
+            minor: 0,
+        }),
+    ) {
+        return emit_x11_error(state, client_id, sequence, error.code, error.value, 112);
+    }
     if header.data > 2 {
         return emit_x11_error(
             state,
@@ -586,6 +599,14 @@ pub(super) fn handle_kill_client(
         ) {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 113);
         }
+    }
+    // Xorg ProcKillClient uses dixLookupClient, which checks resource access
+    // before client access (`dix/dispatch.c:3353`, `dix/dixutils.c:270,274`).
+    if owner != crate::resources::SERVER_OWNER
+        && let Decision::Deny(error) =
+            state.check_client(client_id, owner, AccessMode::DESTROY, Some(access_request))
+    {
+        return emit_x11_error(state, client_id, sequence, error.code, error.value, 113);
     }
     if owner == crate::resources::SERVER_OWNER {
         // Server-reserved resource (root window, overlay, etc.). Noop.

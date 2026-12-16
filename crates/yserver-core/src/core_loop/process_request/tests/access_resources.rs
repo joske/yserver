@@ -637,6 +637,10 @@ fn server_owner_is_never_checked() {
         state.check_device(server, 3, AccessMode::GET_ATTR, Some(REQUEST),),
         Decision::Allow
     );
+    assert_eq!(
+        state.check_client(server, ClientId(2), AccessMode::DESTROY, Some(REQUEST)),
+        Decision::Allow
+    );
     assert!(calls.lock().unwrap().is_empty());
 }
 

@@ -941,7 +941,7 @@ its current resolver and mode: `KillClient` asks `DESTROY` (`dix/dispatch.c:3353
 narrow lookup and its `BadValue` (`core_loop/process_request/misc.rs:568`); `XISetClientPointer`
 asks `MANAGE` and `XIGetClientPointer` `GET_ATTR`; SYNC `SetPriority` asks
 `SET_ATTR` and `GetPriority` `GET_ATTR`; `SetCloseDownMode` asks `MANAGE` on the
-requesting client itself (`dix/dispatch.c:3430`). `KillClient(AllTemporary)` and
+requesting client itself (`dix/dispatch.c:3430`), before its mode `BadValue`, as Xorg does. `KillClient(AllTemporary)` and
 a `None` operand to the XI or SYNC requests ask no client hook. An operand owned
 by `SERVER_OWNER` keeps its resource check and asks no client hook. A denied
 client operand returns the policy's error; a policy that wants to hide the
