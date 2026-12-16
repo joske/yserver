@@ -284,10 +284,10 @@ fn p_wildcard(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(1, 0, 0, 1, 1, &[0])
 }
 fn p_all(_f: &mut NotifyFixture) -> Vec<u8> {
-    xi2_passive_body(0, 0, 1, 1, 1, &[])
+    xi2_passive_body(0, 0, 1, 1, 1, &[0])
 }
 fn p_enter(_f: &mut NotifyFixture) -> Vec<u8> {
-    xi2_passive_body(6, 2, 0, 0, 1, &[0])
+    xi2_passive_body(6, 2, 0, 0, 0, &[0])
 }
 fn p_many(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(3, 1, 1, 0, 24, &[2, 4, 8])

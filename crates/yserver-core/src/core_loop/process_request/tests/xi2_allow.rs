@@ -2,8 +2,8 @@ use super::*;
 
 /// `XIPassiveGrabDevice` with grab_type=Button(0) installs entries
 /// in `state.button_grabs`; grab_type=Keycode(1) installs entries
-/// in `state.key_grabs`. One entry per modifier (or one entry with
-/// modifiers=0 when num_modifiers=0). `XIPassiveUngrabDevice`
+/// in `state.key_grabs`. One entry per modifier; no modifiers grab
+/// nothing (Xorg 26.1 Xi/xipassivegrab.c:200). `XIPassiveUngrabDevice`
 /// removes matching entries.
 #[test]
 fn xi_passive_grab_device_pushes_button_and_key_grabs() {
@@ -89,14 +89,13 @@ fn xi_passive_grab_device_pushes_button_and_key_grabs() {
             .any(|g| g.button == 3 && g.modifiers == 4)
     );
 
-    // Key grab on keycode 67 (F1) with no modifiers → single entry
-    // with modifier-mask 0.
+    // Key grab on keycode 67 (F1) with modifier-mask 0 → single entry.
     let body = build_body(
         WINDOW_XID,
         67,
         crate::xinput::DEVICEID_MASTER_KEYBOARD,
         1,
-        &[],
+        &[0],
     );
     handle_xi2_request(
         &mut state,

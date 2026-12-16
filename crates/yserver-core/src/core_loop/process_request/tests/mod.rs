@@ -67,6 +67,7 @@ mod xi2;
 mod xi2_allow;
 mod xi2_grab_crossings;
 mod xi2_grabs;
+mod xi2_passive_detail;
 mod xi_config;
 mod xi_hotplug;
 mod xkb;
