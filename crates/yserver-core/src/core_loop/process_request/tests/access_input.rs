@@ -535,6 +535,17 @@ fn xi_warp_body(source: ResourceId, destination: ResourceId) -> Vec<u8> {
 fn invalid_later_input_cases() -> Vec<InputRequestCase> {
     let invalid_cursor = ResourceId(0xDEAD_8101);
     let invalid_source = ResourceId(0xDEAD_8102);
+    let mut xi2_grabs = input_request_cases()
+        .into_iter()
+        .filter(|row| row.major == XI_MAJOR && matches!(row.minor, 51 | 54));
+    let mut active_grab = xi2_grabs.next().expect("XIGrabDevice row");
+    active_grab.label = "XIGrabDevice denied window before missing cursor";
+    active_grab.body[8..12].copy_from_slice(&0xDEAD_8103_u32.to_le_bytes());
+    active_grab.checks.truncate(1);
+    let mut passive_grab = xi2_grabs.next().expect("XIPassiveGrabDevice row");
+    passive_grab.label = "XIPassiveGrabDevice denied cursor before missing window";
+    passive_grab.body[4..8].copy_from_slice(&0xDEAD_8104_u32.to_le_bytes());
+    passive_grab.checks.truncate(1);
     let window_check = vec![check(WINDOW, ResourceKind::Window, AccessMode::GET_ATTR)];
     let compare = (
         "CompareCursor denied window before BadCursor",
@@ -551,13 +562,15 @@ fn invalid_later_input_cases() -> Vec<InputRequestCase> {
     vec![
         ic(compare, compare_body, window_check.clone()),
         ic(warp, warp_body, window_check),
+        active_grab,
+        passive_grab,
     ]
 }
 
 #[test]
 fn earlier_operand_denial_precedes_later_invalid_operand() {
-    // Mutations: move CompareCursor's window check after cursor lookup or XIWarpPointer's
-    // destination check after source lookup; each policy row must then lose to the later error.
+    // Mutations: move CompareCursor's window check after cursor lookup, XIWarpPointer's destination
+    // check after source lookup, or both XI2 existence checks before both resource policy checks.
     let error = DenyError {
         code: x11::error::BAD_ACCESS,
         value: 0xA55A_1234,
@@ -575,10 +588,18 @@ fn earlier_operand_denial_precedes_later_invalid_operand() {
                 u32::from_le_bytes(row.body[0..4].try_into().unwrap()),
             )
         };
-        let no_policy_error = DenyError {
+        let mut no_policy_error = DenyError {
             code: no_policy_code,
             value: invalid_id,
         };
+        match row.minor {
+            51 => {
+                no_policy_error.code = x11::error::BAD_CURSOR;
+                no_policy_error.value = u32::from_le_bytes(row.body[8..12].try_into().unwrap());
+            }
+            54 => no_policy_error.value = u32::from_le_bytes(row.body[4..8].try_into().unwrap()),
+            _ => {}
+        }
         let (mut state, mut peer, mut backend) = input_fixture();
         let before = input_state_snapshot(&state);
         let backend_before = backend.calls();

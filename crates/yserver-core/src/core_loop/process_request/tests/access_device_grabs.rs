@@ -206,21 +206,20 @@ fn xi_row(
         no_action,
     )
 }
-fn xi_existence_row(
-    name: &'static str,
-    minor: u8,
-    setup: FixtureAction,
-    body: BodyBuilder,
-    expected: fn(&DeviceRow, [&DeviceRun; 3]) -> DeviceOutput,
-) -> DeviceRow {
-    let mut row = xi_row(name, minor, setup, body, u16::MAX, AccessMode::GRAB);
-    row.expected_denial = Some(expected);
-    row
-}
 fn rrow(name: &'static str, setup: FixtureAction, body: BodyBuilder, device: u16) -> DeviceRow {
     xi_row(name, 61, setup, body, device, AccessMode::READ)
 }
 macro_rules! xir {
+    ($name:expr, $minor:expr, $body:expr, $expected:ident) => {{
+        let mut row = xi_row($name, $minor, no_action, $body, u16::MAX, AccessMode::GRAB);
+        row.expected_denial = Some($expected);
+        row
+    }};
+    ($name:expr, $minor:expr, $setup:expr, $body:expr, @$expected:ident) => {{
+        let mut row = xi_row($name, $minor, $setup, $body, u16::MAX, AccessMode::GRAB);
+        row.expected_denial = Some($expected);
+        row
+    }};
     ($name:expr, $minor:expr, $body:expr, $device:expr, $mode:expr) => {
         xi_row($name, $minor, no_action, $body, $device, $mode)
     };
@@ -479,6 +478,7 @@ fn xi_passive_bad_cursor(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput
 }
 fn passive_noop_success(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let reply = &runs[0].output.request_streams[0].1;
+    assert_eq!(reply.len(), 32, "FocusIn emits exactly one 32-byte reply");
     assert_eq!(reply[0], 1, "FocusIn success reply type");
     runs[0].output.clone()
 }
@@ -508,7 +508,7 @@ fn xi2_grab_device_checks_even_when_already_grabbed() {
 #[test]
 fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
     // Mutations: check wildcard 1, skip device 0, check Enter or wildcard ungrab, check after button retain,
-    // or report BadCursor(0) for the valid FocusIn no-op.
+    // or report BadCursor(0) or append it after FocusIn's success reply.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     let grab = AccessMode::GRAB;
     let mut focus_in = xir!("P3 FocusIn", 54, p_focusin, u16::MAX, grab);
@@ -531,51 +531,18 @@ fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
 
 #[test]
 fn xi2_grabs_report_missing_resources_in_xorg_order() {
-    // Mutations: check active cursor before window, skip existence without policy,
-    // move device denial first, use a wrong minor, or store either grab before error.
-    let both_missing = xi_existence_row(
-        "G2 missing window and cursor",
-        51,
-        no_action,
-        g_missing_window_cursor,
-        xi_grab_bad_window,
-    );
-    let cursor_missing = xi_existence_row(
-        "G2 missing cursor",
-        51,
-        no_action,
-        g_missing_cursor,
-        xi_grab_bad_cursor,
-    );
-
-    // Mutations: window before cursor, type-gated existence, or device-first; Enter must still BadWindow.
-    let both_missing_passive = xi_existence_row(
-        "P4 missing window and cursor",
-        54,
-        no_action,
-        p_missing_window_cursor,
-        xi_passive_bad_cursor,
-    );
-    let window_missing_passive = xi_existence_row(
-        "P4 missing window",
-        54,
-        seed_cursor,
-        p_missing_window,
-        xi_passive_bad_window,
-    );
-    let enter_window_missing = xi_existence_row(
-        "P4 Enter missing window",
-        54,
-        seed_cursor,
-        p_enter_missing_window,
-        xi_passive_bad_window,
-    );
+    // Mutations: reverse existence/resource order, skip existence, deny device first, use a wrong minor, mutate grabs, or type-gate Enter.
     access_device::device_rows(&[
-        both_missing,
-        cursor_missing,
-        both_missing_passive,
-        window_missing_passive,
-        enter_window_missing,
+        xir!("G2 both", 51, g_missing_window_cursor, xi_grab_bad_window),
+        xir!("G2 cursor", 51, g_missing_cursor, xi_grab_bad_cursor),
+        xir!(
+            "P4 both",
+            54,
+            p_missing_window_cursor,
+            xi_passive_bad_cursor
+        ),
+        xir!("P4 window", 54, seed_cursor, p_missing_window, @xi_passive_bad_window),
+        xir!("P4 Enter", 54, seed_cursor, p_enter_missing_window, @xi_passive_bad_window),
     ]);
 }
 
