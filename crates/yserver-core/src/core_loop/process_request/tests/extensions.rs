@@ -1097,15 +1097,13 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
         request_reply_without_policy(render_major, 0, &version_body)
     );
 
-    {
-        let opcode = 200;
+    let expected_core_replies = [108, 200] // Mutation: skipping 108 drops GetScreenSaver's reply.
+        .map(|opcode| request_reply_without_policy(opcode, 0, &[]))
+        .concat();
+    for opcode in [108, 200] {
         dispatch_extension_request(&mut state, &mut backend, ClientId(1), 1, opcode, 0, &[]);
-        assert_eq!(
-            read_all_available(&mut peer),
-            request_reply_without_policy(opcode, 0, &[]),
-            "opcode {opcode} keeps its no-policy bytes",
-        );
     }
+    assert_eq!(read_all_available(&mut peer), expected_core_replies);
     assert_eq!(
         *calls.lock().unwrap(),
         [

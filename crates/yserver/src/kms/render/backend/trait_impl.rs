@@ -2059,6 +2059,10 @@ impl<P: Platform> Backend for XBackend<P> {
         Some(self.apply_modifier_mapping(modmap))
     }
 
+    fn owns_modifier_mapping(&self) -> bool {
+        true
+    }
+
     fn keymap_auto_repeats(&self) -> Option<[u8; 32]> {
         Some(self.core.xkb_desc.per_key_repeat)
     }

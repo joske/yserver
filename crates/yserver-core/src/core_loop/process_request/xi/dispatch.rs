@@ -25,8 +25,9 @@ mod focus;
 mod grabs;
 mod props;
 
-pub(in crate::core_loop::process_request) use grabs::deactivate_xi2_device_grab;
-pub(in crate::core_loop::process_request) use props::emit_device_access_denial;
+pub(in crate::core_loop::process_request) use grabs::{
+    check_device_access, deactivate_xi2_device_grab,
+};
 
 use crate::{
     access::RequestOpcodes,
@@ -230,8 +231,16 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             byte_order,
             access_request,
         ),
-        52 => handle_xi_ungrab_device(state, backend, origin, client_id, sequence, body),
-        53 => handle_xi_allow_events(state, backend, client_id, sequence, body),
+        52 => handle_xi_ungrab_device(
+            state,
+            backend,
+            origin,
+            client_id,
+            sequence,
+            body,
+            access_request,
+        ),
+        53 => handle_xi_allow_events(state, backend, client_id, sequence, body, access_request),
         54 => handle_xi_passive_grab_device(
             state,
             client_id,
@@ -320,7 +329,7 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             minor,
             access_request,
         ),
-        14 => handle_xi1_ungrab_device(state, client_id, sequence, body, minor),
+        14 => handle_xi1_ungrab_device(state, client_id, sequence, body, minor, access_request),
         15 => handle_xi1_grab_device_key(state, client_id, sequence, body, minor, access_request),
         16 => handle_xi1_ungrab_device_key(state, client_id, sequence, body, minor, access_request),
         17 => {
@@ -329,7 +338,15 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
         18 => {
             handle_xi1_ungrab_device_button(state, client_id, sequence, body, minor, access_request)
         }
-        19 => handle_xi1_allow_device_events(state, backend, client_id, sequence, body, minor),
+        19 => handle_xi1_allow_device_events(
+            state,
+            backend,
+            client_id,
+            sequence,
+            body,
+            minor,
+            access_request,
+        ),
         20 => handle_xi1_get_device_focus(
             state,
             client_id,
@@ -456,7 +473,9 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
             access_request,
             body,
         ),
-        43 => handle_xi_change_hierarchy(state, client_id, sequence, byte_order, body),
+        43 => {
+            handle_xi_change_hierarchy(state, client_id, sequence, byte_order, body, access_request)
+        }
         49 => handle_xi_set_focus(state, client_id, sequence, body, access_request),
         // Every minor in 1..=XINPUT_LAST_REQUEST has an arm above; like
         // Xorg's ProcIDispatch, anything else is BadRequest.

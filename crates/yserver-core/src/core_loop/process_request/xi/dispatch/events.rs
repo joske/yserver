@@ -273,7 +273,7 @@ pub(super) fn handle_xi_select_events(
                     checked_devices.get_or_insert_with(HashSet::new),
                 )
             {
-                return super::props::emit_device_access_denial(
+                return crate::core_loop::process_request::emit_device_access_denial(
                     state,
                     client_id,
                     sequence,
@@ -608,7 +608,7 @@ pub(super) fn handle_xi1_select_extension_event(
                 access_request,
                 &mut checked_devices,
             ) {
-                return super::props::emit_device_access_denial(
+                return crate::core_loop::process_request::emit_device_access_denial(
                     state,
                     client_id,
                     sequence,
@@ -921,7 +921,25 @@ pub(super) fn handle_xi1_change_device_dont_propagate_list(
                 minor,
             );
         }
+        // Xorg 21.1.24 Xi/chgprop.c:110 checks the window before class
+        // decoding. Keep yserver's BadMode precedence by checking after mode.
+        crate::core_loop::process_request::return_on_access_denial!(
+            crate::core_loop::process_request::validate_resource_if_present(
+                state,
+                client_id,
+                ResourceId(win),
+                ResourceKind::Window,
+                AccessMode::SET_ATTR,
+                access_request,
+            ),
+            state,
+            client_id,
+            sequence,
+            access_request,
+        );
         let count = usize::from(u16::from_le_bytes([body[4], body[5]]));
+        let policies_installed = state.policies_installed();
+        let mut checked_devices = None;
         // CreateMaskFromList first decodes every recognized class. Keep
         // unsuppressible bits until per-device validation; silently dropping
         // them would allocate storage for a request Xorg rejects.
@@ -941,6 +959,25 @@ pub(super) fn handle_xi1_change_device_dont_propagate_list(
                     XI1_ERROR_BAD_CLASS,
                     class,
                     minor,
+                );
+            }
+            // Xorg 21.1.24 Xi/grabdev.c:185-189 checks each valid class
+            // device as it walks the list, before examining the next class.
+            if policies_installed
+                && let Some(error) = check_device_use_once(
+                    state,
+                    client_id,
+                    device,
+                    access_request,
+                    checked_devices.get_or_insert_with(HashSet::new),
+                )
+            {
+                return crate::core_loop::process_request::emit_device_access_denial(
+                    state,
+                    client_id,
+                    sequence,
+                    access_request,
+                    error,
                 );
             }
             let code = u8::try_from(class & 0xff).unwrap();
@@ -969,49 +1006,6 @@ pub(super) fn handle_xi1_change_device_dont_propagate_list(
                 let entry = devices.entry(device).or_default();
                 entry.0 |= mask;
                 entry.1.insert(class);
-            }
-        }
-        crate::core_loop::process_request::return_on_access_denial!(
-            crate::core_loop::process_request::validate_resource_if_present(
-                state,
-                client_id,
-                ResourceId(win),
-                ResourceKind::Window,
-                AccessMode::SET_ATTR,
-                access_request,
-            ),
-            state,
-            client_id,
-            sequence,
-            access_request,
-        );
-        if state.policies_installed() {
-            // Xorg 21.1.24 Xi/chgprop.c:119-138 processes the original class
-            // list in request order. Keep zero-mask classes here: they are
-            // absent from `devices` above but still name a concrete device.
-            let mut checked_devices = HashSet::new();
-            for i in 0..count {
-                let off = 8 + i * 4;
-                let Some(bytes) = body.get(off..off + 4) else {
-                    break;
-                };
-                let class = u32::from_le_bytes(bytes.try_into().unwrap());
-                let device = xi1_event_class_device(class);
-                if let Some(error) = check_device_use_once(
-                    state,
-                    client_id,
-                    device,
-                    access_request,
-                    &mut checked_devices,
-                ) {
-                    return super::props::emit_device_access_denial(
-                        state,
-                        client_id,
-                        sequence,
-                        access_request,
-                        error,
-                    );
-                }
             }
         }
         let window = ResourceId(win);
@@ -1183,7 +1177,7 @@ pub(super) fn handle_xi1_send_extension_event(
         if let crate::access::Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::WRITE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -1241,7 +1235,7 @@ pub(super) fn handle_xi1_send_extension_event(
                     checked_devices.get_or_insert_with(HashSet::new),
                 )
             {
-                return super::props::emit_device_access_denial(
+                return crate::core_loop::process_request::emit_device_access_denial(
                     state,
                     client_id,
                     sequence,

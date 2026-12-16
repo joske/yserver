@@ -277,7 +277,7 @@ pub(super) fn handle_xi_query_device(
                 }
             });
             if let Some(error) = concrete_denial {
-                return super::props::emit_device_access_denial(
+                return crate::core_loop::process_request::emit_device_access_denial(
                     state,
                     client_id,
                     sequence,
@@ -523,7 +523,7 @@ pub(super) fn handle_xi1_open_device(
         if let Decision::Deny(error) =
             state.check_device(client_id, deviceid, AccessMode::USE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -652,7 +652,7 @@ pub(super) fn handle_xi1_close_device(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::USE, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -696,7 +696,7 @@ pub(super) fn handle_xi1_set_device_mode(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::SET_ATTR, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,

@@ -59,7 +59,7 @@ pub(super) fn handle_xi_change_cursor(
         AccessMode::SET_ATTR,
         Some(access_request),
     ) {
-        return super::props::emit_device_access_denial(
+        return crate::core_loop::process_request::emit_device_access_denial(
             state,
             client_id,
             sequence,
@@ -159,7 +159,7 @@ pub(super) fn handle_xi_query_pointer(
             AccessMode::READ,
             Some(access_request),
         ) {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -305,7 +305,7 @@ pub(super) fn handle_xi1_get_device_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -370,7 +370,7 @@ pub(super) fn handle_xi1_set_device_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::SET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -477,7 +477,7 @@ pub(super) fn handle_xi_get_focus(
         if let Decision::Deny(error) =
             state.check_device(client_id, dev, AccessMode::GET_FOCUS, Some(access_request))
         {
-            return super::props::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
@@ -522,6 +522,22 @@ pub(super) fn handle_xi_barrier_release_pointer(
                         u32::from(deviceid),
                         61,
                         XI2_MAJOR_OPCODE,
+                    );
+                }
+                // Xorg `Xi/xibarriers.c:903` does a concrete `DixReadAccess` lookup.
+                // Yserver checks pointer 2 after id validation and before barrier lookup.
+                if let Decision::Deny(error) = state.check_device(
+                    client_id,
+                    crate::xinput::DEVICEID_MASTER_POINTER,
+                    AccessMode::READ,
+                    Some(access_request),
+                ) {
+                    return crate::core_loop::process_request::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
                     );
                 }
                 if !state.pointer_barriers.contains_key(&barrier_id) {

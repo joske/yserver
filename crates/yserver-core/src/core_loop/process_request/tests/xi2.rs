@@ -639,7 +639,7 @@ fn xi_get_focus_rejects_pointer_devices() {
     }
 }
 
-fn xi_hierarchy_body(num_changes: u8, changes: &[&[u8]]) -> Vec<u8> {
+pub(super) fn xi_hierarchy_body(num_changes: u8, changes: &[&[u8]]) -> Vec<u8> {
     let mut b = vec![num_changes, 0, 0, 0];
     for c in changes {
         b.extend_from_slice(c);
@@ -647,11 +647,11 @@ fn xi_hierarchy_body(num_changes: u8, changes: &[&[u8]]) -> Vec<u8> {
     b
 }
 
-fn le_u16s(values: &[u16]) -> Vec<u8> {
+pub(super) fn le_u16s(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn remove_master_change(dev: u16, mode: u8) -> Vec<u8> {
+pub(super) fn remove_master_change(dev: u16, mode: u8) -> Vec<u8> {
     let mut c = le_u16s(&[2, 3, dev]);
     c.extend_from_slice(&[mode, 0]);
     c.extend_from_slice(&le_u16s(&[2, 3]));

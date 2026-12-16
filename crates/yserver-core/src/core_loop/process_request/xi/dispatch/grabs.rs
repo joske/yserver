@@ -6,17 +6,19 @@ use crate::{
         key_fanout::replay_frozen_key_to_focus,
         pointer_fanout::{PointerReplay, replay_frozen_pointer_event_to_state},
         process_request::{
-            RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_x11_error_with_minor,
+            RequestOutcome, XI2_FIRST_ERROR, XI2_MAJOR_OPCODE, emit_device_access_denial,
+            emit_x11_error_with_minor,
             grabs::{
                 apply_allow_events, apply_xi2_allow_events_for_master_paired,
                 apply_xi2_allow_events_for_slave, deactivate_core_pointer_grab,
-                deactivate_passive_pointer_grab_crossings, xi2_allow_mode_to_core,
+                deactivate_passive_pointer_grab_crossings, grab_access_mode,
+                xi2_allow_mode_to_core,
             },
             xi::{
                 XI1_ERROR_BAD_CLASS, XI1_ERROR_BAD_DEVICE, XI1_KEY_MIN, XI1_USE_X_KEYBOARD,
-                dispatch::xi_write_reply, xi1_device_has_buttons, xi1_device_has_keys,
-                xi1_device_valid, xi1_error, xi1_event_class_device, xi1_grab_class_mask,
-                xi1_modifiers_valid, xi1_window_exists,
+                dispatch::xi_write_reply, xi1_class_mask, xi1_device_has_buttons,
+                xi1_device_has_keys, xi1_device_valid, xi1_error, xi1_event_class_device,
+                xi1_grab_class_mask, xi1_modifiers_valid, xi1_window_exists,
             },
         },
     },
@@ -75,17 +77,20 @@ pub(super) fn handle_xi_grab_device(
         // XIGrabDevice body: window(4) time(4) cursor(4)
         // deviceid(2) mode(1) paired(1) owner_events(1) pad(1)
         // mask_len(2) mask...
-        let (grab_window, time, cursor, deviceid, owner_events) = if body.len() >= 17 {
-            (
-                u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
-                u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
-                u32::from_le_bytes([body[8], body[9], body[10], body[11]]),
-                u16::from_le_bytes([body[12], body[13]]),
-                body[16] != 0,
-            )
-        } else {
-            (0, 0, 0, 0, false)
-        };
+        let (grab_window, time, cursor, deviceid, owner_events, grab_mode, paired_device_mode) =
+            if body.len() >= 17 {
+                (
+                    u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
+                    u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
+                    u32::from_le_bytes([body[8], body[9], body[10], body[11]]),
+                    u16::from_le_bytes([body[12], body[13]]),
+                    body[16] != 0,
+                    body[14],
+                    body[15],
+                )
+            } else {
+                (0, 0, 0, 0, false, 0, 0)
+            };
         // The grab's XI2 event-type mask follows mask_len at body[18..20].
         // Keep the first two words represented by ActivePointerGrab's
         // u64 mask; these cover all pointer event types currently routed.
@@ -168,6 +173,24 @@ pub(super) fn handle_xi_grab_device(
         // of another type (core or XI1), even this client's own, is
         // AlreadyGrabbed as well (`grab->grabtype != grabtype`,
         // dix/events.c:5289).
+        let is_pointer = matches!(
+            role,
+            crate::xinput::XiDeviceRole::MasterPointer | crate::xinput::XiDeviceRole::SlavePointer
+        );
+        // Xorg looks up the device in Xi/xigrabdev.c:81 and checks again
+        // in dix/events.c:5283. Yserver collapses those points to one policy
+        // check after window/cursor validation and before status evaluation.
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            deviceid,
+            grab_access_mode(
+                grab_mode == 0 || (is_master && paired_device_mode == 0),
+                is_pointer && cursor != 0,
+            ),
+        )? {
+            return Ok(outcome);
+        }
         let grab_status: u8 = if is_keyboard && is_master {
             u8::from(
                 state
@@ -280,14 +303,12 @@ pub(super) fn handle_xi_grab_device(
             // correctly a no-op — its grab is already gone).
             // Wire: body[14]=grab_mode, body[15]=paired_device_mode;
             // XI2 GrabModeSync=0 / GrabModeAsync=1.
-            let grab_mode = body.get(14).copied().unwrap_or(1);
-            let paired_mode = body.get(15).copied().unwrap_or(1);
             crate::core_loop::pointer_fanout::xi1_check_grab_for_syncs(
                 state,
                 deviceid,
                 client_id,
                 grab_mode == 0,
-                paired_mode == 0,
+                paired_device_mode == 0,
             );
             if grab_mode != 0 {
                 // The withheld sync-passive replay candidate was already
@@ -488,6 +509,7 @@ pub(super) fn handle_xi_ungrab_device(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     // XIUngrabDevice body: time(4) + deviceid(2) + pad(2).
     let deviceid = if body.len() >= 6 {
@@ -509,6 +531,16 @@ pub(super) fn handle_xi_ungrab_device(
             );
         }
     };
+    // Xorg asks DixGetAttrAccess inside dixLookupDevice (Xi/ungrdev.c:97);
+    // yserver checks separately after role validation.
+    if let Some(outcome) = check_device_access(
+        state,
+        (client_id, sequence, access_request),
+        deviceid,
+        AccessMode::GET_ATTR,
+    )? {
+        return Ok(outcome);
+    }
     let is_keyboard = matches!(
         role,
         crate::xinput::XiDeviceRole::MasterKeyboard | crate::xinput::XiDeviceRole::SlaveKeyboard
@@ -736,6 +768,7 @@ pub(super) fn handle_xi_allow_events(
     client_id: ClientId,
     sequence: SequenceNumber,
     body: &[u8],
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     // XIAllowEvents body (per X11/extensions/XI2proto.h
     // `xXIAllowEventsReq`): time(4) + deviceid(2) + mode(1) +
@@ -769,6 +802,16 @@ pub(super) fn handle_xi_allow_events(
             );
         }
     };
+    // Xorg asks DixGetAttrAccess inside dixLookupDevice (Xi/allowev.c:98);
+    // yserver checks separately after role validation and before thaw.
+    if let Some(outcome) = check_device_access(
+        state,
+        (client_id, sequence, access_request),
+        deviceid,
+        AccessMode::GET_ATTR,
+    )? {
+        return Ok(outcome);
+    }
     let is_keyboard = matches!(
         role,
         crate::xinput::XiDeviceRole::MasterKeyboard | crate::xinput::XiDeviceRole::SlaveKeyboard
@@ -962,6 +1005,20 @@ pub(super) fn handle_xi_passive_grab_device(
                 }
             }
         }
+        if matches!(grab_type, 0 | 1) {
+            let any_sync = grab_mode == 0 || (grab_type == 1 && paired_device_mode == 0);
+            // Yserver checks once before replacing or storing a
+            // modifier-specific grab. Xorg resolves the device in
+            // Xi/xipassivegrab.c:107 and checks each modifier in dix/grabs.c:547.
+            if let Some(outcome) = check_device_access(
+                state,
+                (client_id, sequence, access_request),
+                deviceid,
+                grab_access_mode(any_sync, false),
+            )? {
+                return Ok(outcome);
+            }
+        }
         match grab_type {
             0 => {
                 // Button. detail = button number (0 == AnyButton).
@@ -1094,6 +1151,17 @@ pub(super) fn handle_xi_passive_ungrab_device(
                 XI2_MAJOR_OPCODE,
             );
         }
+        // Yserver checks the concrete device after role validation and
+        // before the window check or passive-grab removal. Xorg's matching
+        // ungrab path is in Xi/xipassivegrab.c:317.
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            device_id,
+            AccessMode::GRAB,
+        )? {
+            return Ok(outcome);
+        }
     }
     crate::core_loop::process_request::return_on_access_denial!(
         crate::core_loop::process_request::validate_resource_if_present(
@@ -1165,6 +1233,39 @@ pub(super) fn handle_xi_passive_ungrab_device(
     return Ok(RequestOutcome::Handled);
 }
 
+fn xi1_check_class_use_once(
+    state: &mut ServerState,
+    request: (ClientId, SequenceNumber, RequestOpcodes),
+    device_id: u16,
+    class: u32,
+    checked: &mut bool,
+) -> io::Result<Option<RequestOutcome>> {
+    if !state.policies_installed()
+        || *checked
+        || xi1_event_class_device(class) != device_id
+        || xi1_class_mask(class) == 0
+    {
+        return Ok(None);
+    }
+    *checked = true;
+    check_device_access(state, request, device_id, AccessMode::USE)
+}
+
+pub(in crate::core_loop::process_request) fn check_device_access(
+    state: &mut ServerState,
+    request: (ClientId, SequenceNumber, RequestOpcodes),
+    device_id: u16,
+    mode: AccessMode,
+) -> io::Result<Option<RequestOutcome>> {
+    let (client_id, sequence, access_request) = request;
+    let crate::access::Decision::Deny(error) =
+        state.check_device(client_id, device_id, mode, Some(access_request))
+    else {
+        return Ok(None);
+    };
+    emit_device_access_denial(state, client_id, sequence, access_request, error).map(Some)
+}
+
 // GrabDevice: { grabWindow, time, event_count, this_device_mode,
 // other_devices_mode, ownerEvents, deviceid } + classes. Classes
 // must name the grabbed device (XTS XGrabDevice-4/-13).
@@ -1182,6 +1283,7 @@ pub(super) fn handle_xi1_grab_device(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let dev = u16::from(body[13]);
         if !xi1_device_valid(&state.xi_devices, dev) {
             return xi1_error(
@@ -1238,6 +1340,9 @@ pub(super) fn handle_xi1_grab_device(
             );
         }
         let count = usize::from(u16::from_le_bytes([body[8], body[9]]));
+        // CreateMaskFromList interleaves USE with class validation
+        // (Xorg Xi/grabdev.c:123,185-189).
+        let mut device_use_checked = false;
         for i in 0..count {
             let off = 16 + i * 4;
             if off + 4 > body.len() {
@@ -1256,6 +1361,11 @@ pub(super) fn handle_xi1_grab_device(
                     minor,
                 );
             }
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
+            {
+                return Ok(outcome);
+            }
         }
         crate::core_loop::process_request::return_on_access_denial!(
             crate::core_loop::process_request::validate_resource_if_present(
@@ -1271,6 +1381,17 @@ pub(super) fn handle_xi1_grab_device(
             sequence,
             access_request,
         );
+        // Yserver checks once after window validation and before grab status.
+        // Xorg calls the grab helper at Xi/grabdev.c:134; its device check is
+        // in dix/events.c:5283.
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            dev,
+            grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        )? {
+            return Ok(outcome);
+        }
         // Establish the active device grab. Status values per X.h:
         // GrabSuccess 0, AlreadyGrabbed 1, GrabInvalidTime 2,
         // GrabNotViewable 3.
@@ -1345,6 +1466,7 @@ pub(super) fn handle_xi1_ungrab_device(
     sequence: SequenceNumber,
     body: &[u8],
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     {
         let time = u32::from_le_bytes([
@@ -1363,6 +1485,16 @@ pub(super) fn handle_xi1_ungrab_device(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg requests access during dixLookupDevice (Xi/ungrdev.c:97);
+        // yserver checks GET_ATTR once after its local device validation.
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            dev,
+            AccessMode::GET_ATTR,
+        )? {
+            return Ok(outcome);
         }
         // Xorg `Xi/ungrdev.c::ProcXUngrabDevice` requires the
         // request's time to be in `[grabTime, currentTime]`
@@ -1405,6 +1537,7 @@ pub(super) fn handle_xi1_grab_device_key(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let mods = u16::from_le_bytes([body[6], body[7]]);
         let mod_dev = u16::from(body[8]);
         let dev = u16::from(body[9]);
@@ -1422,6 +1555,7 @@ pub(super) fn handle_xi1_grab_device_key(
                 minor,
             );
         }
+        let mut device_use_checked = false;
         if mod_dev != XI1_USE_X_KEYBOARD && !xi1_device_valid(&state.xi_devices, mod_dev) {
             return xi1_error(
                 state,
@@ -1478,6 +1612,8 @@ pub(super) fn handle_xi1_grab_device_key(
             );
         }
         let count = usize::from(u16::from_le_bytes([body[4], body[5]]));
+        // CreateMaskFromList asks USE as each valid class is decoded
+        // (Xorg Xi/grabdevk.c:133; Xi/grabdev.c:185-189).
         for i in 0..count {
             let off = 16 + i * 4;
             if off + 4 > body.len() {
@@ -1495,6 +1631,11 @@ pub(super) fn handle_xi1_grab_device_key(
                     minor,
                 );
             }
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
+            {
+                return Ok(outcome);
+            }
         }
         crate::core_loop::process_request::return_on_access_denial!(
             crate::core_loop::process_request::validate_resource_if_present(
@@ -1510,6 +1651,16 @@ pub(super) fn handle_xi1_grab_device_key(
             sequence,
             access_request,
         );
+        // Xorg checks during device lookup (Xi/grabdevk.c:112) and before
+        // insertion (Xi/exevents.c:2574), ahead of the conflict check here.
+        if let Some(outcome) = check_device_access(
+            state,
+            request,
+            dev,
+            grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        )? {
+            return Ok(outcome);
+        }
         // Conflicting grab by another client → BadAccess (XTS
         // XGrabDeviceKey-16).
         if state.xi1_passive_grabs.iter().any(|g| {
@@ -1577,6 +1728,16 @@ pub(super) fn handle_xi1_ungrab_device_key(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg checks the grabbed device before modifier-device validation
+        // (Xi/ungrdevk.c:107).
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            dev,
+            AccessMode::GRAB,
+        )? {
+            return Ok(outcome);
         }
         if mod_dev != XI1_USE_X_KEYBOARD && !xi1_device_valid(&state.xi_devices, mod_dev) {
             return xi1_error(
@@ -1669,6 +1830,7 @@ pub(super) fn handle_xi1_grab_device_button(
         if body.len() < 16 {
             return Ok(RequestOutcome::Handled);
         }
+        let request = (client_id, sequence, access_request);
         let dev = u16::from(body[4]);
         let mod_dev = u16::from(body[5]);
         let mods = u16::from_le_bytes([body[8], body[9]]);
@@ -1685,6 +1847,7 @@ pub(super) fn handle_xi1_grab_device_button(
                 minor,
             );
         }
+        let mut device_use_checked = false;
         if mod_dev != XI1_USE_X_KEYBOARD && !xi1_device_valid(&state.xi_devices, mod_dev) {
             return xi1_error(
                 state,
@@ -1738,6 +1901,8 @@ pub(super) fn handle_xi1_grab_device_button(
         // GrabDeviceButton-21 builds. event_count lives at
         // body[6..8] per `xGrabDeviceButtonReq`.
         let event_count = usize::from(u16::from_le_bytes([body[6], body[7]]));
+        // CreateMaskFromList asks USE as each valid class is decoded
+        // (Xorg Xi/grabdevb.c:135; Xi/grabdev.c:185-189).
         for i in 0..event_count {
             let off = 16 + i * 4;
             let Some(slice) = body.get(off..off + 4) else {
@@ -1754,6 +1919,11 @@ pub(super) fn handle_xi1_grab_device_button(
                     minor,
                 );
             }
+            if let Some(outcome) =
+                xi1_check_class_use_once(state, request, dev, class, &mut device_use_checked)?
+            {
+                return Ok(outcome);
+            }
         }
         crate::core_loop::process_request::return_on_access_denial!(
             crate::core_loop::process_request::validate_resource_if_present(
@@ -1769,6 +1939,16 @@ pub(super) fn handle_xi1_grab_device_button(
             sequence,
             access_request,
         );
+        // Xorg checks during device lookup (Xi/grabdevb.c:114) and before
+        // insertion (Xi/exevents.c:2518), ahead of the conflict check here.
+        if let Some(outcome) = check_device_access(
+            state,
+            request,
+            dev,
+            grab_access_mode(this_mode == 0 || other_mode == 0, false),
+        )? {
+            return Ok(outcome);
+        }
         if state.xi1_passive_grabs.iter().any(|g| {
             !g.is_key
                 && g.owner != client_id
@@ -1833,6 +2013,16 @@ pub(super) fn handle_xi1_ungrab_device_button(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg checks the grabbed device before modifier-device validation
+        // (Xi/ungrdevb.c:105).
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            dev,
+            AccessMode::GRAB,
+        )? {
+            return Ok(outcome);
         }
         if mod_dev != XI1_USE_X_KEYBOARD && !xi1_device_valid(&state.xi_devices, mod_dev) {
             return xi1_error(
@@ -1910,6 +2100,7 @@ pub(super) fn handle_xi1_allow_device_events(
     sequence: SequenceNumber,
     body: &[u8],
     minor: u8,
+    access_request: RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     {
         let mode = *body.get(4).unwrap_or(&0);
@@ -1923,6 +2114,16 @@ pub(super) fn handle_xi1_allow_device_events(
                 u32::from(dev),
                 minor,
             );
+        }
+        // Xorg checks access before validating the allow mode or thawing
+        // (Xi/allowev.c:98).
+        if let Some(outcome) = check_device_access(
+            state,
+            (client_id, sequence, access_request),
+            dev,
+            AccessMode::GET_ATTR,
+        )? {
+            return Ok(outcome);
         }
         if mode > 5 {
             return xi1_error(

@@ -12,7 +12,7 @@ use crate::{
     server::ServerState,
     xinput::XI2_DEVICE_CHANGED_MASK,
 };
-pub(super) use dispatch::{emit_device_access_denial as emit_xi_device_access_denial, *};
+pub(super) use dispatch::*;
 use log::debug;
 use std::io;
 use yserver_protocol::{
@@ -315,7 +315,13 @@ fn handle_xi_set_focus(
         AccessMode::SET_FOCUS,
         Some(access_request),
     ) {
-        return emit_xi_device_access_denial(state, client_id, sequence, access_request, error);
+        return crate::core_loop::process_request::emit_device_access_denial(
+            state,
+            client_id,
+            sequence,
+            access_request,
+            error,
+        );
     }
     let revert_to = xi1_focus::REVERT_TO_PARENT;
     if role == Some(crate::xinput::XiDeviceRole::MasterKeyboard) {
@@ -430,6 +436,7 @@ fn handle_xi_change_hierarchy(
     sequence: SequenceNumber,
     byte_order: yserver_protocol::x11::ClientByteOrder,
     body: &[u8],
+    access_request: crate::access::RequestOpcodes,
 ) -> io::Result<RequestOutcome> {
     use yserver_protocol::x11::ClientByteOrder;
     const MINOR: u8 = 43;
@@ -480,12 +487,28 @@ fn handle_xi_change_hierarchy(
                     return fail(state, x11::error::BAD_VALUE, 0);
                 }
                 let deviceid = rd16(pos + 4);
+                let device_valid = xi1_device_valid(&state.xi_devices, deviceid);
+                // Xorg `Xi/xichangehierarchy.c:240,243`: mode validation, then device access.
+                if device_valid
+                    && let Decision::Deny(error) = state.check_device(
+                        client_id,
+                        deviceid,
+                        AccessMode::DESTROY,
+                        Some(access_request),
+                    )
+                {
+                    return crate::core_loop::process_request::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
+                }
                 // A slave is "not a master" (errorValue = id); the virtual
                 // core pair can't be removed and unknown ids don't exist
                 // (Xorg sets no errorValue for either).
-                let value = if xi1_device_valid(&state.xi_devices, deviceid)
-                    && !xi1_device_is_master(&state.xi_devices, deviceid)
-                {
+                let value = if device_valid && !xi1_device_is_master(&state.xi_devices, deviceid) {
                     u32::from(deviceid)
                 } else {
                     0
@@ -497,13 +520,27 @@ fn handle_xi_change_hierarchy(
                     return fail(state, x11::error::BAD_LENGTH, 0);
                 }
                 let deviceid = rd16(pos + 4);
+                let device_valid = xi1_device_valid(&state.xi_devices, deviceid);
+                // Xorg `Xi/xichangehierarchy.c:361,393` checks valid attach/detach devices.
+                if device_valid
+                    && let Decision::Deny(error) = state.check_device(
+                        client_id,
+                        deviceid,
+                        AccessMode::MANAGE,
+                        Some(access_request),
+                    )
+                {
+                    return crate::core_loop::process_request::emit_device_access_denial(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        error,
+                    );
+                }
                 // Masters and the fixed slaves report their id; unknown
                 // ids report 0.
-                let value = if xi1_device_valid(&state.xi_devices, deviceid) {
-                    u32::from(deviceid)
-                } else {
-                    0
-                };
+                let value = if device_valid { u32::from(deviceid) } else { 0 };
                 return fail(state, XI1_ERROR_BAD_DEVICE, value);
             }
             _ => {}

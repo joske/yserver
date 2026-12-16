@@ -314,7 +314,7 @@ fn dispatch_fake_input_with_body(
             AccessMode::WRITE,
             Some(access_request),
         ) {
-            return super::emit_device_access_denial(
+            return crate::core_loop::process_request::emit_device_access_denial(
                 state,
                 client_id,
                 sequence,
