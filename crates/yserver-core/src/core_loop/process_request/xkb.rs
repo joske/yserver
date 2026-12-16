@@ -538,9 +538,9 @@ fn handle_per_client_flags(
     let auto_ctrl_values = u32_at(20);
 
     // XKB id 1 and every keyboard selector update yserver's shared keyboard
-    // 3. Xorg checks an existing device in its lookup before class validation;
-    // preserve that order for pointer selectors while missing IDs remain
-    // BadDevice with no access check.
+    // 3. Resolve the class first, but defer an existing wrong-class device's
+    // BadClass until after its access check, preserving Xorg's error order.
+    // Missing IDs remain BadDevice with no access check.
     let (access_device, device_error_reason) = match device_spec {
         XKB_USE_CORE_KEYBOARD | XKB_DEFAULT_XI_ID => {
             (crate::xinput::DEVICEID_MASTER_KEYBOARD, None)

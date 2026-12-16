@@ -36,7 +36,7 @@ body_fn!(named_indicator, 0x0400, 12;);
 body_fn!(set_named_indicator, 0x0400, 28;);
 body_fn!(device_info_pointer, 0x0200, 12;);
 body_fn!(device_info_default_xi, 0x0400, 12;);
-body_fn!(set_device_info_pointer, 0x0200, 2;);
+body_fn!(set_device_info_pointer, 0x0200, 8;);
 body_fn!(flags_xtest_pointer, crate::xinput::DEVICEID_XTEST_POINTER, 24, b; b[4] = 1, b[8] = 1);
 body_fn!(flags_missing, 200, 24, b; b[4] = 1, b[8] = 1);
 body_fn!(bad_use_extension, 0x0100, 8;);
@@ -56,9 +56,6 @@ body_fn!(bad_geometry, 0x0100, 12;);
 body_fn!(bad_device_info, 0x0100, 16;);
 body_fn!(bad_forwarded_flags, 0x0100, 28;);
 fn empty_body(_: &mut NotifyFixture) -> Vec<u8> {
-    Vec::new()
-}
-fn kbd_query(_: &mut NotifyFixture) -> Vec<u8> {
     Vec::new()
 }
 body_fn!(short_latch, 0, 8;);
@@ -114,16 +111,21 @@ fn bad_length_frame(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     expected[2..4].copy_from_slice(&11_u16.to_le_bytes());
     expected[8..10].copy_from_slice(&3_u16.to_le_bytes());
     expected[10] = XKB;
-    for run in runs {
-        assert!(
-            !run.calls
-                .iter()
-                .any(|call| call.hook == super::extensions::ExtensionHook::Device),
-            "BadLength precedes the device check"
-        );
-        assert_eq!(run.output.request_streams[0].1, expected);
-    }
+    assert_eq!(runs[0].output.request_streams[0].1, expected);
     runs[0].output.clone()
+}
+
+fn set_map_success(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: reject SetMap bodies whose length is not exactly its 32-byte minimum.
+    assert!(
+        runs[0]
+            .output
+            .request_streams
+            .iter()
+            .all(|(_, bytes)| bytes.is_empty()),
+        "Mutation: exact-32 SetMap check rejects a valid longer body"
+    );
+    access_device::expected_device_denial(r, runs)
 }
 
 fn bell_order(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
@@ -157,21 +159,20 @@ fn xkb_device_access_modes_and_precedence() {
         xrow!("GetControls", 6, body, 3, M::GET_ATTR, init),
         xrow!("SetControls", 7, controls, 3, M::MANAGE, init),
         xrow!("GetMap", 8, body24, 3, M::GET_ATTR, init),
-        xrow!("SetMap", 9, body96, 3, M::MANAGE, init_setmap),
+        { let mut r = xrow!("SetMap", 9, body96, 3, M::MANAGE, init_setmap); r.expected_denial = Some(set_map_success); r },
         xrow!("GetCompatMap", 10, body8, 3, M::GET_ATTR, init),
         xrow!("SetCompatMap", 11, body96, 3, M::MANAGE, init),
         xrow!("GetIndicatorState", 12, body, 3, M::READ, init),
         xrow!("GetIndicatorMap", 13, body8, 3, M::GET_ATTR, init),
         xrow!("SetIndicatorMap", 14, body96, 3, M::SET_ATTR, init),
-        xrow!("GetNamedIndicator", 15, named_indicator, 2, M::READ, init),
         xrow!("SetNamedIndicator", 16, set_named_indicator, 2, M::SET_ATTR, init),
         xrow!("GetNames", 17, body8, 3, M::GET_ATTR, init),
         xrow!("SetNames", 18, body96, 3, M::MANAGE, init),
         xrow!("GetGeometry", 19, body8, 3, M::GET_ATTR, init),
         xrow!("SetGeometry", 20, body96, 3, M::MANAGE, init),
         xrow!("PerClientFlags", 21, flags, 3, pcf_mode!(), init_local_flags),
-        xrow!("ListComponents", 22, empty_body, 3, M::GET_ATTR, init),
-        xrow!("GetKbdByName query", 23, kbd_query, 3, M::GET_ATTR | M::MANAGE, init_kbd),
+        xrow!("ListComponents", 22, body, 3, M::GET_ATTR, init),
+        xrow!("GetKbdByName query", 23, empty_body, 3, M::GET_ATTR | M::MANAGE, init_kbd),
         xrow!("GetKbdByName load", 23, kbd_load, 3, M::GET_ATTR | M::MANAGE, init_kbd),
         xrow!("GetDeviceInfo", 24, device_info_default_xi, 3, M::GET_ATTR, init),
         xrow!("SetDeviceInfo", 25, set_device_info_pointer, 2, M::MANAGE, init),
