@@ -850,6 +850,15 @@ pub(super) fn handle_xi_allow_events(
     return Ok(RequestOutcome::Handled);
 }
 
+/// `XIAlreadyGrabbed` (X11/extensions/XI2.h).
+const XI_ALREADY_GRABBED: u8 = 1;
+/// `XIAnyModifier` (X11/extensions/XI2.h).
+const XI_ANY_MODIFIER: u32 = 1 << 31;
+/// `XIGrabModeTouch` (X11/extensions/XI2.h).
+const XI_GRAB_MODE_TOUCH: u8 = 2;
+/// Shift..Mod5, Xorg 26.1 Xi/xipassivegrab.c:49-51.
+const ALL_MODIFIERS_MASK: u32 = 0xff;
+
 /// `XIAllDevices` (0) or `XIAllMasterDevices` (1): Xorg
 /// `ProcXIPassiveGrabDevice` / `ProcXIPassiveUngrabDevice`
 /// (Xi/xipassivegrab.c) take these without a device lookup.
@@ -947,6 +956,29 @@ pub(super) fn handle_xi_passive_grab_device(
                 );
             }
         }
+        // Xorg 26.1 Xi/xipassivegrab.c:117-142, before the cursor and window
+        // lookups: an unknown grab type, a detail on a non-button/key type,
+        // and a TouchBegin grab not in XIGrabModeTouch/GrabModeAsync.
+        let bad_value = if grab_type > 6 {
+            Some(u32::from(grab_type))
+        } else if grab_type >= 2 && detail != 0 {
+            Some(detail)
+        } else if grab_type == 4 && (grab_mode != XI_GRAB_MODE_TOUCH || paired_device_mode != 1) {
+            Some(u32::from(grab_mode))
+        } else {
+            None
+        };
+        if let Some(value) = bad_value {
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                x11::error::BAD_VALUE,
+                value,
+                54,
+                XI2_MAJOR_OPCODE,
+            );
+        }
         for (id, kind, mode) in [
             (
                 ResourceId(grab_window),
@@ -974,6 +1006,40 @@ pub(super) fn handle_xi_passive_grab_device(
                 access_request,
             );
         }
+        if matches!(grab_type, 0 | 1) && (detail > 255 || num_modifiers == 0) {
+            // Xorg 26.1 Xi/xipassivegrab.c:200-208, :243-254: a keycode or
+            // button above 255 reports every modifier as XIAlreadyGrabbed,
+            // and an empty modifier list runs no loop; neither grabs
+            // anything. No per-modifier stage runs, so only the concrete
+            // lookup's GRAB (Xi/xipassivegrab.c:110) applies.
+            if !is_xi2_device_wildcard(deviceid)
+                && let Some(outcome) = check_device_access(
+                    state,
+                    (client_id, sequence, access_request),
+                    deviceid,
+                    AccessMode::GRAB,
+                )?
+            {
+                return Ok(outcome);
+            }
+            let modifiers = body
+                .get(28 + mask_len * 4..)
+                .unwrap_or_default()
+                .chunks_exact(4)
+                .take(usize::from(num_modifiers));
+            let count = u16::try_from(modifiers.len()).unwrap_or(u16::MAX);
+            // Byte 1 carries the minor opcode (Xorg Xi/xipassivegrab.c:85).
+            let mut reply = x11::fixed_reply(byte_order, sequence, 54, u32::from(count) * 2);
+            x11::write_u16(byte_order, &mut reply, count);
+            reply.extend_from_slice(&[0u8; 22]);
+            for raw in modifiers {
+                let raw = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                x11::write_u32(byte_order, &mut reply, raw);
+                reply.extend_from_slice(&[XI_ALREADY_GRABBED, 0, 0, 0]);
+            }
+            buf.extend_from_slice(&reply);
+            return xi_write_reply(state, client_id, buf);
+        }
         let deviceid = passive_grab_device(deviceid, grab_type);
         // Modifiers tail starts after the header (28) and the mask
         // (mask_len * 4 bytes).
@@ -985,24 +1051,29 @@ pub(super) fn handle_xi_passive_grab_device(
         } else {
             0
         };
-        let mut modifier_masks: Vec<u16> = Vec::with_capacity(num_modifiers.max(1).into());
-        if num_modifiers == 0 {
-            // "no modifiers" — single grab with modifier-mask 0.
-            modifier_masks.push(0);
-        } else {
-            for i in 0..usize::from(num_modifiers) {
-                let off = mods_start + i * 4;
-                if let Some(slice) = body.get(off..off + 4) {
-                    let raw = u32::from_le_bytes(slice.try_into().unwrap());
-                    // XI2 `Any` = bit 31; map to core X11 AnyModifier (0x8000).
-                    #[allow(clippy::cast_possible_truncation)]
-                    let m = if raw & 0x8000_0000 != 0 {
-                        0x8000u16
-                    } else {
-                        (raw & 0xFFFF) as u16
-                    };
-                    modifier_masks.push(m);
+        let mut modifier_masks: Vec<u16> = Vec::with_capacity(num_modifiers.into());
+        // Xorg validates each modifier inside its grab loop (CheckGrabValues,
+        // Xi/exevents.c:2471, from Xi/xipassivegrab.c:213): the grabs for the
+        // modifiers before an invalid one stay installed, then BadValue.
+        let mut bad_modifier = None;
+        for i in 0..usize::from(num_modifiers) {
+            let off = mods_start + i * 4;
+            if let Some(slice) = body.get(off..off + 4) {
+                let raw = u32::from_le_bytes(slice.try_into().unwrap());
+                if raw != 0x8000 && raw != XI_ANY_MODIFIER && raw & !ALL_MODIFIERS_MASK != 0 {
+                    bad_modifier = Some(raw);
+                    break;
                 }
+                // XIAnyModifier is the XI2 wildcard, stored as AnyModifier
+                // (0x8000). A literal 0x8000 passes validation but stays an
+                // exact value in Xorg (dix/grabs.c:406), so it never matches.
+                #[allow(clippy::cast_possible_truncation)]
+                let m = match raw {
+                    XI_ANY_MODIFIER => 0x8000u16,
+                    0x8000 => crate::server::XI2_EXACT_ANY_MODIFIER,
+                    _ => raw as u16,
+                };
+                modifier_masks.push(m);
             }
         }
         if matches!(grab_type, 0 | 1) {
@@ -1084,6 +1155,17 @@ pub(super) fn handle_xi_passive_grab_device(
                 );
             }
         }
+        if let Some(value) = bad_modifier {
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                x11::error::BAD_VALUE,
+                value,
+                54,
+                XI2_MAJOR_OPCODE,
+            );
+        }
         debug!(
             "client {} #{} XIPassiveGrabDevice window=0x{:x} detail=0x{:x} deviceid={} \
                  grab_type={} num_modifiers={} -> Success",
@@ -1092,7 +1174,7 @@ pub(super) fn handle_xi_passive_grab_device(
         // Reply: num_modifiers(2) + pad(22). With 0 failed
         // modifiers the client treats every requested combination
         // as grabbed.
-        let mut reply = x11::fixed_reply(byte_order, sequence, 0, 0);
+        let mut reply = x11::fixed_reply(byte_order, sequence, 54, 0);
         reply.extend_from_slice(&[0u8; 24]);
         buf.extend_from_slice(&reply);
     }
@@ -1163,6 +1245,26 @@ pub(super) fn handle_xi_passive_ungrab_device(
             return Ok(outcome);
         }
     }
+    // Xorg 26.1 Xi/xipassivegrab.c:326-351, before the window: an unknown
+    // grab type, a detail on a non-button/key type, and a detail above 255.
+    let bad_value = if grab_type > 6 {
+        Some(u32::from(grab_type))
+    } else if (grab_type >= 2 && detail != 0) || detail > 255 {
+        Some(detail)
+    } else {
+        None
+    };
+    if let Some(value) = bad_value {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_VALUE,
+            value,
+            55,
+            XI2_MAJOR_OPCODE,
+        );
+    }
     crate::core_loop::process_request::return_on_access_denial!(
         crate::core_loop::process_request::validate_resource_if_present(
             state,
@@ -1177,24 +1279,41 @@ pub(super) fn handle_xi_passive_ungrab_device(
         sequence,
         access_request,
     );
+    // Xorg 26.1 Xi/xipassivegrab.c:357-363: every modifier is checked
+    // before any grab is removed.
+    if let Some(bad) = body
+        .get(16..)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .take(usize::from(num_modifiers))
+        .map(|m| u32::from_le_bytes([m[0], m[1], m[2], m[3]]))
+        .find(|&m| m != XI_ANY_MODIFIER && m & !ALL_MODIFIERS_MASK != 0)
+    {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_VALUE,
+            bad,
+            55,
+            XI2_MAJOR_OPCODE,
+        );
+    }
     let device_id = passive_grab_device(device_id, grab_type);
     let mods_start = 16;
-    let mut modifier_masks: Vec<u16> = Vec::with_capacity(num_modifiers.max(1).into());
-    if num_modifiers == 0 {
-        modifier_masks.push(0);
-    } else {
-        for i in 0..usize::from(num_modifiers) {
-            let off = mods_start + i * 4;
-            if let Some(slice) = body.get(off..off + 4) {
-                let raw = u32::from_le_bytes(slice.try_into().unwrap());
-                #[allow(clippy::cast_possible_truncation)]
-                let m = if raw & 0x8000_0000 != 0 {
-                    0x8000u16
-                } else {
-                    (raw & 0xFFFF) as u16
-                };
-                modifier_masks.push(m);
-            }
+    // Xorg 26.1 Xi/xipassivegrab.c:405-408: no modifiers remove nothing.
+    let mut modifier_masks: Vec<u16> = Vec::with_capacity(num_modifiers.into());
+    for i in 0..usize::from(num_modifiers) {
+        let off = mods_start + i * 4;
+        if let Some(slice) = body.get(off..off + 4) {
+            let raw = u32::from_le_bytes(slice.try_into().unwrap());
+            #[allow(clippy::cast_possible_truncation)]
+            let m = if raw & 0x8000_0000 != 0 {
+                0x8000u16
+            } else {
+                (raw & 0xFFFF) as u16
+            };
+            modifier_masks.push(m);
         }
     }
     match grab_type {
