@@ -160,7 +160,7 @@ jobs:
           ls -la /dev/udmabuf
       - name: Run software-Vulkan render tests (lavapipe, Arch)
         run: |
-          docker run --rm --device /dev/udmabuf -v "$PWD:/src" -w /src archlinux:latest bash -euc '
+          docker run --rm --device /dev/udmabuf -v "$PWD:/src" -w /src mirror.gcr.io/library/archlinux:latest bash -euc '
             pacman -Syu --noconfirm --needed base-devel rustup libxshmfence libxkbcommon libinput \
               shaderc systemd-libs fontconfig pkgconf mesa vulkan-swrast vulkan-tools \
               xorg-fonts-misc xorg-fonts-75dpi xorg-fonts-100dpi >/dev/null
@@ -185,7 +185,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run xorg-integration-tests on Xorg and yserver
         run: |
-          docker run --rm -v "$PWD:/src" -w /src archlinux:latest bash -euc '
+          docker run --rm -v "$PWD:/src" -w /src mirror.gcr.io/library/archlinux:latest bash -euc '
             pacman -Syu --noconfirm --needed base-devel rustup git meson ninja libxshmfence \
               libxkbcommon libinput shaderc systemd-libs fontconfig pkgconf mesa vulkan-swrast \
               xorg-fonts-misc xorg-server xorg-server-devel xf86-video-dummy evemu \

@@ -598,7 +598,7 @@ jobs:
   aur:
     needs: [checks, release]
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container: mirror.gcr.io/library/archlinux:base-devel
     env:
       # Arch publishes the AUR host keys; corroborated by an independent
       # ssh-keyscan. Pinned rather than trust-on-first-use, because a MITM here
