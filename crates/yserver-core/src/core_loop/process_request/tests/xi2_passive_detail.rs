@@ -320,3 +320,66 @@ fn passive_touch_grab_needs_touch_mode() {
     let reply = send(&mut state, &mut peer, GRAB_HEADER, 6, &body);
     assert_eq!(reply[0], 1, "valid touch grab replies");
 }
+
+/// Xorg 26.1 Xi/xipassivegrab.c:85: the reply's byte 1 is the
+/// XIPassiveGrabDevice minor opcode.
+#[test]
+fn passive_grab_reply_carries_the_minor_opcode() {
+    let (mut state, mut peer) = seeded();
+    let reply = send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        3,
+        &grab_body(256, crate::xinput::DEVICEID_MASTER_POINTER, 0, &[0]),
+    );
+    assert_eq!(reply[0], 1, "reply");
+    assert_eq!(reply[1], 54);
+}
+
+/// Xorg validates each modifier inside its grab loop (CheckGrabValues,
+/// Xi/exevents.c:2471, called from Xi/xipassivegrab.c:213). AnyModifier
+/// (0x8000) and XIAnyModifier are allowed; any other value with bits
+/// outside AllModifiersMask is BadValue with that value. Grabs for the
+/// modifiers before the invalid one stay installed.
+#[test]
+fn passive_grab_invalid_modifier_is_bad_value_after_earlier_grabs() {
+    let (mut state, mut peer) = seeded();
+    let pointer = crate::xinput::DEVICEID_MASTER_POINTER;
+    let reply = send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        3,
+        &grab_body(5, pointer, 0, &[1, 0x100, 2]),
+    );
+    assert_bad_value(&reply, 0x100, 54);
+    assert_eq!(
+        grab_lists(&state),
+        (vec![(3, 0), (5, 1)], vec![(38, 4)]),
+        "modifier 1 grabbed, nothing from 0x100 on"
+    );
+
+    let reply = send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        4,
+        &grab_body(6, pointer, 0, &[0x8000_0001]),
+    );
+    assert_bad_value(&reply, 0x8000_0001, 54);
+
+    let reply = send(
+        &mut state,
+        &mut peer,
+        GRAB_HEADER,
+        5,
+        &grab_body(7, pointer, 0, &[0x8000, 0x8000_0000]),
+    );
+    assert_eq!(reply[0], 1, "AnyModifier and XIAnyModifier are accepted");
+    assert_eq!(
+        grab_lists(&state).0,
+        vec![(3, 0), (5, 1), (7, 0x8000)],
+        "both map to AnyModifier; the second replaces the first"
+    );
+}

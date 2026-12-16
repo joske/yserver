@@ -1028,7 +1028,8 @@ pub(super) fn handle_xi_passive_grab_device(
                 .chunks_exact(4)
                 .take(usize::from(num_modifiers));
             let count = u16::try_from(modifiers.len()).unwrap_or(u16::MAX);
-            let mut reply = x11::fixed_reply(byte_order, sequence, 0, u32::from(count) * 2);
+            // Byte 1 carries the minor opcode (Xorg Xi/xipassivegrab.c:85).
+            let mut reply = x11::fixed_reply(byte_order, sequence, 54, u32::from(count) * 2);
             x11::write_u16(byte_order, &mut reply, count);
             reply.extend_from_slice(&[0u8; 22]);
             for raw in modifiers {
@@ -1051,10 +1052,18 @@ pub(super) fn handle_xi_passive_grab_device(
             0
         };
         let mut modifier_masks: Vec<u16> = Vec::with_capacity(num_modifiers.into());
+        // Xorg validates each modifier inside its grab loop (CheckGrabValues,
+        // Xi/exevents.c:2471, from Xi/xipassivegrab.c:213): the grabs for the
+        // modifiers before an invalid one stay installed, then BadValue.
+        let mut bad_modifier = None;
         for i in 0..usize::from(num_modifiers) {
             let off = mods_start + i * 4;
             if let Some(slice) = body.get(off..off + 4) {
                 let raw = u32::from_le_bytes(slice.try_into().unwrap());
+                if raw != 0x8000 && raw != XI_ANY_MODIFIER && raw & !ALL_MODIFIERS_MASK != 0 {
+                    bad_modifier = Some(raw);
+                    break;
+                }
                 // XI2 `Any` = bit 31; map to core X11 AnyModifier (0x8000).
                 #[allow(clippy::cast_possible_truncation)]
                 let m = if raw & 0x8000_0000 != 0 {
@@ -1143,6 +1152,17 @@ pub(super) fn handle_xi_passive_grab_device(
                     client_id.0, sequence.0, grab_type
                 );
             }
+        }
+        if let Some(value) = bad_modifier {
+            return emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                x11::error::BAD_VALUE,
+                value,
+                54,
+                XI2_MAJOR_OPCODE,
+            );
         }
         debug!(
             "client {} #{} XIPassiveGrabDevice window=0x{:x} detail=0x{:x} deviceid={} \
