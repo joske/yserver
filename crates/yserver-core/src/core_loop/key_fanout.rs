@@ -552,7 +552,7 @@ fn deliver_routed_key_with_master_status(
     {
         // The slave pass remains independently deliverable even when the
         // master guard rejected its copy. An exact slave grab owns this form;
-        // otherwise route the slave selection on the natural focus path.
+        // otherwise the slave's own focus routes it.
         if let Some(grab) = state.xi2_keyboard_grabs.get(&device_id).copied() {
             let mut dropped = deliver_key_to_grab_owner(
                 state,
@@ -572,29 +572,8 @@ fn deliver_routed_key_with_master_status(
             return dropped;
         }
         let xi2_forms = key_xi2_forms(state, event.origin);
-        let focus = current_focus(state);
-        let mut dropped = if focus == ResourceId(0) {
-            Vec::new()
-        } else {
-            let (target, copies) = focused_walk_target(
-                state,
-                focus,
-                &event,
-                &xi2_forms,
-                false,
-                false,
-                synthetic_repeat,
-            );
-            write_key_copies(
-                state,
-                &event,
-                &xi2_forms,
-                target,
-                &copies,
-                synthetic_repeat,
-                mods,
-            )
-        };
+        let mut dropped =
+            deliver_slave_key_to_device_focus(state, &event, &xi2_forms, synthetic_repeat, mods);
         merge_dropped(
             &mut dropped,
             deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -610,8 +589,21 @@ fn deliver_routed_key_with_master_status(
         // but the XI1 fanout routes by the extension keyboard's own
         // device focus (default PointerRoot → window under pointer),
         // so SelectExtensionEvent subscribers still receive DeviceKey
-        // events.
-        KeyRoute::Drop => deliver_xi1_focused_key(state, &event, synthetic_repeat),
+        // events. The XI2 slave form follows the slave's focus the same way.
+        KeyRoute::Drop => {
+            let mut dropped = deliver_slave_key_to_device_focus(
+                state,
+                &event,
+                &xi2_forms,
+                synthetic_repeat,
+                mods,
+            );
+            merge_dropped(
+                &mut dropped,
+                deliver_xi1_focused_key(state, &event, synthetic_repeat),
+            );
+            dropped
+        }
         KeyRoute::PassiveGrabOwner {
             owner,
             grab_window,
@@ -697,25 +689,46 @@ fn deliver_routed_key_with_master_status(
             // descendant of the focus, the event window is the first
             // window from the pointer window up (bounded at the
             // focus) where a client selected the event — Xorg
-            // DeliverFocusedEvent's pointer-walk leg.
-            let (target, copies) = focused_walk_target(
-                state,
-                window,
-                &event,
-                &xi2_forms,
-                master_transition_accepted,
-                master_transition_accepted,
-                synthetic_repeat,
-            );
-            let mut dropped = write_key_copies(
+            // DeliverFocusedEvent's pointer-walk leg. The slave form goes
+            // first, through the slave's own focus; the core focus routes
+            // the master and core forms.
+            let mut dropped = deliver_slave_key_to_device_focus(
                 state,
                 &event,
                 &xi2_forms,
-                target,
-                &copies,
                 synthetic_repeat,
                 mods,
             );
+            let master_forms = [None, xi2_forms[1]];
+            if master_forms[1].is_some() {
+                // PointerRoot bounds the walk at the root.
+                let bound = if state.core_focus.raw == 1 {
+                    ROOT_WINDOW
+                } else {
+                    window
+                };
+                let (target, copies) = focused_walk_target(
+                    state,
+                    bound,
+                    &event,
+                    &master_forms,
+                    master_transition_accepted,
+                    master_transition_accepted,
+                    synthetic_repeat,
+                );
+                merge_dropped(
+                    &mut dropped,
+                    write_key_copies(
+                        state,
+                        &event,
+                        &master_forms,
+                        target,
+                        &copies,
+                        synthetic_repeat,
+                        mods,
+                    ),
+                );
+            }
             merge_dropped(
                 &mut dropped,
                 deliver_xi1_focused_key(state, &event, synthetic_repeat),
@@ -869,7 +882,10 @@ fn client_key_plan(
     // Core: shadowed by an XI2 selection that is suppressed or allowed, excluded
     // by the include flag, or detectable-repeat suppressed => no copy, stops.
     let shadows_core = selects_included_xi2 && (xi2_suppressed || xi2_copy);
-    let core_selected = record.event_masks.get(&window).copied().unwrap_or(0) & mask_bit != 0;
+    // Only a master's event has a core form (dix/events.c:2915, `IsMaster`):
+    // a slave-only event neither copies nor stops on a core selection.
+    let core_selected =
+        forms[1].is_some() && record.event_masks.get(&window).copied().unwrap_or(0) & mask_bit != 0;
     let detectable_suppressed = xi2_suppressed
         && state
             .xkb_clients
@@ -1838,11 +1854,54 @@ fn deliver_xi1_focused_key(
     )
 }
 
+/// The slave form of a key event, routed by the slave's own focus. Xorg runs
+/// the slave event through `DeliverFocusedEvent(slave, ...)` before the master
+/// copy (Xi/exevents.c:1947, dix/events.c:4258-4292), so its target follows
+/// `slave->focus` (PointerRoot until XISetFocus or SetDeviceFocus moves it,
+/// FollowKeyboard tracking the core focus), not the core focus.
+fn deliver_slave_key_to_device_focus(
+    state: &mut ServerState,
+    event: &HostKeyEvent,
+    forms: &KeyXi2Forms,
+    synthetic_repeat: bool,
+    mods: x11::Xi2Mods,
+) -> Vec<ClientId> {
+    use crate::core_loop::xi1_focus::{Xi1FocusTarget, device_focus, resolve_focus};
+    let Some(slave) = forms[0] else {
+        return Vec::new();
+    };
+    let focus = match resolve_focus(state, device_focus(state, slave.0).focus) {
+        Xi1FocusTarget::None => return Vec::new(),
+        Xi1FocusTarget::PointerRoot => ROOT_WINDOW,
+        Xi1FocusTarget::Window(focus) => focus,
+    };
+    let slave_forms = [Some(slave), None];
+    let (target, copies) = focused_walk_target(
+        state,
+        focus,
+        event,
+        &slave_forms,
+        false,
+        false,
+        synthetic_repeat,
+    );
+    write_key_copies(
+        state,
+        event,
+        &slave_forms,
+        target,
+        &copies,
+        synthetic_repeat,
+        mods,
+    )
+}
+
 /// Pointer-walk leg of Xorg `DeliverFocusedEvent`: if the pointer window P is
 /// the focus or a descendant of it, the walk starts at P and goes up to the
 /// focus. It stops at the first window whose copies stop (`KeyCopies::stops`); otherwise the
 /// focus is the target. Returns the target with its copies, so the focus is
-/// checked once. Under PointerRoot the walk is bounded at the root, not at P.
+/// checked once. Under PointerRoot the caller passes the root as `focus`, so the
+/// walk is bounded at the root, not at P.
 fn focused_walk_target(
     state: &ServerState,
     focus: ResourceId,
@@ -1852,11 +1911,6 @@ fn focused_walk_target(
     include_core_form: bool,
     synthetic_repeat: bool,
 ) -> (ResourceId, KeyCopies) {
-    let focus = if state.core_focus.raw == 1 {
-        ROOT_WINDOW
-    } else {
-        focus
-    };
     let p = deepest_window_at_pointer(state);
     let mut chain = vec![p];
     let mut cur = p;
@@ -4222,6 +4276,154 @@ mod tests {
                     (XI_PRESS, ROOT_WINDOW.0, T.0, 300, 375),
                 ]
             );
+        }
+    }
+
+    /// A slave keyboard's own focus routes its XI2 key form; the core focus
+    /// routes the master and core forms. Expected deliveries were measured on
+    /// Xvfb 21.1.26 with XTestFakeKeyEvent (XTEST keyboard 5): client S
+    /// selects slave 5, M selects XIAllMasterDevices, C selects core KeyPress.
+    /// `WIN` (0,0 100x100) holds `CHILD` (10,10 50x50).
+    mod slave_focus {
+        use super::{event_window_fields::window, *};
+        use crate::core_loop::xi1_focus::{
+            FOCUS_FOLLOW_KEYBOARD, FOCUS_NONE, FOCUS_POINTER_ROOT, REVERT_TO_NONE, set_device_focus,
+        };
+
+        const WIN: ResourceId = ResourceId(0x0020_0001);
+        const CHILD: ResourceId = ResourceId(0x0020_0002);
+        const SLAVE: u16 = 5;
+        const OUTSIDE: (i16, i16) = (500, 500);
+        const IN_CHILD: (i16, i16) = (30, 30);
+        const XI2_KEY_PRESS_BIT: u64 = 1 << 2;
+
+        fn tree(pointer: (i16, i16)) -> ServerState {
+            let mut state = ServerState::new();
+            window(&mut state, WIN, ROOT_WINDOW, (0, 0, 100, 100, 0));
+            window(&mut state, CHILD, WIN, (10, 10, 50, 50, 0));
+            state.pointer_root = pointer;
+            state
+        }
+
+        /// A client selecting core `core_mask` and, for `xi2_device`, XI2
+        /// KeyPress on `window`.
+        fn client(
+            state: &mut ServerState,
+            id: u32,
+            window: ResourceId,
+            core_mask: u32,
+            xi2_device: Option<u16>,
+        ) -> UnixStream {
+            let peer = install_kf(state, id, window, core_mask, 0);
+            if let Some(device) = xi2_device {
+                let (index, _) = state.ensure_xi_input_client(window, ClientId(id));
+                state.xi_input_clients.get_mut(&window).unwrap()[index]
+                    .xi2_masks
+                    .insert(device, XI2_KEY_PRESS_BIT);
+                state.refresh_xi_client_selection_projection(ClientId(id));
+            }
+            peer
+        }
+
+        fn set_core_focus(state: &mut ServerState, raw: u32) {
+            state.core_focus.raw = raw;
+        }
+
+        fn press_and_release(state: &mut ServerState) {
+            let pointer = state.pointer_root;
+            let mut backend = crate::backend::recording::RecordingBackend::default();
+            for pressed in [true, false] {
+                let event = HostKeyEvent {
+                    origin: crate::core_loop::InputOrigin::XTest(SLAVE),
+                    root_x: pointer.0,
+                    root_y: pointer.1,
+                    ..key_event(pressed, 38)
+                };
+                let _ = key_event_fanout_to_state(state, &mut backend, event);
+            }
+        }
+
+        /// (type, deviceid, event, child) of each KeyPress received; core
+        /// events report deviceid 0.
+        fn presses(peer: &mut UnixStream) -> Vec<(u8, u16, u32, u32)> {
+            let b = read_all_available(peer);
+            let u16_at = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+            let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at + 32 <= b.len() {
+                match b[at] & 0x7f {
+                    35 => {
+                        if u16_at(at + 8) == 2 {
+                            out.push((35, u16_at(at + 10), u32_at(at + 24), u32_at(at + 28)));
+                        }
+                        at += 32 + 4 * u32_at(at + 4) as usize;
+                    }
+                    2 => {
+                        out.push((2, 0, u32_at(at + 12), u32_at(at + 16)));
+                        at += 32;
+                    }
+                    _ => at += 32,
+                }
+            }
+            out
+        }
+
+        /// Probe A then B: the slave form waits for the slave's focus; the
+        /// core focus moves only the master form.
+        #[test]
+        fn slave_form_follows_the_slave_focus_not_the_core_focus() {
+            let mut state = tree(OUTSIDE);
+            let mut s = client(&mut state, 1, WIN, 0, Some(SLAVE));
+            let mut m = client(&mut state, 2, WIN, 0, Some(XI2_ALL_MASTER_DEVICES));
+            set_core_focus(&mut state, WIN.0);
+            press_and_release(&mut state);
+            assert_eq!(presses(&mut s), vec![]);
+            assert_eq!(presses(&mut m), vec![(35, 3, WIN.0, 0)]);
+
+            set_core_focus(&mut state, FOCUS_POINTER_ROOT);
+            set_device_focus(&mut state, SLAVE, WIN.0, REVERT_TO_NONE, 1);
+            press_and_release(&mut state);
+            assert_eq!(presses(&mut s), vec![(35, SLAVE, WIN.0, 0)]);
+            assert_eq!(presses(&mut m), vec![]);
+        }
+
+        /// Probe B2 and D: core focus None still delivers the slave form; a
+        /// slave focus None drops only the slave form.
+        #[test]
+        fn focus_none_drops_only_its_own_form() {
+            let mut state = tree(OUTSIDE);
+            let mut s = client(&mut state, 1, WIN, 0, Some(SLAVE));
+            let mut m = client(&mut state, 2, WIN, 0, Some(XI2_ALL_MASTER_DEVICES));
+            set_core_focus(&mut state, FOCUS_NONE);
+            set_device_focus(&mut state, SLAVE, WIN.0, REVERT_TO_NONE, 1);
+            press_and_release(&mut state);
+            assert_eq!(presses(&mut s), vec![(35, SLAVE, WIN.0, 0)]);
+            assert_eq!(presses(&mut m), vec![]);
+
+            set_core_focus(&mut state, WIN.0);
+            set_device_focus(&mut state, SLAVE, FOCUS_NONE, REVERT_TO_NONE, 2);
+            press_and_release(&mut state);
+            assert_eq!(presses(&mut s), vec![]);
+            assert_eq!(presses(&mut m), vec![(35, 3, WIN.0, 0)]);
+        }
+
+        /// Probe E and F: with the pointer in `CHILD`, the slave walk stops
+        /// at the slave selection on `CHILD` and the master walk goes on to
+        /// the core selection on `WIN`, for a window and a FollowKeyboard
+        /// slave focus alike.
+        #[test]
+        fn slave_and_master_walks_stop_independently() {
+            for slave_focus in [WIN.0, FOCUS_FOLLOW_KEYBOARD] {
+                let mut state = tree(IN_CHILD);
+                let mut s = client(&mut state, 1, CHILD, 0, Some(SLAVE));
+                let mut c = client(&mut state, 3, WIN, KEY_PRESS_MASK, None);
+                set_core_focus(&mut state, WIN.0);
+                set_device_focus(&mut state, SLAVE, slave_focus, REVERT_TO_NONE, 1);
+                press_and_release(&mut state);
+                assert_eq!(presses(&mut s), vec![(35, SLAVE, CHILD.0, 0)]);
+                assert_eq!(presses(&mut c), vec![(2, 0, WIN.0, CHILD.0)]);
+            }
         }
     }
 }

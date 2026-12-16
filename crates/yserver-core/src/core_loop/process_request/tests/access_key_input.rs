@@ -58,8 +58,10 @@ fn setup_k5_detectable(f: &mut NotifyFixture) {
     set_detectable_repeat(f, A);
 }
 
-/// Slave origin with the master transition rejected: the core form is excluded
-/// on this path. A selects slave XI2 and core on CHILD; B slave XI2 on FOCUS.
+/// Slave origin with the master transition rejected: only the slave form is
+/// delivered, and a slave event has no core form (dix/events.c:2915), so A's
+/// core selection does not stop it. A selects slave XI2 and core on CHILD; B
+/// slave XI2 on FOCUS.
 fn setup_k5b(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_XTEST_KEYBOARD, XI_KEY_PRESS);
@@ -68,8 +70,8 @@ fn setup_k5b(f: &mut NotifyFixture) {
 }
 
 /// Slave origin with the master transition rejected: A selects the master XI2
-/// form on CHILD, which the include flags exclude, so it stops the walk with no
-/// copy and no Receive call. B selects the slave form on FOCUS.
+/// form on CHILD, which the slave event does not see, so the slave walk goes on
+/// to B's slave selection on FOCUS.
 fn setup_k5b_master(f: &mut NotifyFixture) {
     tree(f);
     select_xi2(f, A, CHILD, DEVICEID_MASTER_KEYBOARD, XI_KEY_PRESS);
@@ -280,7 +282,7 @@ const K4_SCENARIO: Scenario = Scenario {
             (A, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), CHILD),
             (A, Kind::Xi2(DEVICEID_MASTER_KEYBOARD), CHILD),
         ],
-        &[(A, CallKind::Xi2, CHILD)],
+        &[(A, CallKind::Xi2, CHILD), (A, CallKind::Xi2, CHILD)],
     ),
     order: CallOrder::Total,
 };
@@ -312,7 +314,10 @@ const K5B_SCENARIO: Scenario = Scenario {
 const K5B_MASTER_SCENARIO: Scenario = Scenario {
     setup: setup_k5b_master,
     steps: &[SLAVE_PRESS],
-    allow: NOTHING,
+    allow: frames_and_calls(
+        &[(B, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+        &[(B, CallKind::Xi2, FOCUS)],
+    ),
     order: CallOrder::Total,
 };
 
@@ -436,16 +441,21 @@ const ROWS: &[InputRow] = &[
             &[(A, CallKind::Core, CHILD), (B, CallKind::Core, CHILD)],
         ),
     },
-    // The XI2 forms of one key share one check. With that check allowed the
-    // denial list is empty, so the allowed row is this scenario's allow run.
+    // The slave and the master form are separate events (Xorg runs the slave
+    // event, then the master copy), each with its own check. Denied XI2
+    // reopens the master event's core form.
     InputRow {
-        name: "k4_xi2_forms_share_one_check_denied_reopens_core",
+        name: "k4_each_xi2_form_has_its_check_denied_reopens_core",
         scenario: &K4_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
         denied: with_moved(
             frames_and_calls(
                 &[(A, Kind::Core, CHILD)],
-                &[(A, CallKind::Xi2, CHILD), (A, CallKind::Core, CHILD)],
+                &[
+                    (A, CallKind::Xi2, CHILD),
+                    (A, CallKind::Xi2, CHILD),
+                    (A, CallKind::Core, CHILD),
+                ],
             ),
             &[moved(A, Kind::Core, CHILD, 0, (10, 10))],
         ),
@@ -463,16 +473,31 @@ const ROWS: &[InputRow] = &[
         denied: NOTHING,
     },
     InputRow {
-        name: "k5b_form_excluded_by_the_include_flags_still_stops",
+        name: "k5b_core_selection_does_not_stop_the_slave_walk",
         scenario: &K5B_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: calls_only(&[(A, CallKind::Xi2, CHILD)]),
+        denied: with_moved(
+            frames_and_calls(
+                &[(B, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+                &[(A, CallKind::Xi2, CHILD), (B, CallKind::Xi2, FOCUS)],
+            ),
+            &[moved(
+                B,
+                Kind::Xi2(DEVICEID_XTEST_KEYBOARD),
+                FOCUS,
+                CHILD,
+                (20, 20),
+            )],
+        ),
     },
     InputRow {
-        name: "k5b_excluded_master_form_still_stops",
+        name: "k5b_master_selection_does_not_stop_the_slave_walk",
         scenario: &K5B_MASTER_SCENARIO,
         deny: &[(A, CallKind::Xi2, CHILD)],
-        denied: NOTHING,
+        denied: frames_and_calls(
+            &[(B, Kind::Xi2(DEVICEID_XTEST_KEYBOARD), FOCUS)],
+            &[(B, CallKind::Xi2, FOCUS)],
+        ),
     },
     InputRow {
         name: "k6_only_selector_denied_lands_on_focus_and_writes_nothing",

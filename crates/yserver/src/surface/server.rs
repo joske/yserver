@@ -298,6 +298,10 @@ fn serve(
         topology.height
     );
     let mut state = topology.into_server_state_with_dpi(opts.output_dpi);
+    // The sprite starts where the backend put the cursor, the screen centre
+    // (Xorg `InitializeSprite`, dix/events.c:3384), not at the origin.
+    #[allow(clippy::cast_possible_truncation)]
+    state.seed_master_sprite_position(backend.core.cursor_x as i32, backend.core.cursor_y as i32);
     crate::clock::init(state.start_instant);
     install_backend_root_bindings(&mut state, &backend);
     yserver_core::core_loop::process_request::install_default_font(&mut state, &mut backend)?;

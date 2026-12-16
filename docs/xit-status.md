@@ -1,14 +1,14 @@
 # Xorg Integration Tests baseline
 
 The first baseline was recorded on 2026-12-10 with XIT revision `117d9ae`; the
-CI filter row below is the 2026-12-14 run at `4f556d1`, the revision now in
+CI filter row below is the 2026-12-16 run at `4f556d1`, the revision now in
 [`tools/xit/XIT_COMMIT`](../tools/xit/XIT_COMMIT). The oracle was
 Xorg 21.1.26 with the dummy video and inputtest drivers. yserver ran headless
 with `--features xit` on lavapipe.
 
 | Selection | Cases | Pass on both | Diverge | Unsupported on yserver | Oracle failure | Did not run |
 |---|---:|---:|---:|---:|---:|---:|
-| [CI filter](../tools/xit/ci-filter) | 56 | 56 | 0 | 0 | 0 | 0 |
+| [CI filter](../tools/xit/ci-filter) | 57 | 57 | 0 | 0 | 0 | 0 |
 | Exploratory (`*Grab*:-*Touch*:*Gesture*`) | 60 | 27 | 0 | 33 | 0 | 0 |
 
 Xorg passed every case in both selections. The exploratory run adds 32
