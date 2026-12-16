@@ -139,8 +139,8 @@ pub(super) fn handle_xkb_request(
             header.opcode,
         );
     }
-    // XKB has one core keyboard: selectors (including XkbUseCorePtr, XkbDfltXIId,
-    // the XKB ID 1, and slave IDs) all check the master keyboard at admission.
+    // Yserver's admission rule maps every selector (including XkbUseCorePtr,
+    // XkbDfltXIId, XKB ID 1, and slave IDs) to master keyboard 3.
     // Xorg checks Bell before looking up its window (xkb/xkb.c:504).
     if state.policies_installed()
         && let Some(mode) = xkb_device_access_mode(minor)
