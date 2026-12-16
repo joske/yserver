@@ -12,11 +12,14 @@ use super::*;
 #[test]
 fn xi_grab_device_sets_active_grab_state() {
     const CLIENT_ID: u32 = 1;
-    const WINDOW_XID: u32 = 0x0010_0050;
+    const WINDOW_XID: u32 = ROOT_WINDOW.0;
     const CURSOR_XID: u32 = 0x0090_0050;
 
     let mut state = ServerState::new();
     let _peer = install_client(&mut state, CLIENT_ID);
+    state
+        .resources
+        .create_cursor(ClientId(CLIENT_ID), ResourceId(CURSOR_XID));
     let mut backend = RecordingBackend::new();
 
     // Pointer grab (deviceid=2) — XIGrabDevice body: window(4)
@@ -819,7 +822,7 @@ fn xi_dynamic_grabs_classify_keyboard_and_keep_slave_grabs_independent() {
     const KEY_CLIENT: u32 = 1;
     const POINTER_CLIENT_A: u32 = 2;
     const POINTER_CLIENT_B: u32 = 3;
-    const WINDOW: u32 = 0x0010_0057;
+    const WINDOW: u32 = ROOT_WINDOW.0;
 
     let mut state = ServerState::new();
     let _key_peer = install_client(&mut state, KEY_CLIENT);

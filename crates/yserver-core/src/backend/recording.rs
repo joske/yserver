@@ -124,6 +124,10 @@ pub enum RecordedCall {
     XkbProxy {
         minor: u8,
     },
+    XkbSet {
+        minor: u8,
+    },
+    XkbGetKbdByName,
     SetModifierMapping,
     QueryPointer,
     ReleaseRedirectedBacking(u32),
@@ -594,6 +598,9 @@ pub struct RecordingBackend {
     /// Modifier state `(effective, base, latched, locked)` returned by
     /// `current_xkb_mods`. Tests set it to drive `XkbStateNotify` emission.
     pub xkb_mods: (u8, u8, u8, u8),
+    /// Locked group returned by `current_group` for XKB state tests.
+    pub locked_group: u8,
+    per_client_flags_in_core: bool,
     /// Configurable region returned by RENDER paint methods so core
     /// tests can assert exact damage plumbing without a real backend.
     pub render_return_region: Vec<xfixes::RegionRect>,
@@ -871,6 +878,8 @@ impl RecordingBackend {
             keymap_rmlvo_result: None,
             kbd_by_name_result: None,
             xkb_mods: (0, 0, 0, 0),
+            locked_group: 0,
+            per_client_flags_in_core: false,
             render_return_region: Vec::new(),
             render_create_picture_fails: false,
             present_source_wait: PresentSourceWait::Ready,
@@ -992,6 +1001,13 @@ impl RecordingBackend {
         notify: Option<crate::backend::XkbNewKeyboardInfo>,
     ) -> Self {
         self.kbd_by_name_result = Some((bytes, notify));
+        self
+    }
+
+    /// Route XKB PerClientFlags through the core implementation in tests.
+    #[must_use]
+    pub fn with_per_client_flags_in_core(mut self) -> Self {
+        self.per_client_flags_in_core = true;
         self
     }
 
@@ -1553,6 +1569,18 @@ impl Backend for RecordingBackend {
         self.xkb_info_result
     }
 
+    fn xkb_per_client_flags_in_core(&self) -> bool {
+        self.per_client_flags_in_core
+    }
+
+    fn set_locked_group(&mut self, group: u8) {
+        self.locked_group = group;
+    }
+
+    fn current_group(&self) -> u8 {
+        self.locked_group
+    }
+
     fn set_locked_mods(&mut self, affect: u8, values: u8) {
         let (_, base, latched, locked) = self.xkb_mods;
         let locked = (locked & !affect) | values;
@@ -1569,11 +1597,12 @@ impl Backend for RecordingBackend {
 
     fn xkb_set(
         &mut self,
-        _minor: u8,
+        minor: u8,
         _body: &[u8],
         _client_is_ancient: bool,
         _atom_name: &dyn Fn(u32) -> Option<String>,
     ) -> Option<crate::backend::XkbSetOutcome> {
+        self.record(RecordedCall::XkbSet { minor });
         self.xkb_set_outcome.take()
     }
 
@@ -1597,6 +1626,7 @@ impl Backend for RecordingBackend {
         _body: &[u8],
         _intern_atom: &mut dyn FnMut(&str) -> u32,
     ) -> Option<(Vec<u8>, Option<crate::backend::XkbNewKeyboardInfo>)> {
+        self.record(RecordedCall::XkbGetKbdByName);
         self.kbd_by_name_result.clone()
     }
 

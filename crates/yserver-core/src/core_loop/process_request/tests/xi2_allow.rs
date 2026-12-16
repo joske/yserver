@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn xi_passive_grab_device_pushes_button_and_key_grabs() {
     const CLIENT_ID: u32 = 1;
-    const WINDOW_XID: u32 = 0x0010_0051;
+    const WINDOW_XID: u32 = ROOT_WINDOW.0;
 
     let mut state = ServerState::new();
     let _peer = install_client(&mut state, CLIENT_ID);
@@ -210,7 +210,7 @@ fn xi_passive_grab_device_pushes_button_and_key_grabs() {
 #[test]
 fn xi_passive_grab_device_keycode_with_xi2_mask() {
     const CLIENT_ID: u32 = 1;
-    const WINDOW_XID: u32 = 0x0010_0051;
+    const WINDOW_XID: u32 = ROOT_WINDOW.0;
     const KEYCODE: u32 = 116;
 
     let mut state = ServerState::new();

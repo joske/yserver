@@ -135,7 +135,7 @@ fn send_xi_request(
     read_all_available(peer)
 }
 
-fn assert_xi_error(bytes: &[u8], code: u8, value: u32, minor: u16) {
+pub(super) fn assert_xi_error(bytes: &[u8], code: u8, value: u32, minor: u16) {
     assert_eq!(bytes.len(), 32, "one error packet: {bytes:02x?}");
     assert_eq!(bytes[0], 0, "error packet: {bytes:02x?}");
     assert_eq!(bytes[1], code, "error code: {bytes:02x?}");
@@ -1020,7 +1020,7 @@ fn xi_dynamic_request_swap_select_events_big_endian_matches_little_endian() {
 #[test]
 fn xi_dynamic_request_swap_passive_grab_big_endian_matches_little_endian() {
     const CLIENT_ID: u32 = 1;
-    const WINDOW: u32 = 0x0010_0061;
+    const WINDOW: u32 = ROOT_WINDOW.0;
     let mut grab_records = Vec::new();
     for byte_order in [ClientByteOrder::LittleEndian, ClientByteOrder::BigEndian] {
         let mut state = ServerState::new();
@@ -1065,7 +1065,7 @@ fn xi_dynamic_request_swap_passive_grab_big_endian_matches_little_endian() {
 #[test]
 fn xi_dynamic_request_swap_passive_ungrab_big_endian_matches_little_endian() {
     const CLIENT_ID: u32 = 1;
-    const WINDOW: u32 = 0x0010_0062;
+    const WINDOW: u32 = ROOT_WINDOW.0;
     let mut remaining_grabs = Vec::new();
     for byte_order in [ClientByteOrder::LittleEndian, ClientByteOrder::BigEndian] {
         let mut state = ServerState::new();

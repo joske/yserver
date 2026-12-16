@@ -17,6 +17,7 @@ const CLIENT: ClientId = ClientId(1);
 const OTHER: ClientId = ClientId(2);
 const CURSOR: ResourceId = ResourceId(0x0051_0090);
 const UNKNOWN_CURSOR: ResourceId = ResourceId(0x0051_0091);
+const UNKNOWN_WINDOW: ResourceId = ResourceId(0x0051_0092);
 const XI_MAJOR: u8 = crate::nested::XI2_MAJOR_OPCODE;
 
 fn pointer_body(cursor: ResourceId, pointer_mode: u8, keyboard_mode: u8) -> Vec<u8> {
@@ -209,6 +210,16 @@ fn rrow(name: &'static str, setup: FixtureAction, body: BodyBuilder, device: u16
     xi_row(name, 61, setup, body, device, AccessMode::READ)
 }
 macro_rules! xir {
+    ($name:expr, $minor:expr, $body:expr, $expected:ident) => {{
+        let mut row = xi_row($name, $minor, no_action, $body, u16::MAX, AccessMode::GRAB);
+        row.expected_denial = Some($expected);
+        row
+    }};
+    ($name:expr, $minor:expr, $setup:expr, $body:expr, @$expected:ident) => {{
+        let mut row = xi_row($name, $minor, $setup, $body, u16::MAX, AccessMode::GRAB);
+        row.expected_denial = Some($expected);
+        row
+    }};
     ($name:expr, $minor:expr, $body:expr, $device:expr, $mode:expr) => {
         xi_row($name, $minor, no_action, $body, $device, $mode)
     };
@@ -288,6 +299,34 @@ fn p_all(_f: &mut NotifyFixture) -> Vec<u8> {
 }
 fn p_enter(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(6, 2, 0, 0, 0, &[0])
+}
+fn p_focusin(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi2_passive_body(3, 3, 1, 1, 0, &[])
+}
+fn g_missing_window_cursor(_f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = xi2_grab_body(2, UNKNOWN_CURSOR, 1, 1);
+    body[..4].copy_from_slice(&UNKNOWN_WINDOW.0.to_le_bytes());
+    body
+}
+fn g_missing_cursor(_f: &mut NotifyFixture) -> Vec<u8> {
+    xi2_grab_body(2, UNKNOWN_CURSOR, 1, 1)
+}
+fn p_missing_window_cursor(f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = p_missing_window(f);
+    body[8..12].copy_from_slice(&UNKNOWN_CURSOR.0.to_le_bytes());
+    body
+}
+fn p_missing_window(_f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = xi2_passive_body(4, 0, 1, 1, 1, &[]);
+    body[4..8].copy_from_slice(&UNKNOWN_WINDOW.0.to_le_bytes());
+    body[8..12].copy_from_slice(&CURSOR.0.to_le_bytes());
+    body
+}
+fn p_enter_missing_window(_f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = xi2_passive_body(4, 2, 1, 1, 0, &[]);
+    body[4..8].copy_from_slice(&UNKNOWN_WINDOW.0.to_le_bytes());
+    body[8..12].copy_from_slice(&CURSOR.0.to_le_bytes());
+    body
 }
 fn p_many(_f: &mut NotifyFixture) -> Vec<u8> {
     xi2_passive_body(3, 1, 1, 0, 24, &[2, 4, 8])
@@ -413,6 +452,37 @@ fn passive_ungrab_device_precedes_window(row: &DeviceRow, runs: [&DeviceRun; 3])
     access_device::expected_device_denial(row, runs)
 }
 
+fn xi2_existence_error(
+    row: &DeviceRow,
+    runs: [&DeviceRun; 3],
+    code: u8,
+    value: u32,
+    minor: u16,
+) -> DeviceOutput {
+    super::xi2::assert_xi_error(&runs[0].output.request_streams[0].1, code, value, minor);
+    let mut expected = access_device::expected_device_denial(row, runs);
+    expected.request_streams = runs[0].output.request_streams.clone();
+    expected
+}
+fn xi_grab_bad_window(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    xi2_existence_error(row, runs, x11::error::BAD_WINDOW, UNKNOWN_WINDOW.0, 51)
+}
+fn xi_grab_bad_cursor(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    xi2_existence_error(row, runs, x11::error::BAD_CURSOR, UNKNOWN_CURSOR.0, 51)
+}
+fn xi_passive_bad_window(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    xi2_existence_error(row, runs, x11::error::BAD_WINDOW, UNKNOWN_WINDOW.0, 54)
+}
+fn xi_passive_bad_cursor(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    xi2_existence_error(row, runs, x11::error::BAD_CURSOR, UNKNOWN_CURSOR.0, 54)
+}
+fn passive_noop_success(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let reply = &runs[0].output.request_streams[0].1;
+    assert_eq!(reply.len(), 32, "FocusIn emits exactly one 32-byte reply");
+    assert_eq!(reply[0], 1, "FocusIn success reply type");
+    runs[0].output.clone()
+}
+
 #[test]
 fn xi2_grabs_use_effective_modes_and_devices() {
     // Mutations: count a slave's paired mode; FORCE a keyboard or a passive button with a cursor; use the button paired mode.
@@ -437,10 +507,14 @@ fn xi2_grab_device_checks_even_when_already_grabbed() {
 
 #[test]
 fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
-    // Mutations: check wildcard 1, skip device 0, check Enter or wildcard ungrab, or check after button retain.
+    // Mutations: check wildcard 1, skip device 0, check Enter or wildcard ungrab, check after button retain,
+    // or report BadCursor(0) or append it after FocusIn's success reply.
     let freeze = AccessMode::GRAB | AccessMode::FREEZE;
     let grab = AccessMode::GRAB;
+    let mut focus_in = xir!("P3 FocusIn", 54, p_focusin, u16::MAX, grab);
+    focus_in.expected_denial = Some(passive_noop_success);
     access_device::device_rows(&[
+        focus_in,
         xir!("P1 own", 54, seed_passive, p_wildcard, 2, freeze),
         xir!("P0 all", 54, p_all, 0, grab),
         xir!(
@@ -452,6 +526,23 @@ fn xi2_passive_grabs_and_ungrabs_handle_wildcards_and_unsupported_types() {
             grab
         ),
         xir!("U1 wildcard", 55, u_wildcard, u16::MAX, grab),
+    ]);
+}
+
+#[test]
+fn xi2_grabs_report_missing_resources_in_xorg_order() {
+    // Mutations: reverse existence/resource order, skip existence, deny device first, use a wrong minor, mutate grabs, or type-gate Enter.
+    access_device::device_rows(&[
+        xir!("G2 both", 51, g_missing_window_cursor, xi_grab_bad_window),
+        xir!("G2 cursor", 51, g_missing_cursor, xi_grab_bad_cursor),
+        xir!(
+            "P4 both",
+            54,
+            p_missing_window_cursor,
+            xi_passive_bad_cursor
+        ),
+        xir!("P4 window", 54, seed_cursor, p_missing_window, @xi_passive_bad_window),
+        xir!("P4 Enter", 54, seed_cursor, p_enter_missing_window, @xi_passive_bad_window),
     ]);
 }
 

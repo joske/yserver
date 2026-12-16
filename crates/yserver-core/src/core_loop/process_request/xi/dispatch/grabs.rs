@@ -135,6 +135,27 @@ pub(super) fn handle_xi_grab_device(
             ),
             (ResourceId(cursor), ResourceKind::Cursor, AccessMode::USE),
         ] {
+            let error = match kind {
+                ResourceKind::Window => state
+                    .resources
+                    .window(id)
+                    .is_none()
+                    .then_some(x11::error::BAD_WINDOW),
+                ResourceKind::Cursor => (id.0 != 0 && !state.resources.cursor_exists(id))
+                    .then_some(x11::error::BAD_CURSOR),
+                _ => None,
+            };
+            if let Some(code) = error {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    code,
+                    id.0,
+                    51,
+                    XI2_MAJOR_OPCODE,
+                );
+            }
             crate::core_loop::process_request::return_on_access_denial!(
                 crate::core_loop::process_request::validate_resource_if_present(
                     state,
@@ -981,16 +1002,37 @@ pub(super) fn handle_xi_passive_grab_device(
         }
         for (id, kind, mode) in [
             (
-                ResourceId(grab_window),
-                ResourceKind::Window,
-                AccessMode::SET_ATTR,
-            ),
-            (
                 ResourceId(u32::from_le_bytes([body[8], body[9], body[10], body[11]])),
                 ResourceKind::Cursor,
                 AccessMode::USE,
             ),
+            (
+                ResourceId(grab_window),
+                ResourceKind::Window,
+                AccessMode::SET_ATTR,
+            ),
         ] {
+            let error = match kind {
+                ResourceKind::Window => state
+                    .resources
+                    .window(id)
+                    .is_none()
+                    .then_some(x11::error::BAD_WINDOW),
+                ResourceKind::Cursor => (id.0 != 0 && !state.resources.cursor_exists(id))
+                    .then_some(x11::error::BAD_CURSOR),
+                _ => None,
+            };
+            if let Some(code) = error {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    code,
+                    id.0,
+                    54,
+                    XI2_MAJOR_OPCODE,
+                );
+            }
             crate::core_loop::process_request::return_on_access_denial!(
                 crate::core_loop::process_request::validate_resource_if_present(
                     state,

@@ -27,6 +27,48 @@ const XKB_USE_CORE_KEYBOARD: u16 = 0x0100;
 const XKB_USE_CORE_POINTER: u16 = 0x0200;
 const XKB_DEFAULT_XI_ID: u16 = 0x0400;
 
+/// Xorg 21.1.24 `CHK_*_DEVICE` modes in `xkb/xkb.c`:
+///
+/// | Minor / request | Mode | Xorg line |
+/// |---|---|---:|
+/// | 1 SelectEvents | `USE` | 231 |
+/// | 3 Bell | `BELL` | 504 |
+/// | 4 GetState | `GET_ATTR` | 592 |
+/// | 5 LatchLockState | `SET_ATTR` | 637 |
+/// | 6 GetControls | `GET_ATTR` | 704 |
+/// | 7 SetControls | `MANAGE` | 783 |
+/// | 8 GetMap | `GET_ATTR` | 1474 |
+/// | 9 SetMap | `MANAGE` | 2795 |
+/// | 10 GetCompatMap | `GET_ATTR` | 2984 |
+/// | 11 SetCompatMap | `MANAGE` | 3183 |
+/// | 12 GetIndicatorState | `READ` | 3248 |
+/// | 13 GetIndicatorMap | `GET_ATTR` | 3365 |
+/// | 14 SetIndicatorMap | `SET_ATTR` | 3442 |
+/// | 15 GetNamedIndicator | `READ` | 3509 |
+/// | 16 SetNamedIndicator | `SET_ATTR` | 3730 |
+/// | 17 GetNames | `GET_ATTR` | 4106 |
+/// | 18 SetNames | `MANAGE` | 4541 |
+/// | 19 GetGeometry | `GET_ATTR` | 5187 |
+/// | 20 SetGeometry | `MANAGE` | 5770 |
+/// | 21 PerClientFlags | `GET_ATTR | SET_ATTR` | 5810 |
+/// | 22 ListComponents | `GET_ATTR` | 5950 |
+/// | 23 GetKbdByName, including query-only | `GET_ATTR | MANAGE` | 6026 |
+/// | 24 GetDeviceInfo | `GET_ATTR` | 6568 |
+/// | 25 SetDeviceInfo | `MANAGE` | 6981 |
+fn xkb_device_access_mode(minor: u8) -> Option<AccessMode> {
+    Some(match minor {
+        1 => AccessMode::USE,
+        3 => AccessMode::BELL,
+        4 | 6 | 8 | 10 | 13 | 17 | 19 | 22 | 24 => AccessMode::GET_ATTR,
+        5 | 14 | 16 => AccessMode::SET_ATTR,
+        7 | 9 | 11 | 18 | 20 | 25 => AccessMode::MANAGE,
+        12 | 15 => AccessMode::READ,
+        21 => AccessMode::GET_ATTR | AccessMode::SET_ATTR,
+        23 => AccessMode::GET_ATTR | AccessMode::MANAGE,
+        _ => return None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_xkb_request(
     state: &mut ServerState,
@@ -96,6 +138,20 @@ pub(super) fn handle_xkb_request(
             u16::from(minor),
             header.opcode,
         );
+    }
+    // Yserver's admission rule maps every selector (including XkbUseCorePtr,
+    // XkbDfltXIId, XKB ID 1, and slave IDs) to master keyboard 3.
+    // Xorg checks Bell before looking up its window (xkb/xkb.c:504).
+    if state.policies_installed()
+        && let Some(mode) = xkb_device_access_mode(minor)
+        && let Some(outcome) = super::xi::check_device_access(
+            state,
+            (client_id, sequence, RequestOpcodes::for_request(header)),
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            mode,
+        )?
+    {
+        return Ok(outcome);
     }
     if minor == 3
         && body.len() >= 24
@@ -476,6 +532,17 @@ fn handle_per_client_flags(
             u16::from(X_KB_PER_CLIENT_FLAGS),
             header.opcode,
         );
+    }
+    if state.policies_installed()
+        && let Some(mode) = xkb_device_access_mode(X_KB_PER_CLIENT_FLAGS)
+        && let Some(outcome) = super::xi::check_device_access(
+            state,
+            (client_id, sequence, RequestOpcodes::for_request(header)),
+            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            mode,
+        )?
+    {
+        return Ok(outcome);
     }
     if change & !XKB_PCF_ALL_FLAGS_MASK != 0 {
         return emit_x11_error_with_minor(
