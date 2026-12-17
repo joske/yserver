@@ -369,7 +369,7 @@ pub trait AccessPolicy: Send + Sync {
         Decision::Allow
     }
 
-    /// Decide whether a client may perform `mode` on another client.
+    /// Decide whether a client may perform `mode` on a client, including itself.
     fn client(
         &self,
         _ctx: &AccessContext<'_>,

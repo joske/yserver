@@ -16,7 +16,7 @@ use crate::{
     xinput::{XI2_PROPERTY_EVENT_MASK, XiProperty},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::Hash,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -50,7 +50,7 @@ struct DeviceRequest {
 pub(super) type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>);
 #[derive(Clone, Copy)]
 pub(super) struct DenialScript {
-    hook: ExtensionHook,
+    pub(super) hook: ExtensionHook,
     pub(super) device_mode: Option<(u16, AccessMode)>,
     pub(super) deny_matching_device_call: Option<usize>,
     pub(super) error: DenyError,
@@ -79,7 +79,7 @@ pub(super) struct DeviceOutput {
 pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
-    before_effects: String,
+    pub(super) before_effects: String,
     pub(super) before_barriers: Vec<(u32, u32)>,
     pub(super) calls: Vec<RecordedExtensionCheck>,
     floating_keyboard_syncs: usize,
@@ -279,27 +279,14 @@ fn sorted<K: Eq + Hash + Ord, V>(map: &HashMap<K, V>) -> BTreeMap<&K, &V> {
     map.iter().collect()
 }
 fn effects(fixture: &NotifyFixture, disconnects: &[ClientId]) -> String {
-    let mut clients: Vec<_> = fixture
-        .state
-        .clients
-        .keys()
-        .copied()
-        .map(ClientId)
-        .collect();
-    clients.sort_by_key(|client| client.0);
-    let mut pixmaps: Vec<_> = fixture
-        .state
-        .resources
-        .pixmaps_iter()
-        .map(|pixmap| pixmap.id)
-        .collect();
-    pixmaps.sort_by_key(|pixmap| pixmap.0);
     format!(
-        "clients={clients:?}; pixmaps={pixmaps:?}; zombies={:?}; close_down_modes={:?}; server_grab_owner={:?}; disconnects={disconnects:?}; state={:?}",
-        sorted(&fixture.state.zombie_clients),
-        sorted(&fixture.state.close_down_modes),
-        fixture.state.server_grab_owner,
+        "{:?}",
         (
+            fixture.state.clients.keys().collect::<BTreeSet<_>>(),
+            sorted(&fixture.state.zombie_clients),
+            sorted(&fixture.state.close_down_modes),
+            fixture.state.server_grab_owner,
+            disconnects,
             (
                 fixture.backend.calls(),
                 fixture.backend.change_keyboard_mapping_calls,
@@ -332,21 +319,27 @@ fn effects(fixture: &NotifyFixture, disconnects: &[ClientId]) -> String {
 fn device_calls(calls: &[RecordedExtensionCheck]) -> Vec<DeviceCall> {
     policy_calls(calls, ExtensionHook::Device)
 }
+fn policy_target(call: &RecordedExtensionCheck, hook: ExtensionHook) -> u16 {
+    match hook {
+        ExtensionHook::Device => call.device.unwrap_or(u16::MAX),
+        ExtensionHook::Client => call
+            .owner
+            .map_or(u16::MAX, |owner| u16::try_from(owner.0).unwrap_or(u16::MAX)),
+        ExtensionHook::Server => 0,
+        _ => u16::MAX,
+    }
+}
 fn policy_calls(calls: &[RecordedExtensionCheck], hook: ExtensionHook) -> Vec<DeviceCall> {
     calls
         .iter()
         .filter(|call| call.hook == hook)
         .map(|call| {
-            let target = match hook {
-                ExtensionHook::Device => call.device.unwrap_or(u16::MAX),
-                ExtensionHook::Client => call
-                    .owner
-                    .and_then(|owner| u16::try_from(owner.0).ok())
-                    .unwrap_or(u16::MAX),
-                ExtensionHook::Server => 0,
-                _ => u16::MAX,
-            };
-            (call.client, target, call.mode.expect("mode"), call.request)
+            (
+                call.client,
+                policy_target(call, hook),
+                call.mode.expect("mode"),
+                call.request,
+            )
         })
         .collect()
 }
@@ -453,11 +446,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         Some(fixture.install_policy(move |index, call| {
             let matching_device = call.hook == script.hook
                 && script.device_mode.is_none_or(|(device, mode)| {
-                    policy_calls(std::slice::from_ref(call), script.hook)
-                        .first()
-                        .is_some_and(|(_, target, call_mode, _)| {
-                            *target == device && *call_mode == mode
-                        })
+                    policy_target(call, script.hook) == device && call.mode == Some(mode)
                 });
             let matching_ordinal =
                 matching_device.then(|| matching_device_calls.fetch_add(1, Ordering::Relaxed));
@@ -491,17 +480,15 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
             *request,
             &body,
         );
-        match outcome {
-            RequestOutcome::Disconnect(client) => disconnects.push(client),
-            RequestOutcome::PendingXiConfig(request) => {
-                assert!(
-                    !deny,
-                    "{}: denied request entered the config lane",
-                    row.name
-                );
-                run_config_request(&mut fixture, request);
-            }
-            _ => {}
+        if let RequestOutcome::Disconnect(client) = outcome {
+            disconnects.push(client);
+        } else if let RequestOutcome::PendingXiConfig(request) = outcome {
+            assert!(
+                !deny,
+                "{}: denied request entered the config lane",
+                row.name
+            );
+            run_config_request(&mut fixture, request);
         }
     }
     let syncs_after_requests = fixture.backend.sync_floating_keyboard_states_calls;
@@ -601,20 +588,8 @@ pub(super) fn row(
     }
 }
 
-pub(super) fn row_with_data(
-    name: &'static str,
-    setup: FixtureAction,
-    opcodes: RequestOpcodes,
-    body: BodyBuilder,
-    data: u8,
-    target: u16,
-    mode: AccessMode,
-    hook: ExtensionHook,
-    observe: FixtureAction,
-) -> DeviceRow {
-    let mut row = row(name, setup, opcodes, body, target, mode, observe);
+pub(super) fn row_with_data(mut row: DeviceRow, data: u8) -> DeviceRow {
     row.requests[0].data = Some(data);
-    row.denial.hook = hook;
     row
 }
 fn drow(

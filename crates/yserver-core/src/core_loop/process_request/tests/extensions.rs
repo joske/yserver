@@ -33,7 +33,7 @@ pub(crate) struct RecordedExtensionCheck {
     pub(super) send: Option<(ResourceId, Option<u16>)>,
     pub(super) receive: Option<EventSubject>,
     pub(super) events: Option<Vec<EventDescription>>,
-    /// Owner returned by the live-resource resolver.
+    /// Resource owner or target client for the Client hook.
     pub(super) owner: Option<ClientId>,
     /// Owner associated with this particular target instance.
     pub(super) target_owner: Option<ClientId>,
