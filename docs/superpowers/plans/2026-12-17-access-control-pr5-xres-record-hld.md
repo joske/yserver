@@ -208,6 +208,10 @@ Placement (spec l.568–572 and l.974–979; yserver rule):
   - a plan 3b entry at the top;
   - in the plan 3a entry (`:36`), "absent, temporary, and server-owned targets are skipped" names `KillClient(AllTemporary)` as the skipped case (a retained temporary zombie named by a resource is still checked).
 - Plan 3a code minors: `xkb.rs:239` drops `&& body.len() >= 24` (the shared table already requires 24 for minor 3, `:172,184`); `tests/access_client_server.rs:355` drops `&& w[1].mode == Some(Mode::DESTROY)` (the runner asserts the mode), keeping the `Resource` order and `w[1].hook == Hook::Client`.
+- Modify `AGENTS.md` (user decision 2026-12-17), in `## Instructions`, after the specs/plans lines, one bullet:
+  > - follow the design in docs/high-level-design.md; a new extension, request or event path is designed together with its access-control sites (see "Access control" there)
+
+  In its own commit, `docs(agents): follow the HLD, and design access-control sites with new protocol`, so the maintainer can take or reword it separately.
 
 **The HLD section.** About one screen, prose with a short list. It cites the spec rather than copying it. It says:
 - **What the layer is.**
@@ -230,5 +234,5 @@ Placement (spec l.568–572 and l.974–979; yserver rule):
 | Warning moved, not deleted | every `grep -n` match for `clipboard`, `other clients' windows` and `global input` in `docs/high-level-design.md` sits under `## Access control`, each phrase is present, and `## What's not in this document` is gone. | the warning deleted; the warning kept twice |
 | Code minors | The existing XKB Bell and `KillClient` rows pass unchanged. | a behavior change hidden in a cleanup |
 
-- [ ] **Step 1:** HLD section, spec wording, status entries, the two code minors.
+- [ ] **Step 1:** HLD section, AGENTS.md bullet, spec wording, status entries, the two code minors.
 - [ ] **Step 2:** per-task gate and the **full gate**. Commit `docs(hld): access-control section and the design-with-hooks rule` ; the spec XKB wording, the status `KillClient(AllTemporary)` fix and the two code minors go in a separate commit, `chore(access): plan 3a review leftovers`.
