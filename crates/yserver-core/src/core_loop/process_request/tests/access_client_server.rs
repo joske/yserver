@@ -81,13 +81,12 @@ fn kill_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     if row.name.contains("AllTemporary") {
         let before = &runs[0].before_effects;
         let after = &runs[0].output.effects;
-        let pixmap = format!("pixmaps={{{}}};", PIXMAP.0);
         assert!(
             before.contains("{2: 2}")
                 && !before.contains("FreePixmap")
-                && before.contains(&pixmap)
+                && runs[0].pixmaps_before_requests.contains(&PIXMAP.0)
                 && after.contains("FreePixmap")
-                && !after.contains(&pixmap)
+                && !runs[0].pixmaps_after_requests.contains(&PIXMAP.0)
                 && runs
                     .iter()
                     .all(|run| { !run.zombie_clients_after_requests.contains_key(&VICTIM) }),

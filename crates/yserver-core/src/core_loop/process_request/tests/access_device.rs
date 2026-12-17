@@ -80,6 +80,8 @@ pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
     pub(super) before_effects: String,
+    pub(super) pixmaps_before_requests: BTreeSet<u32>,
+    pub(super) pixmaps_after_requests: BTreeSet<u32>,
     pub(super) zombie_clients_after_requests: HashMap<u32, u8>,
     pub(super) before_barriers: Vec<(u32, u32)>,
     pub(super) calls: Vec<RecordedExtensionCheck>,
@@ -477,6 +479,12 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         None
     };
 
+    let pixmaps_before_requests = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect();
     let syncs_before_requests = fixture.backend.sync_floating_keyboard_states_calls;
     let mut disconnects = Vec::new();
     for (index, request) in row.requests.iter().enumerate() {
@@ -499,6 +507,12 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         }
     }
     let syncs_after_requests = fixture.backend.sync_floating_keyboard_states_calls;
+    let pixmaps_after_requests = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect();
     let zombie_clients_after_requests = fixture.state.zombie_clients.clone();
     let request_streams = drain_streams(&mut fixture, &clients);
     fixture.state.host_access.policies.clear();
@@ -514,6 +528,8 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         output,
         pre_observe_streams,
         before_effects,
+        pixmaps_before_requests,
+        pixmaps_after_requests,
         zombie_clients_after_requests,
         before_barriers,
         calls: calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone()),
