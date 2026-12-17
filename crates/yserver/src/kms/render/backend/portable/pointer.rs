@@ -342,8 +342,7 @@ impl<P: Platform> XBackend<P> {
             state,
             crossing_mode,
             child,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         };
@@ -355,8 +354,7 @@ impl<P: Platform> XBackend<P> {
         origin: yserver_core::core_loop::InputOrigin,
         host_xid: u32,
         mask: u16,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: yserver_core::host_x11::RawMotion,
         device_axes: Option<yserver_core::server::Xi1MotionAxes>,
     ) {
         let (event_x, event_y) = self.event_relative_coords(host_xid);
@@ -373,8 +371,7 @@ impl<P: Platform> XBackend<P> {
             state: mask,
             crossing_mode: 0,
             child: 0,
-            raw_dx,
-            raw_dy,
+            raw_motion,
             tree_change: false,
             device_axes,
         };
@@ -390,8 +387,7 @@ impl<P: Platform> XBackend<P> {
         root_x: i16,
         root_y: i16,
         state_mask: u16,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: yserver_core::host_x11::RawMotion,
         device_axes: Option<yserver_core::server::Xi1MotionAxes>,
     ) {
         let previous = (self.core.cursor_x, self.core.cursor_y);
@@ -412,8 +408,7 @@ impl<P: Platform> XBackend<P> {
             state: state_mask,
             crossing_mode: 0,
             child: 0,
-            raw_dx,
-            raw_dy,
+            raw_motion,
             tree_change: false,
             device_axes,
         });
@@ -508,8 +503,7 @@ impl<P: Platform> XBackend<P> {
     fn dispatch_motion_event(
         &mut self,
         server_state: &ServerState,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: yserver_core::host_x11::RawMotion,
         origin: yserver_core::core_loop::InputOrigin,
         device_axes: Option<yserver_core::server::Xi1MotionAxes>,
     ) {
@@ -524,7 +518,7 @@ impl<P: Platform> XBackend<P> {
             self.core.cursor_x, self.core.cursor_y
         );
         self.update_pointer_window(server_state, host_xid, mask, origin);
-        self.emit_motion_only(origin, host_xid, mask, raw_dx, raw_dy, device_axes);
+        self.emit_motion_only(origin, host_xid, mask, raw_motion, device_axes);
     }
 
     /// Every live CRTC's root rectangle (its footprint at its origin).
@@ -562,8 +556,7 @@ impl<P: Platform> XBackend<P> {
         mut x: f32,
         mut y: f32,
         relative: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: yserver_core::host_x11::RawMotion,
         origin: yserver_core::core_loop::InputOrigin,
         device_axes: Option<yserver_core::server::Xi1MotionAxes>,
     ) {
@@ -688,7 +681,7 @@ impl<P: Platform> XBackend<P> {
         let prev = server_state.barrier_bypass;
         server_state.barrier_bypass = prev || !relative;
         self.core.pending_motion_barrier_bypass = !relative;
-        self.dispatch_motion_event(server_state, raw_dx, raw_dy, origin, device_axes);
+        self.dispatch_motion_event(server_state, raw_motion, origin, device_axes);
         server_state.barrier_bypass = prev;
     }
 
@@ -833,8 +826,7 @@ impl<P: Platform> XBackend<P> {
             state,
             crossing_mode: 0,
             child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         };
@@ -897,8 +889,7 @@ impl<P: Platform> XBackend<P> {
             x as f32,
             y as f32,
             false,
-            0,
-            0,
+            yserver_core::host_x11::RawMotion::default(),
             yserver_core::core_loop::InputOrigin::NestedHost,
             None,
         );

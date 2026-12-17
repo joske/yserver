@@ -335,8 +335,7 @@ fn core_pointer_event(
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         device_axes: None,
         tree_change: false,
     }
@@ -393,8 +392,8 @@ fn feed_barrier_motion(f: &mut NotifyFixture, time: u32, x: i16, y: i16) {
     let mut event = core_pointer_event(PointerEventKind::MotionNotify, 0, 0, time, (x, y));
     event.event_x = x;
     event.event_y = y;
-    event.raw_dx = i32::from(x - old_x);
-    event.raw_dy = i32::from(y - old_y);
+    let delta = [f64::from(x - old_x), f64::from(y - old_y)];
+    event.raw_motion = crate::host_x11::RawMotion::relative(delta, delta);
     feed_event(f, &HostXidMap::new(), event);
 }
 

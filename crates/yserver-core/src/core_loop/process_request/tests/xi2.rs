@@ -2214,8 +2214,7 @@ fn xi_slave_switch_bootstrap_uses_last_pointer_slave_or_master_classes() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -3606,8 +3605,7 @@ fn a_seat_slaves_button_names_the_slave_as_its_source() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };

@@ -2350,8 +2350,7 @@ mod tests {
             state,
             crossing_mode: 0,
             child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         };

@@ -21,8 +21,7 @@ fn xi2_raw_motion_carries_fractional_transformed_value() {
         .insert((ROOT_WINDOW, XI2_MASTER_POINTER_DEVICE_ID), 1 << 17);
     let mut event = motion_event();
     event.origin = crate::core_loop::InputOrigin::Physical(crate::xinput::InputSourceId(101));
-    event.raw_dx = 1;
-    event.raw_dy = 1;
+    event.raw_motion = crate::host_x11::RawMotion::relative([1.0, 1.0], [1.0, 1.0]);
     let _ = pointer_event_fanout_to_state(
         &mut state,
         &mut backend,
@@ -74,8 +73,7 @@ fn nested_xi2_raw_motion_carries_fractional_transformed_value() {
     let mut event = motion_event();
     event.origin = crate::core_loop::InputOrigin::NestedHost;
     event.host_xid = 0xCAFE;
-    event.raw_dx = 1;
-    event.raw_dy = 3;
+    event.raw_motion = crate::host_x11::RawMotion::relative([1.0, 3.0], [1.0, 3.0]);
     crate::server::pointer_event_fanout(
         &std::sync::Mutex::new(state),
         &HostXidMap::from([(0xCAFE, ROOT_WINDOW)]),

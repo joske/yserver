@@ -1376,8 +1376,8 @@ fn xi2_raw_button_event_matches_xorg_empty_valuator_payload() {
         4,
         1483.0,
         449.0,
-        1483,
-        449,
+        1483.0,
+        449.0,
     );
 
     let event = &out[start..];
@@ -1406,14 +1406,50 @@ fn xi2_raw_motion_axisvalues_keep_the_fraction() {
         6,
         0.5,
         -0.5,
-        1,
-        -1,
+        1.0,
+        -1.0,
     );
     let word = |i: usize| u32::from_le_bytes(event[i * 4..i * 4 + 4].try_into().unwrap());
     assert_eq!(
         (10..18).map(word).collect::<Vec<_>>(),
         [0, 0x8000_0000, u32::MAX, 0x8000_0000, 1, 0, u32::MAX, 0]
     );
+}
+
+/// `axisvalues_raw` goes through the same `double_to_fp3232`
+/// (`dix/eventconvert.c`, `dix/inpututils.c:1050-1066`): integral =
+/// `floor(in)`, frac = `(uint32_t)((in - integral) * 2^32)`, truncated.
+/// -0.125 → floor -1, 0.875; -1.75 → floor -2, 0.25; 1/3 → 0x5555_5555.
+#[test]
+fn xi2_raw_motion_raw_values_keep_the_fraction() {
+    let mut event = Vec::new();
+    let encode = |event: &mut Vec<u8>, raw_x: f64, raw_y: f64| {
+        event.clear();
+        encode_xi2_raw_event(
+            event,
+            ClientByteOrder::LittleEndian,
+            SequenceNumber(7),
+            137,
+            17,
+            2,
+            0,
+            0,
+            6,
+            0.0,
+            0.0,
+            raw_x,
+            raw_y,
+        );
+    };
+    let words = |event: &[u8]| {
+        (14..18)
+            .map(|i| u32::from_le_bytes(event[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    encode(&mut event, 0.625, -0.125);
+    assert_eq!(words(&event), [0, 0xa000_0000, u32::MAX, 0xe000_0000]);
+    encode(&mut event, -1.75, 1.0 / 3.0);
+    assert_eq!(words(&event), [0xffff_fffe, 0x4000_0000, 0, 0x5555_5555]);
 }
 
 #[test]
@@ -1431,8 +1467,8 @@ fn xi2_raw_motion_event_carries_xy_valuators() {
         4,
         1483.0,
         449.0,
-        1483,
-        449,
+        1483.0,
+        449.0,
     );
 
     assert_eq!(event.len(), 72);

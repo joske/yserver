@@ -69,8 +69,7 @@ fn a_grabbed_press_names_the_grab_windows_child_under_the_pointer() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         origin: crate::core_loop::message::InputOrigin::XTest(4),
         tree_change: false,
         device_axes: None,
@@ -132,7 +131,7 @@ fn a_warp_moves_the_pointer_with_no_raw_motion() {
     let mut device = motion_event();
     device.root_x += 1;
     device.event_x += 1;
-    device.raw_dx = 1;
+    device.raw_motion = crate::host_x11::RawMotion::relative([1.0, 0.0], [1.0, 0.0]);
     let dropped = pointer_event_fanout_to_state(
         &mut state,
         &mut backend,

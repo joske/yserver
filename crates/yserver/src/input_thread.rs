@@ -121,23 +121,28 @@ impl LibinputThreadState {
                 event_y: self.cursor_y as i16,
                 state: 0,
             }),
-            InputEvent::PointerMotion { source_id, dx, dy } => {
-                HostInputEvent::PointerMotion {
-                    origin: InputOrigin::Physical(source_id),
-                    x: self.cursor_x as i32,
-                    y: self.cursor_y as i32,
-                    time: time_ms,
-                    relative: true,
-                    // Raw relative delta = the physical libinput motion
-                    // (pre-clamp) so XI2 RawMotion reports true deltas, as
-                    // Xorg's set_raw_valuators does. (Sub-pixel fraction is
-                    // rounded per-event; acceptable for relative-mode apps.)
-                    dx: dx.round() as i32,
-                    dy: dy.round() as i32,
-                    motion_delta: Some([dx, dy]),
-                    device_axes: None,
-                }
-            }
+            InputEvent::PointerMotion {
+                source_id,
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+            } => HostInputEvent::PointerMotion {
+                origin: InputOrigin::Physical(source_id),
+                x: self.cursor_x as i32,
+                y: self.cursor_y as i32,
+                time: time_ms,
+                relative: true,
+                // XI2 RawMotion raw values are the unaccelerated delta, in
+                // device counts, as Xorg with xf86-input-libinput sends them
+                // (`set_raw_valuators`, dix/getevents.c:1393).
+                dx: dx_unaccel,
+                dy: dy_unaccel,
+                // The accelerated delta moves the cursor and fills the
+                // RawMotion `axisvalues`.
+                motion_delta: Some([dx, dy]),
+                device_axes: None,
+            },
             InputEvent::PointerMotionAbsolute {
                 source_id,
                 x_norm,
@@ -155,8 +160,8 @@ impl LibinputThreadState {
                     // Absolute devices have no native relative delta — report
                     // the change in mapped position (Xorg does the same for
                     // absolute-device raw events).
-                    dx: (self.cursor_x - old_cx).round() as i32,
-                    dy: (self.cursor_y - old_cy).round() as i32,
+                    dx: (self.cursor_x - old_cx).round(),
+                    dy: (self.cursor_y - old_cy).round(),
                     motion_delta: None,
                     device_axes: None,
                 }
@@ -524,8 +529,8 @@ pub fn process_batch(
                 device_axes,
             } => {
                 // Coalesce only within one producer and motion mode. Keep
-                // the latest absolute position while preserving both raw
-                // integer deltas and the fractional physical delta.
+                // the latest absolute position and SUM both the
+                // unaccelerated (raw) and the accelerated delta.
                 let compatible = pending_motion.as_ref().is_some_and(|pending| {
                     matches!(pending,
                         HostInputEvent::PointerMotion {
@@ -1026,6 +1031,8 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 50.0,
                 dy: -100.0,
+                dx_unaccel: 50.0,
+                dy_unaccel: -100.0,
             },
             0,
         );
@@ -1035,8 +1042,8 @@ mod tests {
                 x: 400,
                 y: 300,
                 relative: true,
-                dx: 50,
-                dy: -100,
+                dx: 50.0,
+                dy: -100.0,
                 motion_delta: Some([50.0, -100.0]),
                 ..
             }
@@ -1048,6 +1055,8 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 1000.0,
                 dy: 0.0,
+                dx_unaccel: 1000.0,
+                dy_unaccel: 0.0,
             },
             0,
         );
@@ -1056,7 +1065,7 @@ mod tests {
             HostInputEvent::PointerMotion {
                 x: 400,
                 y: 300,
-                dx: 1000,
+                dx: 1000.0,
                 motion_delta: Some([1000.0, 0.0]),
                 ..
             }
@@ -1165,6 +1174,8 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 0.4,
                 dy: 0.0,
+                dx_unaccel: 0.4,
+                dy_unaccel: 0.0,
             }],
             0,
         )
@@ -1214,6 +1225,8 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: -100.0,
                 dy: 0.0,
+                dx_unaccel: -100.0,
+                dy_unaccel: 0.0,
             },
             0,
         );
@@ -1316,26 +1329,36 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::Button {
                 source_id: TEST_SOURCE_ID,
@@ -1346,16 +1369,22 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
             InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx: 1.0,
                 dy: 1.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 1.0,
             },
         ];
         process_batch(&mut state, &sender, &mut pending, batch, 100).unwrap();
@@ -1379,8 +1408,8 @@ mod tests {
             Message::HostInput(HostInputEvent::PointerMotion {
                 x: 400,
                 y: 300,
-                dx: 5,
-                dy: 5,
+                dx: 5.0,
+                dy: 5.0,
                 motion_delta: Some([5.0, 5.0]),
                 ..
             }) => {}
@@ -1398,8 +1427,8 @@ mod tests {
             Message::HostInput(HostInputEvent::PointerMotion {
                 x: 400,
                 y: 300,
-                dx: 3,
-                dy: 3,
+                dx: 3.0,
+                dy: 3.0,
                 motion_delta: Some([3.0, 3.0]),
                 ..
             }) => {}
@@ -1410,6 +1439,10 @@ mod tests {
         drop(poll);
     }
 
+    /// Coalescing sums the accelerated delta (cursor, RawMotion
+    /// `axisvalues`) and the unaccelerated one (RawMotion raw values), each
+    /// with its fraction: Xorg queues every libinput event and reports
+    /// each raw delta, so a merged motion must carry their sum.
     #[test]
     fn kms_pointer_authority_input_thread_preserves_fractional_relative_motion() {
         let (poll, sender, rx) = channel().expect("channel");
@@ -1422,7 +1455,9 @@ mod tests {
             [0.4, 0.4, 0.4].map(|dx| InputEvent::PointerMotion {
                 source_id: TEST_SOURCE_ID,
                 dx,
-                dy: 0.0,
+                dy: -0.5,
+                dx_unaccel: 0.25,
+                dy_unaccel: -0.125,
             }),
             100,
         )
@@ -1447,12 +1482,12 @@ mod tests {
             }) => {
                 assert_eq!(*origin, InputOrigin::Physical(TEST_SOURCE_ID));
                 assert_eq!((*x, *y), (400, 300));
-                assert_eq!((*dx, *dy), (0, 0));
+                assert_eq!((*dx, *dy), (0.75, -0.375), "unaccelerated sum");
                 let Some([motion_dx, motion_dy]) = motion_delta else {
                     panic!("relative motion must retain the fractional delta");
                 };
                 assert!((*motion_dx - 1.2).abs() < 1e-12);
-                assert_eq!(*motion_dy, 0.0);
+                assert_eq!(*motion_dy, -1.5);
                 assert!(*relative);
             }
             other => panic!("expected a relative pointer motion, got {other:?}"),
@@ -1474,6 +1509,8 @@ mod tests {
                 source_id: TEST_SOURCE_ID,
                 dx: 5.0,
                 dy: 0.0,
+                dx_unaccel: 5.0,
+                dy_unaccel: 0.0,
             }],
             1,
         )
@@ -1493,6 +1530,8 @@ mod tests {
                     source_id: TEST_SOURCE_ID,
                     dx: 10.0,
                     dy: 0.0,
+                    dx_unaccel: 10.0,
+                    dy_unaccel: 0.0,
                 },
                 InputEvent::Button {
                     source_id: TEST_SOURCE_ID,
@@ -1509,7 +1548,7 @@ mod tests {
             Message::HostInput(HostInputEvent::PointerMotion {
                 x: 400,
                 y: 300,
-                dx: 15,
+                dx: 15.0,
                 motion_delta: Some([15.0, 0.0]),
                 ..
             }) => {}

@@ -15,11 +15,17 @@ pub enum InputEvent {
         source_id: InputSourceId,
         keycode: u32,
     },
-    /// Relative pointer motion (mouse).
+    /// Relative pointer motion (mouse): libinput's accelerated delta
+    /// (`dx`/`dy`, moves the cursor) and its unaccelerated one
+    /// (`dx_unaccel`/`dy_unaccel`: the raw device counts, not normalized
+    /// to 1000 DPI, per `libinput_event_pointer_get_dx_unaccelerated`'s
+    /// doc). The latter are the XI2 RawMotion raw values.
     PointerMotion {
         source_id: InputSourceId,
         dx: f64,
         dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
     },
     /// Absolute pointer motion (tablet).  Coordinates are in 0..1 over the
     /// device's logical surface; the backend scales to scanout dimensions.

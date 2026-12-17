@@ -226,8 +226,7 @@ pub(super) fn decode_host_event(event: &[u8; 32]) -> Option<HostEvent> {
                 // encoders that want the host server's computed child
                 // can use it directly.
                 child: read_u32(&event[16..20]),
-                raw_dx: 0,
-                raw_dy: 0,
+                raw_motion: Default::default(),
                 tree_change: false,
                 device_axes: None,
             }))
@@ -253,8 +252,7 @@ pub(super) fn decode_host_event(event: &[u8; 32]) -> Option<HostEvent> {
                 state: read_u16(&event[28..30]),
                 crossing_mode: event[30],
                 child: read_u32(&event[16..20]),
-                raw_dx: 0,
-                raw_dy: 0,
+                raw_motion: Default::default(),
                 tree_change: false,
                 device_axes: None,
             }))
@@ -327,6 +325,53 @@ pub enum PointerEventKind {
     LeaveNotify,
 }
 
+/// The two X/Y value sets of an XI2 raw motion event (Xorg
+/// `set_raw_valuators`, `dix/getevents.c:211-231`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RawMotion {
+    /// `axisvalues`. Relative: the accelerated delta before the device's
+    /// CTM, which the emitter applies (`dix/getevents.c:1406-1411`).
+    /// Absolute: the already transformed position
+    /// (`dix/getevents.c:1395-1403`).
+    pub valuators: [f64; 2],
+    /// `axisvalues_raw`: the device's unaccelerated values, untransformed
+    /// (`dix/getevents.c:1393`).
+    pub raw: [f64; 2],
+    pub absolute: bool,
+}
+
+impl RawMotion {
+    #[must_use]
+    pub fn relative(accelerated: [f64; 2], unaccelerated: [f64; 2]) -> Self {
+        Self {
+            valuators: accelerated,
+            raw: unaccelerated,
+            absolute: false,
+        }
+    }
+
+    #[must_use]
+    pub fn absolute(transformed: [f64; 2], raw: [f64; 2]) -> Self {
+        Self {
+            valuators: transformed,
+            raw,
+            absolute: true,
+        }
+    }
+
+    /// `axisvalues` with the generating device's CTM applied to a relative
+    /// delta (Xorg `transformRelative` before `set_raw_valuators`).
+    #[must_use]
+    pub fn transformed_valuators(&self, transform: crate::xinput::DeviceTransform) -> [f64; 2] {
+        if self.absolute {
+            self.valuators
+        } else {
+            let (x, y) = transform.relative(self.valuators[0], self.valuators[1]);
+            [x, y]
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HostPointerEvent {
     /// Producer identity for source-aware XI2 fanout.
@@ -350,13 +395,8 @@ pub struct HostPointerEvent {
     /// since spec-correct child semantics aren't a function of the
     /// fanout walk.
     pub child: u32,
-    /// Raw relative device delta for a `MotionNotify` (libinput dx/dy,
-    /// pre-clamp; summed across coalesced motions). Emitted as the XI2
-    /// RawMotion valuator so relative-mouse apps (SDL2 games) get true
-    /// deltas instead of the absolute position. 0 for non-motion events.
-    /// (#96 follow-up: chromium-bsu ship-pins-to-corner bug)
-    pub raw_dx: i32,
-    pub raw_dy: i32,
+    /// XI2 raw-event payload of a `MotionNotify`; zero for other events.
+    pub raw_motion: RawMotion,
     /// Explicit valuators from XTest DeviceMotionNotify, if present.
     pub device_axes: Option<crate::server::Xi1MotionAxes>,
     /// A crossing from a window-tree change under a still pointer, not from

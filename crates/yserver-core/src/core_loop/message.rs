@@ -370,16 +370,19 @@ pub enum HostInputEvent {
         y: i32,
         time: u32,
         relative: bool,
-        /// Raw, pre-clamp relative device delta for this motion (the
-        /// libinput dx/dy). Carried so XI2 RawMotion reports true relative
-        /// motion instead of the absolute position — SDL2 relative-mouse
-        /// apps (games) accumulate these deltas. For absolute devices this
-        /// is the change in mapped position; 0 when unknown. Coalesced
-        /// motions SUM these. (#96 follow-up: chromium-bsu)
-        dx: i32,
-        dy: i32,
-        /// Accelerated fractional libinput delta for physical relative
-        /// input. Absolute, nested, and XTEST motion leave this absent.
+        /// XI2 RawMotion `axisvalues_raw`: the device's unaccelerated
+        /// values (Xorg `data_raw`, `dix/getevents.c:1393`), fractional.
+        /// Relative physical input: libinput's `dx_unaccelerated`; SDL2
+        /// relative-mouse apps accumulate these (#96 follow-up:
+        /// chromium-bsu). Absolute XTEST: the given position. Other
+        /// absolute producers: the change in mapped position. Coalesced
+        /// motions SUM these.
+        dx: f64,
+        dy: f64,
+        /// Accelerated fractional delta for physical relative input: it
+        /// moves the cursor and, after the CTM, fills RawMotion
+        /// `axisvalues`. Absent where the producer has no separate
+        /// accelerated delta; `dx`/`dy` then serve both.
         motion_delta: Option<[f64; 2]>,
         /// Explicit XI1 DeviceValuator payload carried by XTest device motion.
         device_axes: Option<crate::server::Xi1MotionAxes>,

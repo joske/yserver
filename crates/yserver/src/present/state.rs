@@ -93,6 +93,8 @@ mod tests {
                 source_id: yserver_core::xinput::InputSourceId(1),
                 dx: 5.0,
                 dy: 3.0,
+                dx_unaccel: 5.0,
+                dy_unaccel: 3.0,
             }],
             1024,
             768,

@@ -4744,15 +4744,19 @@ fn pointer_event_fanout_inner(
     }
 
     // One matrix lookup for every raw copy.
-    let raw_delta = (f64::from(event.raw_dx), f64::from(event.raw_dy));
-    let (val_x, val_y) = if xi2_raw_targets.is_empty() {
-        raw_delta
+    let [val_x, val_y] = if xi2_raw_targets.is_empty() {
+        event.raw_motion.valuators
     } else {
-        state.lock().ok().map_or(raw_delta, |state| {
-            crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin)
-                .relative(raw_delta.0, raw_delta.1)
-        })
+        state
+            .lock()
+            .ok()
+            .map_or(event.raw_motion.valuators, |state| {
+                event.raw_motion.transformed_valuators(
+                    crate::core_loop::pointer_fanout::transform_for_origin(&state, event.origin),
+                )
+            })
     };
+    let [raw_x, raw_y] = event.raw_motion.raw;
     for target in xi2_raw_targets {
         let Some(raw_evtype) = xi2_raw_evtype else {
             break;
@@ -4769,12 +4773,12 @@ fn pointer_event_fanout_inner(
             event.time,
             u32::from(event.detail),
             xi_pointer_device_id, // sourceid follows the input origin
-            // Post-transform delta in axisvalues; raw device delta in
-            // axisvalues_raw (see pointer_fanout).
+            // Transformed values in axisvalues; unaccelerated device values
+            // in axisvalues_raw (see pointer_fanout).
             val_x,
             val_y,
-            event.raw_dx,
-            event.raw_dy,
+            raw_x,
+            raw_y,
         );
         if let Ok(mut w) = target.writer.lock() {
             let _ = w.write_all(&buf);

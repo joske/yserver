@@ -48,8 +48,9 @@ pub(crate) fn local_position(raw: &RawPointer) -> (f64, f64) {
 /// An absolute motion to `raw`'s X pixel.
 pub(crate) fn motion(raw: &RawPointer, fb: (u16, u16), time: u32) -> HostInputEvent {
     let (x, y) = x_position(raw, fb);
-    #[allow(clippy::cast_possible_truncation)]
-    let delta = |d: f64| (d * raw.scale).round() as i32;
+    // The host's motion delta in whole X pixels is the XI2 raw value; the
+    // host has no unaccelerated one.
+    let delta = |d: f64| (d * raw.scale).round();
     HostInputEvent::PointerMotion {
         origin: pointer_origin(),
         x,
@@ -190,8 +191,9 @@ mod tests {
     #[test]
     fn motion_is_absolute_with_scaled_deltas() {
         let mut raw = at(10.0, 490.0, 2.0);
-        raw.dx_pt = 1.5;
-        raw.dy_pt = -2.0;
+        // 2.75 and -4.4 X pixels: the deltas stay whole, as on master.
+        raw.dx_pt = 1.375;
+        raw.dy_pt = -2.2;
         let HostInputEvent::PointerMotion {
             x,
             y,
@@ -205,7 +207,7 @@ mod tests {
             panic!("a motion");
         };
         assert_eq!((x, y, relative), (20, 20, false));
-        assert_eq!((dx, dy, motion_delta), (3, -4, None));
+        assert_eq!((dx, dy, motion_delta), (3.0, -4.0, None));
     }
 
     fn scroll(s: &mut Scroller, raw: RawScroll) -> Vec<(u16, bool)> {

@@ -306,8 +306,8 @@ fn motion(x: i32, y: i32) -> HostInputEvent {
         y,
         time: 0,
         relative: false,
-        dx: 0,
-        dy: 0,
+        dx: 0.0,
+        dy: 0.0,
     }
 }
 

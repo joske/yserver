@@ -2593,13 +2593,15 @@ fn pointer_event_fanout_to_state_inner(
         && !warp
         && let Some(raw_evtype) = xi2_raw_evtype
     {
-        // `axisvalues` carry the post-transform delta (Xorg
-        // `set_raw_valuators` copies the transformed mask into
-        // `raw->valuators.data`); `axisvalues_raw` keeps the untouched
-        // device values. The transform is the generating device's — the
-        // same resolution the cursor-integration path used.
-        let (val_x, val_y) = transform_for_origin(state, event.origin)
-            .relative(f64::from(event.raw_dx), f64::from(event.raw_dy));
+        // `axisvalues` carry the transformed, accelerated values (Xorg
+        // `set_raw_valuators` into `raw->valuators.data`,
+        // `dix/getevents.c:1403,1411`); `axisvalues_raw` the unaccelerated
+        // device values (`data_raw`, `:1393`). The transform is the
+        // generating device's — the one the cursor-integration path used.
+        let [val_x, val_y] = event
+            .raw_motion
+            .transformed_valuators(transform_for_origin(state, event.origin));
+        let [raw_x, raw_y] = event.raw_motion.raw;
         // mieq processes the attached slave first, then copies ET_Raw* to its
         // master by rewriting deviceid and retaining sourceid. Keep that
         // order for clients selecting both forms. Master-only origins have
@@ -2628,8 +2630,8 @@ fn pointer_event_fanout_to_state_inner(
                         xi_source.sourceid,
                         val_x,
                         val_y,
-                        event.raw_dx,
-                        event.raw_dy,
+                        raw_x,
+                        raw_y,
                     );
                 },
             );
@@ -2653,8 +2655,8 @@ fn pointer_event_fanout_to_state_inner(
                     xi_source.sourceid,
                     val_x,
                     val_y,
-                    event.raw_dx,
-                    event.raw_dy,
+                    raw_x,
+                    raw_y,
                 );
             },
         );
@@ -3348,8 +3350,7 @@ pub fn emit_scroll_stop_to_state(
         state: state_mask,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };

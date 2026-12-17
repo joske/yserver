@@ -69,8 +69,8 @@ fn motion(
             y,
             time,
             relative: false,
-            dx: x - px,
-            dy: y - py,
+            dx: f64::from(x - px),
+            dy: f64::from(y - py),
             motion_delta: None,
             device_axes: None,
         },
@@ -146,14 +146,10 @@ pub(crate) fn map_input(state: &mut ServerState, backend: &mut dyn Backend, inpu
                 log::debug!("rootless: relative motion without a lock dropped");
                 return;
             };
-            let [across, down, raw_across, raw_down] = &mut r.lock.residue;
+            let [across, down] = &mut r.lock.residue;
             let (dx, dy) = (
                 super::lock::whole(across, delta.0),
                 super::lock::whole(down, delta.1),
-            );
-            let (raw_dx, raw_dy) = (
-                super::lock::whole(raw_across, unaccelerated.0),
-                super::lock::whole(raw_down, unaccelerated.1),
             );
             let x = i32::from(state.pointer_root.0) + dx;
             let y = i32::from(state.pointer_root.1) + dy;
@@ -166,8 +162,10 @@ pub(crate) fn map_input(state: &mut ServerState, backend: &mut dyn Backend, inpu
                     y,
                     time,
                     relative: true,
-                    dx: raw_dx,
-                    dy: raw_dy,
+                    // The host's unaccelerated delta, fraction kept, is the
+                    // RawMotion raw value.
+                    dx: unaccelerated.0,
+                    dy: unaccelerated.1,
                     motion_delta: Some([delta.0, delta.1]),
                     device_axes: None,
                 },

@@ -141,8 +141,8 @@ fn pointer_enters_input_only_window_and_shows_its_cursor() {
         y,
         time: 0,
         relative: false,
-        dx: 0,
-        dy: 0,
+        dx: 0.0,
+        dy: 0.0,
     };
     b.on_host_input(&mut state, motion(120, 40));
     assert_eq!(
@@ -268,8 +268,8 @@ fn input_only_window_keeps_its_freed_cursor_until_it_drops_it() {
         y,
         time: 0,
         relative: false,
-        dx: 0,
-        dy: 0,
+        dx: 0.0,
+        dy: 0.0,
     };
     b.on_host_input(&mut state, motion(120, 40));
     assert_eq!(b.effective_cursor_xid, Some(c));

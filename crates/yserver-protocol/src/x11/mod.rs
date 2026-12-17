@@ -2341,11 +2341,9 @@ fn fp3232(v: f64) -> (i32, u32) {
 /// (signed 32-bit integer + unsigned 32-bit fraction): `val_x`/`val_y`
 /// fill `axisvalues` (Xorg's post-transform mask — `set_raw_valuators`
 /// copies `raw->valuators.data`) and `raw_x`/`raw_y` fill
-/// `axisvalues_raw` (the untouched device values). Xorg emits key and
-/// button events with a padded, all-zero valuator mask and no values.
-/// xeyes selects XI_RawMotion as a "cursor moved" notification and then
-/// calls XIQueryPointer for the actual position; we only need to supply
-/// enough payload to wake the client.
+/// `axisvalues_raw` (the unaccelerated device values,
+/// `raw->valuators.data_raw`). Xorg emits key and button events with a
+/// padded, all-zero valuator mask and no values.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_xi2_raw_event(
     out: &mut Vec<u8>,
@@ -2359,8 +2357,8 @@ pub fn encode_xi2_raw_event(
     sourceid: u16,
     val_x: f64,
     val_y: f64,
-    raw_x: i32,
-    raw_y: i32,
+    raw_x: f64,
+    raw_y: f64,
 ) {
     let start = out.len();
     let carries_valuators = matches!(evtype, 17 | 22 | 23 | 24);
@@ -2396,11 +2394,13 @@ pub fn encode_xi2_raw_event(
             write_u32(byte_order, out, frac);
         }
 
-        // axisvalues_raw — the untouched device values.
-        write_u32(byte_order, out, raw_x as u32);
-        write_u32(byte_order, out, 0);
-        write_u32(byte_order, out, raw_y as u32);
-        write_u32(byte_order, out, 0);
+        // axisvalues_raw: `raw->valuators.data_raw`, the unaccelerated
+        // device values, with the same FP3232 conversion.
+        for v in [raw_x, raw_y] {
+            let (integral, frac) = fp3232(v);
+            write_u32(byte_order, out, integral as u32);
+            write_u32(byte_order, out, frac);
+        }
     }
 
     debug_assert_eq!(out.len() - start, if carries_valuators { 72 } else { 40 });

@@ -987,6 +987,8 @@ fn translate(event: &Event, source_id: InputSourceId) -> Option<InputEvent> {
             source_id,
             dx: motion.dx(),
             dy: motion.dy(),
+            dx_unaccel: motion.dx_unaccelerated(),
+            dy_unaccel: motion.dy_unaccelerated(),
         }),
         Event::Pointer(PointerEvent::MotionAbsolute(motion)) => {
             // libinput's `absolute_x/y_transformed(W)` maps the device's full

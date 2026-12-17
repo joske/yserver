@@ -16,6 +16,7 @@ mod per_crtc_config;
 mod pointer;
 mod present_scanout;
 mod randr;
+mod raw_motion;
 mod render_clip;
 mod render_picture;
 mod root_scanout;

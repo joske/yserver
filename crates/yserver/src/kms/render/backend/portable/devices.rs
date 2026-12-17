@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use yserver_core::{
     backend::Backend,
     core_loop::HostInputEvent,
-    host_x11::{HostKeyEvent, PointerEventKind},
+    host_x11::{HostKeyEvent, PointerEventKind, RawMotion},
     server::ServerState,
 };
 
@@ -499,7 +499,7 @@ impl<P: Platform> XBackend<P> {
                                     f32::from(state.pointer_root.1),
                                 )
                             });
-                        let delta = motion_delta.unwrap_or([f64::from(dx), f64::from(dy)]);
+                        let delta = motion_delta.unwrap_or([dx, dy]);
                         let (tdx, tdy) = transform.relative(delta[0], delta[1]);
                         (
                             (current.0 + tdx as f32)
@@ -516,9 +516,12 @@ impl<P: Platform> XBackend<P> {
                             self.platform.fb_size(),
                         )
                     };
-                    if relative {
+                    let raw_motion = if relative {
                         floating_position_update = Some((device_id, position));
-                    }
+                        RawMotion::relative(motion_delta.unwrap_or([dx, dy]), [dx, dy])
+                    } else {
+                        absolute_raw_motion(origin, position, [dx, dy])
+                    };
                     #[allow(clippy::cast_possible_truncation)]
                     let (root_x, root_y) = (position.0 as i16, position.1 as i16);
                     let buttons = state
@@ -533,8 +536,7 @@ impl<P: Platform> XBackend<P> {
                         root_x,
                         root_y,
                         self.serialize_modifiers() | buttons,
-                        dx,
-                        dy,
+                        raw_motion,
                         device_axes,
                     );
                 } else {
@@ -546,7 +548,7 @@ impl<P: Platform> XBackend<P> {
                         // transform it (Xorg transforms the delta, not
                         // the accumulated position).
                         let delta = if matches!(origin, InputOrigin::Physical(_)) {
-                            motion_delta.unwrap_or([f64::from(dx), f64::from(dy)])
+                            motion_delta.unwrap_or([dx, dy])
                         } else {
                             [
                                 f64::from(x) - f64::from(self.core.cursor_x),
@@ -559,8 +561,7 @@ impl<P: Platform> XBackend<P> {
                             self.core.cursor_x + tdx as f32,
                             self.core.cursor_y + tdy as f32,
                             true,
-                            dx,
-                            dy,
+                            RawMotion::relative(motion_delta.unwrap_or([dx, dy]), [dx, dy]),
                             origin,
                             device_axes,
                         );
@@ -575,13 +576,13 @@ impl<P: Platform> XBackend<P> {
                                 f64::from(y),
                                 self.platform.fb_size(),
                             );
+                        let raw_motion = absolute_raw_motion(origin, (x, y), [dx, dy]);
                         self.process_pointer_absolute(
                             state,
                             x,
                             y,
                             relative,
-                            dx,
-                            dy,
+                            raw_motion,
                             origin,
                             device_axes,
                         );
@@ -647,8 +648,7 @@ impl<P: Platform> XBackend<P> {
                         root_x,
                         root_y,
                         state_mask,
-                        0,
-                        0,
+                        RawMotion::default(),
                         None,
                     );
                 } else {
@@ -1023,5 +1023,22 @@ impl<P: Platform> XBackend<P> {
         self.core.reset_keyboard_session();
         let _cursor_result = Backend::set_grab_cursor(self, None, None);
         self.sync_keyboard_leds();
+    }
+}
+
+/// The XI2 raw payload of an absolute motion at transformed `position`.
+/// XTEST gives Xorg's: raw = the given position, `axisvalues` = the
+/// transformed one (`dix/getevents.c:1393,1395-1403`; measured on Xvfb).
+/// Other absolute producers (tablets, host-window motion) supply a delta
+/// as `raw`, which keeps its earlier meaning: raw and the CTM'd delta.
+fn absolute_raw_motion(
+    origin: yserver_core::core_loop::InputOrigin,
+    position: (f32, f32),
+    raw: [f64; 2],
+) -> RawMotion {
+    if matches!(origin, yserver_core::core_loop::InputOrigin::XTest(_)) {
+        RawMotion::absolute([f64::from(position.0), f64::from(position.1)], raw)
+    } else {
+        RawMotion::relative(raw, raw)
     }
 }

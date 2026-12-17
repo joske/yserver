@@ -95,8 +95,7 @@ fn border_press_reports_negative_content_coords_on_the_wire() {
             state: 0,
             crossing_mode: 0,
             child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         };

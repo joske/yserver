@@ -699,12 +699,13 @@ fn dispatch_fake_input_with_body(
                         dy,
                     )
                 } else {
-                    (
+                    let (x, y) = (
                         copied_axis(0).unwrap_or(current_x),
                         copied_axis(1).unwrap_or(current_y),
-                        0,
-                        0,
-                    )
+                    );
+                    // Absolute: the raw values are the given position
+                    // (`dix/getevents.c:1393`, before scaling/transform).
+                    (x, y, x, y)
                 };
                 backend.on_host_input(
                     state,
@@ -714,8 +715,8 @@ fn dispatch_fake_input_with_body(
                         y,
                         time: fi.time,
                         relative,
-                        dx,
-                        dy,
+                        dx: f64::from(dx),
+                        dy: f64::from(dy),
                         motion_delta: None,
                         device_axes,
                     },
@@ -769,8 +770,10 @@ fn dispatch_fake_input_with_body(
             // rootY become the valuators, POINTER_ABSOLUTE only for 0). A
             // relative fake moves the sprite by the delta from its current
             // position, unaccelerated (XTEST doesn't set POINTER_ACCELERATE);
-            // the backend clips to the screen. The delta also rides as the
-            // raw relative motion, so XI2 RawMotion reports it.
+            // the backend clips to the screen. The given values are also the
+            // XI2 RawMotion raw values: Xorg copies the mask into `data_raw`
+            // before any scaling or transform (`dix/getevents.c:1393`), so an
+            // absolute fake reports its position, a relative one its delta.
             let motion = if fi.detail == 0 {
                 HostInputEvent::PointerMotion {
                     origin,
@@ -778,8 +781,8 @@ fn dispatch_fake_input_with_body(
                     y: i32::from(fi.root_y),
                     time: fi.time,
                     relative: false,
-                    dx: 0,
-                    dy: 0,
+                    dx: f64::from(fi.root_x),
+                    dy: f64::from(fi.root_y),
                     motion_delta: None,
                     device_axes: None,
                 }
@@ -792,8 +795,8 @@ fn dispatch_fake_input_with_body(
                     y: i32::from(y) + dy,
                     time: fi.time,
                     relative: true,
-                    dx,
-                    dy,
+                    dx: f64::from(dx),
+                    dy: f64::from(dy),
                     motion_delta: None,
                     device_axes: None,
                 }

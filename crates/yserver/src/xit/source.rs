@@ -97,16 +97,14 @@ fn relative_motion(
     } else {
         cooked
     };
-    #[allow(clippy::cast_possible_truncation)]
-    let (dx, dy) = (raw[0].round() as i32, raw[1].round() as i32);
     Ok(Some(HostInputEvent::PointerMotion {
         origin,
         x: 0,
         y: 0,
         time,
         relative: true,
-        dx,
-        dy,
+        dx: raw[0],
+        dy: raw[1],
         motion_delta: Some(cooked),
         device_axes: None,
     }))
@@ -321,8 +319,8 @@ mod tests {
             HostInputEvent::PointerMotion {
                 origin,
                 relative: true,
-                dx: 1,
-                dy: -3,
+                dx: 1.4,
+                dy: -2.6,
                 motion_delta: Some([2.5, -3.0]),
                 device_axes: None,
                 time: 5,
@@ -347,8 +345,8 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [HostInputEvent::PointerMotion {
-                dx: 0,
-                dy: 10,
+                dx: 0.0,
+                dy: 10.0,
                 motion_delta: Some([0.0, 10.0]),
                 ..
             }]

@@ -133,9 +133,9 @@ pub(crate) struct LockState {
     /// Where the last `WarpPointer` since the lock was last looked at put
     /// the pointer, in root coordinates.
     warped: Option<(i32, i32)>,
-    /// What is left of a locked motion's distance after its whole pixels:
-    /// the pointer's and the raw motion's, across and down.
-    pub(crate) residue: [f64; 4],
+    /// What is left of a locked motion's distance after its whole pixels,
+    /// across and down.
+    pub(crate) residue: [f64; 2],
 }
 
 impl LockState {
@@ -231,7 +231,7 @@ pub(super) fn reconcile(
             None
         }
     };
-    rootless.lock.residue = [0.0; 4];
+    rootless.lock.residue = [0.0; 2];
     Some(RootlessEvent::PointerLock { id })
 }
 

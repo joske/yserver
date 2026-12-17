@@ -5,7 +5,7 @@ mod trait_impl;
 
 pub use pump::{
     HostConfigureEvent, HostEvent, HostExposeEvent, HostKeyEvent, HostPointerEvent,
-    HostSubwindowConfig, PointerEventKind, PointerPosition,
+    HostSubwindowConfig, PointerEventKind, PointerPosition, RawMotion,
 };
 
 use std::{

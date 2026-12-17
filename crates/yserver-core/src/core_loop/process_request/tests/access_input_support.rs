@@ -694,8 +694,10 @@ pub(super) fn drive(f: &mut NotifyFixture, drive: Drive) {
                 state: 0,
                 crossing_mode: 0,
                 child: 0,
-                raw_dx: delta.0,
-                raw_dy: delta.1,
+                raw_motion: crate::host_x11::RawMotion::relative(
+                    [f64::from(delta.0), f64::from(delta.1)],
+                    [f64::from(delta.0), f64::from(delta.1)],
+                ),
                 device_axes: None,
                 tree_change: false,
             },

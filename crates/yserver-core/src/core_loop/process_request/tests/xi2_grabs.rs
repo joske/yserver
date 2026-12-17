@@ -225,8 +225,7 @@ fn xi_dynamic_pointer_event(
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     }
@@ -621,8 +620,7 @@ fn xi_dynamic_grabs_floating_slave_does_not_copy_raw_motion_to_masters() {
         0,
         2,
     );
-    motion.raw_dx = 8;
-    motion.raw_dy = -3;
+    motion.raw_motion = crate::host_x11::RawMotion::relative([8.0, -3.0], [8.0, -3.0]);
     let _ = pointer_event_fanout_to_state(&mut state, &mut backend, &xid_map, motion, true, false);
 
     assert_eq!(
@@ -1016,8 +1014,7 @@ fn xi_dynamic_grabs_slave_pointer_replay_reattaches_and_replays_to_natural_targe
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -1520,8 +1517,7 @@ fn xi_dynamic_grabs_passive_button_is_scoped_to_its_device() {
         state: state_mask,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -1919,8 +1915,7 @@ fn xi_dynamic_grabs_disconnect_reattaches_only_the_owners_slave() {
             state: 0,
             crossing_mode: 0,
             child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         },
@@ -2296,8 +2291,7 @@ fn xi_replay_device_then_queued_release_follows_implicit_grab() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -2615,8 +2609,7 @@ fn xi_replay_device_press_then_tree_mutation_release_follows_grab() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -2808,8 +2801,7 @@ fn xi_client_grab_device_mid_click_delivers_release_xorg_conn019() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -3002,8 +2994,7 @@ fn xi_repeated_grab_dance_clicks_stay_balanced_xorg_conn019() {
             state: 0,
             crossing_mode: 0,
             child: 0,
-            raw_dx: 0,
-            raw_dy: 0,
+            raw_motion: Default::default(),
             tree_change: false,
             device_axes: None,
         };
@@ -3215,8 +3206,7 @@ fn xi_grab_device_by_other_client_must_not_steal_held_grab_cinnamon_xtrace() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -3373,8 +3363,7 @@ fn run_cinnamon_passive_grab_replay(passive_device_id: u16) {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };
@@ -3767,8 +3756,7 @@ fn mate_combo_implicit_grab_attributed_to_app_leaf_xi2() {
         state: 0,
         crossing_mode: 0,
         child: 0,
-        raw_dx: 0,
-        raw_dy: 0,
+        raw_motion: Default::default(),
         tree_change: false,
         device_axes: None,
     };

@@ -124,8 +124,8 @@ fn pointer_motion(f: &mut RecordingSceneFixture, x: i32, y: i32) {
             y,
             time: 0,
             relative: false,
-            dx: 0,
-            dy: 0,
+            dx: 0.0,
+            dy: 0.0,
         },
     );
 }

@@ -132,8 +132,7 @@ impl Backend for HostX11Backend {
                     // delta — the host delivers absolute coords. ynest is
                     // deprecated, so XI2 raw relative motion is unsupported
                     // here (0). Real relative deltas come from the KMS path.
-                    raw_dx: 0,
-                    raw_dy: 0,
+                    raw_motion: Default::default(),
                     tree_change: false,
                     device_axes,
                 }));
@@ -188,8 +187,7 @@ impl Backend for HostX11Backend {
                     state: 0,
                     crossing_mode: 0,
                     child: 0,
-                    raw_dx: 0,
-                    raw_dy: 0,
+                    raw_motion: Default::default(),
                     tree_change: false,
                     device_axes: None,
                 }));
