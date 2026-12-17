@@ -2823,7 +2823,7 @@ fn xdotool_names_resolve_after_xmodmap() {
         // draws BadAccess without it).
         kbd_map_request(&mut state, &mut backend, 136, 0, &[1, 0, 0, 0]);
         let _ = kbd_map_drain(&mut peer);
-        let mut map_req = [0u8; 20];
+        let mut map_req = [0u8; 24];
         map_req[0..2].copy_from_slice(&0x0100u16.to_le_bytes());
         map_req[2] = 0x07;
         kbd_map_request(&mut state, &mut backend, 136, 8, &map_req);

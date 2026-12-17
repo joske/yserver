@@ -296,6 +296,16 @@ pub(super) fn handle_grab_server(
     client_id: ClientId,
     sequence: SequenceNumber,
 ) -> io::Result<RequestOutcome> {
+    if let Decision::Deny(error) = state.check_server(
+        client_id,
+        AccessMode::GRAB,
+        Some(RequestOpcodes {
+            major: 36,
+            minor: 0,
+        }),
+    ) {
+        return emit_x11_error(state, client_id, sequence, error.code, error.value, 36);
+    }
     // Requests from another client are held by the core loop and therefore
     // never reach this handler while a grab is active. Re-grabbing by the
     // owner is idempotent, as in Xorg's ProcGrabServer.

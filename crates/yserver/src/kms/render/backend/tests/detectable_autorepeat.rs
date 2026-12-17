@@ -153,7 +153,7 @@ fn per_client_flags_accepts_reported_keyboard_device() {
     let mut peer = client(&mut state, 62);
     use_xkb(&mut state, &mut backend, 62, &mut peer);
 
-    request(&mut state, &mut backend, 62, 2, XKB_OPCODE, 24, &[]);
+    request(&mut state, &mut backend, 62, 2, XKB_OPCODE, 24, &[0; 12]);
     let device_info = kbd_map_drain(&mut peer);
     assert_eq!(device_info.len(), 36, "GetDeviceInfo reply");
     assert_eq!(device_info[0], 1, "GetDeviceInfo reply type");

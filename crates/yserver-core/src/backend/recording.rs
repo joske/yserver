@@ -79,6 +79,16 @@ pub enum RecordedCall {
     /// `realize_window_storage` with the background paint left to the core.
     RealizeWindowStorageDeferred(u32),
     ReleaseWindowStorage(u32),
+    FontPath,
+    SetFontPath(Vec<String>),
+    ListFontsProxy {
+        max_names: u16,
+        pattern: String,
+    },
+    ListFontsWithInfoProxy {
+        max_names: u16,
+        pattern: String,
+    },
     ConfigureSubwindow {
         host_xid: u32,
         config: HostSubwindowConfig,
@@ -3147,12 +3157,30 @@ impl Backend for RecordingBackend {
         })
     }
 
+    fn set_font_path(
+        &mut self,
+        _origin: Option<OriginContext>,
+        paths: &[String],
+    ) -> Result<(), usize> {
+        self.record(RecordedCall::SetFontPath(paths.to_vec()));
+        Ok(())
+    }
+
+    fn font_path(&self) -> Vec<String> {
+        self.record(RecordedCall::FontPath);
+        vec!["built-ins".to_string()]
+    }
+
     fn list_fonts_proxy(
         &mut self,
         _origin: Option<OriginContext>,
-        _max_names: u16,
-        _pattern: &str,
+        max_names: u16,
+        pattern: &str,
     ) -> io::Result<Vec<u8>> {
+        self.record(RecordedCall::ListFontsProxy {
+            max_names,
+            pattern: pattern.to_owned(),
+        });
         // 32-byte stub reply header that downstream parsers can ignore.
         Ok(vec![0u8; 32])
     }
@@ -3160,10 +3188,14 @@ impl Backend for RecordingBackend {
     fn list_fonts_with_info_proxy(
         &mut self,
         _origin: Option<OriginContext>,
-        _max_names: u16,
-        _pattern: &str,
+        max_names: u16,
+        pattern: &str,
         _intern_atom: &mut dyn FnMut(&str) -> u32,
     ) -> io::Result<Vec<Vec<u8>>> {
+        self.record(RecordedCall::ListFontsWithInfoProxy {
+            max_names,
+            pattern: pattern.to_owned(),
+        });
         Ok(Vec::new())
     }
 

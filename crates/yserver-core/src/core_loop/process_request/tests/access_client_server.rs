@@ -78,6 +78,53 @@ fn set_priority_window_body(_: &mut NotifyFixture) -> Vec<u8> {
 fn get_priority_counter_body(_: &mut NotifyFixture) -> Vec<u8> {
     body(COUNTER.0)
 }
+fn list_fonts_body(_: &mut NotifyFixture) -> Vec<u8> {
+    vec![1, 0, 1, 0, b'*', 0, 0, 0]
+}
+fn set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
+    vec![0, 0, 0, 0]
+}
+fn malformed_set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
+    // Mutation: moving the SetFontPath check before or into framing beats BadLength.
+    vec![1, 0, 0, 0, 4, b'a', b'b', b'c']
+}
+fn grab_server_for_regrab(f: &mut NotifyFixture, _: u16) {
+    f.dispatch(ClientId(REQUESTER), 10, 36, 0, &[]);
+}
+fn server_row(
+    name: &'static str,
+    opcode: u8,
+    request_body: BodyBuilder,
+    mode: Mode,
+    setup: ad::FixtureAction,
+) -> DeviceRow {
+    let mut row = ad::row(
+        name,
+        setup,
+        crate::access::RequestOpcodes {
+            major: opcode,
+            minor: 0,
+        },
+        request_body,
+        0,
+        mode,
+        no_action,
+    );
+    row.denial.hook = Hook::Server;
+    row.denial.error = BAD_ACCESS;
+    row
+}
+fn malformed_set_font_path_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    assert_eq!(
+        runs[2].output.request_streams, runs[0].output.request_streams,
+        "SetFontPath framing error precedes a denying server policy"
+    );
+    assert!(
+        !runs[0].output.effects.contains("SetFontPath"),
+        "malformed SetFontPath never reaches the backend"
+    );
+    runs[0].output.clone()
+}
 fn setup_operand(f: &mut NotifyFixture, kind: u16) {
     match kind {
         1 => create_notify_window(f, ClientId(VICTIM), WINDOW, 8, 8),
@@ -329,5 +376,64 @@ fn kill_client_and_close_down_mode_use_client_policy() {
         kill("requester resource", 4, own_body, REQUESTER as u16),
         close("SetCloseDownMode RetainPermanent", 1),
         invalid,
+    ]);
+}
+
+// Mutations: a backend call before the server check, a wrong mode or opcode,
+// checking only the first GrabServer, or checking SetFontPath before framing.
+#[test]
+fn remaining_server_requests_use_server_policy() {
+    use crate::access::AccessMode;
+
+    let mut malformed = server_row(
+        "SetFontPath malformed framing",
+        51,
+        malformed_set_font_path_body,
+        AccessMode::MANAGE,
+        no_action,
+    );
+    malformed.denial.device_mode = None;
+    malformed.expected_calls.clear();
+    malformed.expected_wire_error = Some((x11::error::BAD_LENGTH, 0));
+    malformed.expected_denial = Some(malformed_set_font_path_denial);
+
+    ad::device_rows(&[
+        server_row("GrabServer", 36, empty_body, AccessMode::GRAB, no_action),
+        server_row(
+            "GrabServer re-grab",
+            36,
+            empty_body,
+            AccessMode::GRAB,
+            grab_server_for_regrab,
+        ),
+        server_row(
+            "ListFonts",
+            49,
+            list_fonts_body,
+            AccessMode::GET_ATTR,
+            no_action,
+        ),
+        server_row(
+            "ListFontsWithInfo",
+            50,
+            list_fonts_body,
+            AccessMode::GET_ATTR,
+            no_action,
+        ),
+        server_row(
+            "SetFontPath",
+            51,
+            set_font_path_body,
+            AccessMode::MANAGE,
+            no_action,
+        ),
+        server_row(
+            "GetFontPath",
+            52,
+            empty_body,
+            AccessMode::GET_ATTR,
+            no_action,
+        ),
+        malformed,
     ]);
 }
