@@ -67,7 +67,7 @@
   - the `FutureClients` admission check passes `None` as the request.
 - **Self is asked.** The client hook covers "a client, including itself" (`access.rs:372`). The requester's own entry is checked like any other, as XLibre does.
 - **Hot path.** Admission (`client_started`) adds no hook call and no allocation when no policy is installed. Branch on `state.policies_installed()` before collecting anything.
-- **Traces.** Every row that expects a `Client` call asserts, in the recorded trace, the actor, the target (`RecordedExtensionCheck.owner`), mode `READ` and the request (`Some` with the request's opcodes, or `None` at admission); the wire opcodes alone do not prove what the hook was asked. Rows compare only the `Client` calls; the existing `Dispatch` and `Resource(context, USE)` calls stay in the trace.
+- **Traces.** Every row that expects a `Client` call asserts, in the recorded trace, the actor, the target (`RecordedExtensionCheck.owner`), mode `READ` and the request (`Some` with the request's opcodes, or `None` at admission); the wire opcodes alone do not prove what the hook was asked. Rows compare only the `Client` calls; the existing `Dispatch` and `Resource(context, USE)` calls stay in the trace. The real-XID order row is the exception: it asserts `Resource(xid, GET_ATTR)` before `Client(READ)` in the full trace.
 - **Deny error.** Rows use a `DenyError` whose code is not `BadValue` and whose value is not the request's id, so XLibre's forced `BadValue(xid)` fails on both.
 
 ## Review Focus
@@ -86,7 +86,7 @@ Each line is a row in the task that owns it: 1 in Task 1, 3–5 in Task 2, 2 in 
 
 **Files:**
 - Modify `core_loop/process_request/misc.rs`, `handle_x_resource_request` (`:36`).
-- Create `core_loop/process_request/tests/access_xres.rs` (register it in `tests/mod.rs`).
+- Create `core_loop/process_request/tests/access_xres.rs` (register it in `tests/mod.rs`); `tests/access_input.rs` (`assert_policy_error` becomes `pub(super)`).
 
 **Interfaces:**
 - Consumes `ServerState::check_client(&self, client: ClientId, target: ClientId, mode: AccessMode, request: Option<RequestOpcodes>) -> Decision` (plan 3a, `server.rs:1913`).
@@ -99,7 +99,7 @@ Each line is a row in the task that owns it: 1 in Task 1, 3–5 in Task 2, 2 in 
 | Minor | Request | XLibre | Site | On deny |
 |---|---|---|---|---|
 | 1 | `QueryClients` | `:192` | per live client, in today's id order | entry left out, reply succeeds |
-| 2 | `QueryClientResources` | `:242` | after `target_client_for_xid` resolves (an absent range keeps `BadValue(xid)` with no call) | policy error; XLibre's forced `BadValue(xid)` is not copied (spec) |
+| 2 | `QueryClientResources` | `:242` | after `target_client_for_xid` resolves and before `resource_counts_by_owner` (minor 3: before `pixmap_bytes_by_owner`; a source-review item, since only the atom side effect is observable) (an absent range keeps `BadValue(xid)` with no call) | policy error; XLibre's forced `BadValue(xid)` is not copied (spec) |
 | 3 | `QueryClientPixmapBytes` | `:300` | same as minor 2 | same as minor 2 |
 | 4 | `QueryClientIds` | `:431,442` | once per client in `merged`, before its identities are pushed | the client is left out, even if a specifier names it |
 
@@ -153,10 +153,10 @@ Placement (spec l.969–974; this is a yserver rule, since Xorg's `record/record
 
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Exact base denied | `CreateContext` with `[CLIENT_TWO_BASE]` and 2 denied: the policy error with minor 1, no context exists (`state.record.contains(NEW_CONTEXT)` is false), calls `[Client(1→2, READ, (154,1))]`. `RegisterClients` with the same spec on an existing context: the policy error, and `get_context_report` is byte-equal before and after. | check after `register_clients`; wrong actor or mode; context created first |
+| Exact base denied | `CreateContext` with `[CLIENT_TWO_BASE]` and 2 denied: the policy error with minor 1, no context exists (`state.record.contains(CLIENT_BASE | 0x8002)` is false), calls `[Client(1→2, READ, (154,1))]`. `RegisterClients` with the same spec on an existing context: the policy error, and `get_context_report` is byte-equal before and after. | check after `register_clients`; wrong actor or mode; context created first |
 | Real XID order | `RegisterClients` naming an occupied XID of client 2. With allow-all, the calls after `Resource(context, USE)` are `Resource(xid, GET_ATTR)` then `Client(1→2, READ)`. If the resource is denied: the resource error, no `Client` call. If the client is denied: the policy error and an unchanged `get_context_report`. | client checked before the resource; client checked after a resource denial; a client denial ignored on the XID arm |
 | No call | Unoccupied in-range XID → `BadValue` with zero `Client` calls. A spec naming the recorder (`RegisterClients` on an enabled context) → `BadMatch` with zero `Client` calls. | asking before the existing errors |
-| Current/All filter | `CreateContext` with `[ALL_CLIENTS]` and 2 denied: success. `get_context_report` lists the bases of 1 and 3 and then `FUTURE_CLIENTS`. Calls are `Client(1→1)`, `(1→2)`, `(1→3)`. The same for `CURRENT_CLIENTS`, without `FUTURE_CLIENTS`. | aborting the request; dropping `FUTURE_CLIENTS`; filtering only one of All/Current; asking in hash order |
+| Current/All filter | Client bases are given so that base order differs from the client-map order of the test (for example client 1 at `0x0300_0000`, client 3 at `0x0100_0000`), with the report and call expectations in base order. `CreateContext` with `[ALL_CLIENTS]` and 2 denied: success. `get_context_report` lists the bases of 1 and 3 and then `FUTURE_CLIENTS`. Calls are `Client(1→1)`, `(1→2)`, `(1→3)`. Then `RegisterClients [CURRENT_CLIENTS]` on a context enabled by client 3: client 3 (the recorder) is excluded before any call, client 2 is filtered on denial, and the calls are client 1 and client 2 only. | aborting the request; dropping `FUTURE_CLIENTS`; filtering only one of All/Current; asking in hash order; `reader` dropped on `RegisterClients`; asking the excluded recorder |
 | Unregister unchecked | A context holding 2 and 3, under a policy that denies all `Client` calls: `UnregisterClients [CLIENT_TWO_BASE]` removes 2, then `UnregisterClients [CURRENT_CLIENTS]` removes 3; zero `Client` calls. | `ask_client` or `reader` passed on Unregister |
 | No-policy parity | The existing `record.rs` unit tests and the `access_record.rs` rows pass unchanged (they filter their traces with `resource_calls` or `receive_trace`). | a no-policy change |
 
@@ -172,6 +172,7 @@ Placement (spec l.969–974; this is a yserver rule, since Xorg's `record/record
   - `register_clients` sets it; `delete_client` clears it when it removes `FUTURE_CLIENTS` from an RCAP that survives;
   - `client_started` (`:990`) asks before adding.
 - Rows in `tests/access_record.rs`.
+- Modify the spec, l.991–992: "RECORD registration bookkeeping" becomes "RECORD's admission check", and a sentence says the `FutureClients` registrar is recorded always (see Interfaces).
 
 **Interfaces:**
 - Consumes `register_clients(…, actor, request)` from Task 2.
@@ -190,10 +191,10 @@ Placement (spec l.568–572 and l.974–979; yserver rule):
 |---|---|---|
 | Registrar, not owner | Client 1 creates the context; client 2 registers `[FUTURE_CLIENTS]` with a range that selects `client_started`; client 3 enables the context (as at `:976`); `state.start_instant` is frozen (`:960`); client 4 is admitted (`add_client` + `client_started`). Allow-all: calls `[Client(2→4, READ, None)]`, the report includes 4, and the stream has exactly one `ClientStarted` for 4. Denying `Client` with actor 2: no 4 in the report, no `ClientStarted`, and client 4 still in `state.clients`. | owner asked; request opcodes passed; check after `push`; `ClientStarted` written on denial |
 | Registrar gone | Same setup, then client 2 disconnects and client 4 is admitted. With an allow-all policy: 4 is not added, zero calls. With no policy: 4 is added, and the `ClientStarted` bytes equal those of a no-policy run in which client 2 stayed connected. | the gone-registrar rule applied with no policy; the owner used instead |
-| Latest registrar | Client 2 registers `[ALL_CLIENTS]`, then client 1 registers `[ALL_CLIENTS]`; the calls are cleared before admission, which asks `Client(1→4)` only. | registrar kept from the first registration; registrar set only for a literal `FUTURE_CLIENTS` spec |
+| Latest registrar | Client 2 registers `[ALL_CLIENTS]`, then client 1 registers `[ALL_CLIENTS]`; the calls are cleared before admission, which asks `Client(1→4)` only. A second context has `FutureClients` registered by client 2, and the policy denies actor 2: client 4 joins the first context only, and the calls are `Client(1→4)` and `Client(2→4)`. | registrar kept from the first registration; registrar set only for a literal `FUTURE_CLIENTS` spec; one decision reused for every context |
 
 - [ ] **Step 1 (RED):** add the rows. Budget: production ≈ 25–40 lines; tests ≤ 3×.
-- [ ] **Step 2:** implement.
+- [ ] **Step 2:** implement, and the spec edit.
 - [ ] **Step 3:** GREEN, per-task gate. Commit `feat(access): FutureClients asks the registering client at admission`.
 
 ### Task 4: HLD access-control section, leftovers, full gate
@@ -222,11 +223,11 @@ Placement (spec l.568–572 and l.974–979; yserver rule):
 - **The rule (user decision 2026-12-14).** A new extension, request or event path is designed together with its access sites. Its spec lists, per check kind, the sites, modes, insertion points and denial outcomes, and its PR adds them with tests. A PR that adds handlers or event producers without access sites is a review question.
 - **The reworded warning.**
   - The layer covers every site, but no policy is installed in production yet. Until SECURITY (PR 6), a client can read other clients' windows and observe global input.
-  - Selections and the clipboard are not mediated by the layer (spec non-goal), so until they have their own design, any client can read the clipboard, even after SECURITY.
+  - Selection notifications go through the receive check, but clipboard isolation is a non-goal of the layer: until selections have their own design, any client can read the clipboard, even after SECURITY.
 
 | Decision | The one check | Mutation it must catch |
 |---|---|---|
-| Warning moved, not deleted | `grep -c "clipboard" docs/high-level-design.md` is 1, the line is under `## Access control`, and `## What's not in this document` is gone. | the warning deleted; the warning kept twice |
+| Warning moved, not deleted | every `grep -n` match for `clipboard`, `other clients' windows` and `global input` in `docs/high-level-design.md` sits under `## Access control`, each phrase is present, and `## What's not in this document` is gone. | the warning deleted; the warning kept twice |
 | Code minors | The existing XKB Bell and `KillClient` rows pass unchanged. | a behavior change hidden in a cleanup |
 
 - [ ] **Step 1:** HLD section, spec wording, status entries, the two code minors.
