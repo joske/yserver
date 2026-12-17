@@ -128,6 +128,19 @@ fn set_map_success(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     access_device::expected_device_denial(r, runs)
 }
 
+fn named_indicator_success(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    // Mutation: reject the valid 28-byte SetNamedIndicator body as 32 bytes.
+    assert!(
+        runs[..2].iter().all(|run| run
+            .output
+            .request_streams
+            .iter()
+            .all(|(_, bytes)| bytes.is_empty())),
+        "Mutation: exact-32 SetNamedIndicator check rejects its valid 28-byte body"
+    );
+    access_device::expected_device_denial(r, runs)
+}
+
 fn bell_order(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let c = &runs[1].calls;
     let d = c
@@ -165,7 +178,7 @@ fn xkb_device_access_modes_and_precedence() {
         xrow!("GetIndicatorState", 12, body, 3, M::READ, init),
         xrow!("GetIndicatorMap", 13, body8, 3, M::GET_ATTR, init),
         xrow!("SetIndicatorMap", 14, body96, 3, M::SET_ATTR, init),
-        xrow!("SetNamedIndicator", 16, set_named_indicator, 2, M::SET_ATTR, init),
+        { let mut r = xrow!("SetNamedIndicator", 16, set_named_indicator, 2, M::SET_ATTR, init); r.expected_denial = Some(named_indicator_success); r },
         xrow!("GetNames", 17, body8, 3, M::GET_ATTR, init),
         xrow!("SetNames", 18, body96, 3, M::MANAGE, init),
         xrow!("GetGeometry", 19, body8, 3, M::GET_ATTR, init),

@@ -82,7 +82,7 @@ fn list_fonts_body(_: &mut NotifyFixture) -> Vec<u8> {
     vec![1, 0, 1, 0, b'*', 0, 0, 0]
 }
 fn set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
-    vec![0, 0, 0, 0]
+    vec![1, 0, 0, 0, 1, b'a', 0, 0]
 }
 fn malformed_set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
     // Mutation: moving the SetFontPath check before or into framing beats BadLength.
@@ -371,8 +371,8 @@ fn kill_client_and_close_down_mode_use_client_policy() {
     ]);
 }
 
-// Mutations: early backend, wrong mode/opcode, first-grab-only, and pre-framing
-// SetFontPath; hard-coded BadAccess with policy value kept; policy-only ListFontsWithInfo reply drop.
+// Mutations: early backend, wrong mode/opcode, first-grab-only, pre-framing or
+// zero-path-only SetFontPath; hard-coded BadAccess with policy value kept; policy-only ListFontsWithInfo reply drop.
 #[test]
 fn remaining_server_requests_use_server_policy() {
     use crate::access::AccessMode;
