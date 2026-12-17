@@ -80,6 +80,7 @@ pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
     pub(super) before_effects: String,
+    pub(super) zombie_clients_after_requests: HashMap<u32, u8>,
     pub(super) before_barriers: Vec<(u32, u32)>,
     pub(super) calls: Vec<RecordedExtensionCheck>,
     floating_keyboard_syncs: usize,
@@ -279,8 +280,14 @@ fn sorted<K: Eq + Hash + Ord, V>(map: &HashMap<K, V>) -> BTreeMap<&K, &V> {
     map.iter().collect()
 }
 fn effects(fixture: &NotifyFixture, disconnects: &[ClientId]) -> String {
+    let pixmaps = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect::<BTreeSet<_>>();
     format!(
-        "{:?}",
+        "pixmaps={pixmaps:?}; {:?}",
         (
             fixture.state.clients.keys().collect::<BTreeSet<_>>(),
             sorted(&fixture.state.zombie_clients),
@@ -492,6 +499,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         }
     }
     let syncs_after_requests = fixture.backend.sync_floating_keyboard_states_calls;
+    let zombie_clients_after_requests = fixture.state.zombie_clients.clone();
     let request_streams = drain_streams(&mut fixture, &clients);
     fixture.state.host_access.policies.clear();
     (row.observe)(&mut fixture, row.device);
@@ -506,6 +514,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         output,
         pre_observe_streams,
         before_effects,
+        zombie_clients_after_requests,
         before_barriers,
         calls: calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone()),
         floating_keyboard_syncs: syncs_after_requests - syncs_before_requests,

@@ -81,12 +81,17 @@ fn kill_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     if row.name.contains("AllTemporary") {
         let before = &runs[0].before_effects;
         let after = &runs[0].output.effects;
+        let pixmap = format!("pixmaps={{{}}};", PIXMAP.0);
         assert!(
             before.contains("{2: 2}")
                 && !before.contains("FreePixmap")
+                && before.contains(&pixmap)
                 && after.contains("FreePixmap")
-                && !after.contains("{2: 2}"),
-            "AllTemporary destroys retained pixmap"
+                && !after.contains(&pixmap)
+                && runs
+                    .iter()
+                    .all(|run| { !run.zombie_clients_after_requests.contains_key(&VICTIM) }),
+            "AllTemporary destroys retained pixmap and removes client 2 from zombie_clients"
         );
         return runs[0].output.clone();
     } else if row.name.contains("server-owned") {
@@ -106,6 +111,7 @@ fn kill_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
 }
 
 // Mutations: wrong target; skipped zombie; early teardown; client/resource order; AllTemporary; SERVER_OWNER target; early mode store; late mode-3 check.
+// Also catch denied KillClient removing the victim pixmap XID but keeping its backend allocation, or AllTemporary leaving client 2 registered as mode 1.
 #[test]
 fn kill_client_and_close_down_mode_use_client_policy() {
     let mut invalid = close("SetCloseDownMode invalid mode", 3);
