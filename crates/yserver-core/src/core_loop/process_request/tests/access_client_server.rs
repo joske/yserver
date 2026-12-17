@@ -1,6 +1,6 @@
 use super::{
     access_device::{self as ad, BodyBuilder, DeviceOutput, DeviceRow, DeviceRun, no_action},
-    access_notify_support::NotifyFixture,
+    access_notify_support::{NotifyFixture, create_notify_window},
     access_resources::words,
     extensions::ExtensionHook as Hook,
 };
@@ -14,6 +14,8 @@ use yserver_protocol::x11::{self, ClientId, ResourceId};
 const REQUESTER: u32 = 1;
 const VICTIM: u32 = 2;
 const PIXMAP: ResourceId = ResourceId(0x0200_0001);
+const WINDOW: ResourceId = ResourceId(0x0200_0002);
+const COUNTER: ResourceId = ResourceId(0x0200_0003);
 const OWN_PIXMAP: ResourceId = ResourceId(0x0100_0001);
 const BAD_ACCESS: DenyError = DenyError {
     code: x11::error::BAD_ACCESS,
@@ -51,6 +53,196 @@ fn root_body(_: &mut NotifyFixture) -> Vec<u8> {
 }
 fn temporary_body(_: &mut NotifyFixture) -> Vec<u8> {
     body(0)
+}
+fn window_body(_: &mut NotifyFixture) -> Vec<u8> {
+    body(WINDOW.0)
+}
+fn zombie_set_pointer_body(f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = foreign_body(f);
+    body.extend_from_slice(&[2, 0, 0, 0]);
+    body
+}
+fn unresolved_body(_: &mut NotifyFixture) -> Vec<u8> {
+    body(0x7fff_0001)
+}
+fn none_operands_body(_: &mut NotifyFixture) -> Vec<u8> {
+    vec![0; 8]
+}
+fn set_priority_window_body(_: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = body(WINDOW.0);
+    body.extend_from_slice(&0i32.to_le_bytes());
+    body
+}
+fn get_priority_window_body(_: &mut NotifyFixture) -> Vec<u8> {
+    body(WINDOW.0)
+}
+fn get_priority_counter_body(_: &mut NotifyFixture) -> Vec<u8> {
+    body(COUNTER.0)
+}
+fn setup_operand(f: &mut NotifyFixture, kind: u16) {
+    match kind {
+        1 => create_notify_window(f, ClientId(VICTIM), WINDOW, 8, 8),
+        2 => {
+            pixmap(f, VICTIM, PIXMAP);
+            f.state.close_down_modes.insert(VICTIM, 1);
+            process_disconnect(&mut f.state, &mut f.backend, ClientId(VICTIM));
+        }
+        3 => {
+            f.dispatch(ClientId(VICTIM), 1, 142, 2, &words(&[COUNTER.0, 0, 0]));
+        }
+        _ => {}
+    }
+}
+fn arbitrary_operand_row(
+    name: &'static str,
+    opcodes: crate::access::RequestOpcodes,
+    request_body: BodyBuilder,
+    setup: u16,
+    target: u16,
+    mode: Mode,
+) -> DeviceRow {
+    let mut row = ad::row(
+        name,
+        setup_operand,
+        opcodes,
+        request_body,
+        setup,
+        mode,
+        no_action,
+    );
+    row.expected_calls = if target == u16::MAX {
+        Vec::new()
+    } else {
+        vec![(ClientId(REQUESTER), target, mode, Some(opcodes))]
+    };
+    row.denial.hook = Hook::Client;
+    row.denial.device_mode = (target != u16::MAX).then_some((target, mode));
+    row.denial.error = BAD_ACCESS;
+    row.expected_denial = (target != u16::MAX).then_some(arbitrary_operand_denial);
+    row
+}
+fn owner_row(
+    name: &'static str,
+    opcodes: crate::access::RequestOpcodes,
+    body: BodyBuilder,
+    setup: u16,
+    mode: Mode,
+) -> DeviceRow {
+    arbitrary_operand_row(name, opcodes, body, setup, VICTIM as u16, mode)
+}
+fn no_client_row(
+    name: &'static str,
+    opcodes: crate::access::RequestOpcodes,
+    body: BodyBuilder,
+) -> DeviceRow {
+    arbitrary_operand_row(name, opcodes, body, 0, u16::MAX, Mode::GET_ATTR)
+}
+fn req(major: u8, minor: u8) -> crate::access::RequestOpcodes {
+    crate::access::RequestOpcodes { major, minor }
+}
+
+fn arbitrary_operand_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let opcodes = row.expected_calls[0].3.unwrap();
+    let resource_mode = if opcodes.major == crate::nested::XI2_MAJOR_OPCODE && opcodes.minor == 44 {
+        Mode::MANAGE
+    } else {
+        Mode::GET_ATTR
+    };
+    let trace: Vec<_> = runs[1]
+        .calls
+        .iter()
+        .filter(|call| matches!(call.hook, Hook::Resource | Hook::Client))
+        .map(|call| {
+            (
+                call.hook,
+                call.mode,
+                call.target_owner.or(call.owner),
+                call.request,
+            )
+        })
+        .collect();
+    assert_eq!(
+        trace,
+        vec![
+            (
+                Hook::Resource,
+                Some(resource_mode),
+                Some(ClientId(VICTIM)),
+                Some(opcodes),
+            ),
+            (
+                Hook::Client,
+                Some(row.expected_calls[0].2),
+                Some(ClientId(VICTIM)),
+                Some(opcodes),
+            ),
+        ]
+    );
+    ad::expected_device_denial(row, runs)
+}
+
+#[test]
+fn arbitrary_client_operands_use_owner_and_mode() {
+    // Mutations: ask about the requester, swap SET_ATTR and GET_ATTR, use only core resources,
+    // skip retained owners, or check the client before its resource.
+    let xi = crate::nested::XI2_MAJOR_OPCODE;
+    let sync_major = crate::nested::SYNC_MAJOR_OPCODE;
+    use yserver_protocol::x11::sync;
+    ad::device_rows(&[
+        owner_row(
+            "XISet zombie pixmap",
+            req(xi, 44),
+            zombie_set_pointer_body,
+            2,
+            Mode::MANAGE,
+        ),
+        owner_row("XIGet window", req(xi, 45), window_body, 1, Mode::GET_ATTR),
+        owner_row(
+            "SYNC SetPriority window",
+            req(sync_major, sync::SET_PRIORITY),
+            set_priority_window_body,
+            1,
+            Mode::SET_ATTR,
+        ),
+        owner_row(
+            "SYNC GetPriority window",
+            req(sync_major, sync::GET_PRIORITY),
+            get_priority_window_body,
+            1,
+            Mode::GET_ATTR,
+        ),
+        owner_row(
+            "SYNC GetPriority counter",
+            req(sync_major, sync::GET_PRIORITY),
+            get_priority_counter_body,
+            3,
+            Mode::GET_ATTR,
+        ),
+    ]);
+}
+
+#[test]
+fn arbitrary_client_operands_skip_absent_unresolved_and_server_owned_ids() {
+    // Mutation: ask the client hook about None, an unresolved resource, or a SERVER_OWNER resource.
+    use yserver_protocol::x11::sync;
+    let xi = crate::nested::XI2_MAJOR_OPCODE;
+    let sync_major = crate::nested::SYNC_MAJOR_OPCODE;
+    ad::device_rows(&[
+        no_client_row("XISet None", req(xi, 44), none_operands_body),
+        no_client_row("XIGet None", req(xi, 45), temporary_body),
+        no_client_row(
+            "SYNC Set None",
+            req(sync_major, sync::SET_PRIORITY),
+            none_operands_body,
+        ),
+        no_client_row(
+            "SYNC Get None",
+            req(sync_major, sync::GET_PRIORITY),
+            temporary_body,
+        ),
+        no_client_row("unresolved", req(xi, 45), unresolved_body),
+        no_client_row("root-window", req(xi, 45), root_body),
+    ]);
 }
 fn empty_body(_: &mut NotifyFixture) -> Vec<u8> {
     Vec::new()

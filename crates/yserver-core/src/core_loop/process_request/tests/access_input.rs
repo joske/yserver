@@ -793,6 +793,14 @@ fn input_operands_deny_each_site_without_state_or_backend_effects() {
                 case.minor,
                 &case.body,
             );
+            // Mutation: continue from a denied resource lookup into the client hook.
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.hook != ExtensionHook::Client)
+            );
             assert_policy_error(&bytes, case.major, case.minor, error, case.label);
             assert_eq!(input_state_snapshot(&state), before, "{}", case.label);
             assert_eq!(

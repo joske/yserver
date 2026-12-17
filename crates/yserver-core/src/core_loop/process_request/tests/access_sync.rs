@@ -429,6 +429,14 @@ fn sync_counter_and_priority_denials_match_the_site_table() {
 
         let bytes = sync_access_request(&mut fixture, row.minor, &row.body);
 
+        // Mutation: continue from a denied resource lookup into the client hook.
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.hook != ExtensionHook::Client)
+        );
         assert_policy_error(&bytes, row.minor);
         assert_eq!(
             fixture.state.sync_counters, counters_before,
