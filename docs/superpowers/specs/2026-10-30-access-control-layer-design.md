@@ -911,12 +911,22 @@ yserver's handlers in the plan, with these rules:
   a yserver rule. `XkbUseCoreKbd` (`0x0100`), yserver's reported XKB id 1 and
   concrete keyboard ids (slaves included) also map to master keyboard 3,
   because yserver has one XKB description; XKB id 1 is distinct from XI's
-  selector 1. In the shared path the selector read is bounded and only occurs
-  with a policy; a body shorter than two bytes (possible on minors 22, 23 and
-  25) defaults to keyboard 3. Nested mode asks about the same resolved device
+  selector 1. In the shared path the selector read is bounded; the device
+  access check only occurs with a policy. A body shorter than two bytes
+  (possible on minors 22, 23 and 25) defaults to keyboard 3. Nested mode asks about the same resolved device
   before its first local effect or forwarding the unchanged selector to the
   host, which interprets it as its own; this proxy admission check is a
   yserver rule.
+
+  On keyboard, Bell and LED requests, `XkbUseCorePtr` resolving to pointer 2
+  (and `XkbDfltXIId` on LED minors 15/16) is checked on pointer 2, then answers
+  XKB `BadKeyboard` with `XkbErr_BadClass` and error value
+  `(0xfe << 24) | selector`, matching Xorg's selector lookup and class check
+  (`xkb/xkb.c` `CHK_*_DEVICE`; `xkb/xkbUtils.c:94-162`). The local
+  `PerClientFlags` path follows the same class error and uses Xorg's
+  `XkbErr_BadDevice`/`XkbErr_BadClass` reasons `0xff`/`0xfe`. `SelectEvents`,
+  `GetDeviceInfo` and `SetDeviceInfo` continue operating on pointer 2 without
+  this keyboard-class error.
 
   Each XKB request's length is checked first: an exact length for Xorg's
   `REQUEST_SIZE_MATCH` requests, with or without a policy, and the existing
@@ -970,7 +980,9 @@ out of the context and its admission unchanged.
 
 **Remaining server sites.** `GrabServer` asks `GRAB` (`os/connection.c:872`);
 `ListFonts`, `ListFontsWithInfo` and `GetFontPath` ask `GET_ATTR`
-(`dix/dixfonts.c:811,1064,1776`); `SetFontPath` asks `MANAGE` (`:1687`). The host sites from #321
+(`dix/dixfonts.c:811,1064,1776`); `SetFontPath` framing includes Xorg's
+surplus-bytes `BadLength` when at least four bytes remain after its strings
+(`dix/dispatch.c:3375-3392`), then asks `MANAGE` (`dix/dixfonts.c:1687`). The host sites from #321
 are unchanged. XKB `SetDebuggingFlags` and XFixes `SetClientDisconnectMode`
 have no yserver handler, so no site; yserver has no `-ac` switch, so there is
 no counterpart to Xorg's host-management bypass in `AuthorizedClient`
@@ -980,7 +992,9 @@ Every addition above, including lookups, scans, snapshots, redaction and RECORD
 registration bookkeeping, runs only when a policy is installed; with no policy
 the replies, their order and the error precedence are unchanged, and no device
 or client check reaches input activation or replay. XKB's exact-length
-`BadLength` is the exception: it applies with no policy, as a protocol fix.
+`BadLength` and the core-pointer keyboard/Bell/LED `BadKeyboard` with
+`XkbErr_BadClass` are the exceptions: they apply with no policy, as protocol
+and Xorg-parity fixes.
 
 **Client state.** The policy is told three things, in this order of a client's
 life:

@@ -26,6 +26,8 @@ const XKB_ALL_BOOLEAN_CONTROLS_MASK: u32 = 0x1fff;
 const XKB_USE_CORE_KEYBOARD: u16 = 0x0100;
 const XKB_USE_CORE_POINTER: u16 = 0x0200;
 const XKB_DEFAULT_XI_ID: u16 = 0x0400;
+const XKB_ERR_BAD_DEVICE: u32 = 0xff;
+const XKB_ERR_BAD_CLASS: u32 = 0xfe;
 
 /// Xorg 21.1.24 `CHK_*_DEVICE` modes in `xkb/xkb.c`:
 ///
@@ -84,6 +86,14 @@ fn xkb_access_device(minor: u8, selector: u16) -> u16 {
         crate::xinput::DEVICEID_MASTER_POINTER
     } else {
         crate::xinput::DEVICEID_MASTER_KEYBOARD
+    }
+}
+
+fn xkb_core_pointer_bad_class(minor: u8, selector: u16) -> bool {
+    match minor {
+        3..=14 | 17..=23 => selector == XKB_USE_CORE_POINTER,
+        15 | 16 => matches!(selector, XKB_USE_CORE_POINTER | XKB_DEFAULT_XI_ID),
+        _ => false,
     }
 }
 
@@ -174,24 +184,37 @@ pub(super) fn handle_xkb_request(
             header.opcode,
         );
     }
+    // Minors 22, 23 and 25 can have an empty body; a missing selector
+    // follows yserver's keyboard-3 default without reading past it.
+    let selector = body
+        .get(..2)
+        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(XKB_USE_CORE_KEYBOARD);
     if state.policies_installed()
         && let Some(mode) = xkb_device_access_mode(minor)
-    {
-        // Minors 22, 23 and 25 can have an empty body; a missing selector
-        // follows yserver's keyboard-3 default without reading past it.
-        let selector = body
-            .get(..2)
-            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-            .map(u16::from_le_bytes)
-            .unwrap_or(XKB_USE_CORE_KEYBOARD);
-        if let Some(outcome) = super::xi::check_device_access(
+        && let Some(outcome) = super::xi::check_device_access(
             state,
             (client_id, sequence, RequestOpcodes::for_request(header)),
             xkb_access_device(minor, selector),
             mode,
-        )? {
-            return Ok(outcome);
-        }
+        )?
+    {
+        return Ok(outcome);
+    }
+    if xkb_core_pointer_bad_class(minor, selector) {
+        let error_code = backend
+            .xkb_info()
+            .map_or(0, |(_, _, first_error)| first_error);
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            error_code,
+            crate::core_loop::xkb_select::err_code2(XKB_ERR_BAD_CLASS, u32::from(selector)),
+            u16::from(minor),
+            header.opcode,
+        );
     }
     if minor == 3
         && body.len() >= 24
@@ -545,24 +568,30 @@ fn handle_per_client_flags(
         XKB_USE_CORE_KEYBOARD | XKB_DEFAULT_XI_ID => {
             (crate::xinput::DEVICEID_MASTER_KEYBOARD, None)
         }
-        XKB_USE_CORE_POINTER => (crate::xinput::DEVICEID_MASTER_POINTER, Some(2)),
+        XKB_USE_CORE_POINTER => (
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            Some(XKB_ERR_BAD_CLASS),
+        ),
         id if id == u16::from(crate::core_loop::xkb_layout::XKB_DEVICE_ID) => {
             (crate::xinput::DEVICEID_MASTER_KEYBOARD, None)
         }
         id => match state.xi_devices.device(id) {
-            None => (crate::xinput::DEVICEID_MASTER_KEYBOARD, Some(1)), // XkbErr_BadDevice
+            None => (
+                crate::xinput::DEVICEID_MASTER_KEYBOARD,
+                Some(XKB_ERR_BAD_DEVICE),
+            ),
             Some(_)
                 if !crate::core_loop::process_request::xi1_device_has_keys(
                     &state.xi_devices,
                     id,
                 ) =>
             {
-                (id, Some(2)) // XkbErr_BadClass
+                (id, Some(XKB_ERR_BAD_CLASS)) // XkbErr_BadClass
             }
             Some(_) => (crate::xinput::DEVICEID_MASTER_KEYBOARD, None),
         },
     };
-    if device_error_reason != Some(1)
+    if device_error_reason != Some(XKB_ERR_BAD_DEVICE)
         && state.policies_installed()
         && let Some(mode) = xkb_device_access_mode(X_KB_PER_CLIENT_FLAGS)
         && let Some(outcome) = super::xi::check_device_access(

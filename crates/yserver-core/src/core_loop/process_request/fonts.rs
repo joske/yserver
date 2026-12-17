@@ -123,6 +123,16 @@ pub(super) fn handle_set_font_path(
         paths.push(String::from_utf8_lossy(bytes).into_owned());
         off = end;
     }
+    if body.len() - off >= 4 {
+        return emit_x11_error(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_LENGTH,
+            0,
+            header.opcode,
+        );
+    }
     debug!(
         "client {} #{} SetFontPath {:?}",
         client_id.0, sequence.0, paths

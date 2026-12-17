@@ -84,6 +84,11 @@ fn list_fonts_body(_: &mut NotifyFixture) -> Vec<u8> {
 fn set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
     vec![1, 0, 0, 0, 1, b'a', 0, 0]
 }
+fn surplus_set_font_path_body(f: &mut NotifyFixture) -> Vec<u8> {
+    let mut body = set_font_path_body(f);
+    body.extend_from_slice(&[0; 4]);
+    body
+}
 fn malformed_set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
     // Mutation: moving the SetFontPath check before or into framing beats BadLength.
     vec![1, 0, 0, 0, 4, b'a', b'b', b'c']
@@ -389,6 +394,18 @@ fn remaining_server_requests_use_server_policy() {
     malformed.expected_wire_error = Some((x11::error::BAD_LENGTH, 0));
     malformed.expected_denial = Some(malformed_set_font_path_denial);
 
+    let mut surplus = server_row(
+        "SetFontPath four surplus bytes",
+        51,
+        surplus_set_font_path_body,
+        AccessMode::MANAGE,
+        no_action,
+    );
+    surplus.denial.device_mode = None;
+    surplus.expected_calls.clear();
+    surplus.expected_wire_error = Some((x11::error::BAD_LENGTH, 0));
+    surplus.expected_denial = Some(malformed_set_font_path_denial); // Mutation: drop the >=4 surplus check or move it after MANAGE.
+
     ad::device_rows(&[
         server_row("GrabServer", 36, empty_body, AccessMode::GRAB, no_action),
         server_row(
@@ -427,5 +444,6 @@ fn remaining_server_requests_use_server_policy() {
             no_action,
         ),
         malformed,
+        surplus,
     ]);
 }
