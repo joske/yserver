@@ -82,9 +82,7 @@ fn setup_operand(f: &mut NotifyFixture, kind: u16) {
     match kind {
         1 => create_notify_window(f, ClientId(VICTIM), WINDOW, 8, 8),
         2 => retain(f, 1),
-        3 => {
-            f.dispatch(ClientId(VICTIM), 1, 142, 2, &words(&[COUNTER.0, 0, 0]));
-        }
+        3 => f.dispatch(ClientId(VICTIM), 1, 142, 2, &words(&[COUNTER.0, 0, 0])),
         _ => {}
     }
 }
@@ -141,41 +139,44 @@ fn req(major: u8, minor: u8) -> crate::access::RequestOpcodes {
 
 fn arbitrary_operand_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     let opcodes = row.expected_calls[0].3.unwrap();
-    let resource_mode = if opcodes.major == crate::nested::XI2_MAJOR_OPCODE && opcodes.minor == 44 {
-        Mode::MANAGE
-    } else {
-        Mode::GET_ATTR
+    let resource_mode = match (opcodes.major, opcodes.minor) {
+        (crate::nested::XI2_MAJOR_OPCODE, 44) => Mode::MANAGE,
+        _ => Mode::GET_ATTR,
+    };
+    let resource_id = match row.name {
+        "XISet zombie pixmap" => PIXMAP,
+        "SYNC GetPriority counter" => COUNTER,
+        _ => WINDOW,
     };
     let trace: Vec<_> = runs[1]
         .calls
         .iter()
         .filter(|call| matches!(call.hook, Hook::Resource | Hook::Client))
-        .map(|call| (call.hook, call.mode))
         .collect();
-    assert_eq!(
-        trace.iter().map(|(hook, _)| *hook).collect::<Vec<_>>(),
-        [Hook::Resource, Hook::Client]
-    );
-    assert_eq!(trace[0].1, Some(resource_mode));
+    assert_eq!(trace[0].hook, Hook::Resource);
+    assert_eq!(trace[1].hook, Hook::Client);
+    let resource = trace[0];
+    // Mutation: XISetClientPointer checks the root Resource while Client still checks the pixmap owner.
+    assert_eq!(resource.target.map(|target| target.id), Some(resource_id));
+    assert_eq!(resource.owner, Some(ClientId(VICTIM)));
+    assert_eq!(resource.request, Some(opcodes));
+    assert_eq!(resource.mode, Some(resource_mode));
     ad::expected_device_denial(row, runs)
 }
 
 fn root_window_resource_check(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert!(
-        runs[1]
-            .calls
-            .iter()
-            .any(|call| { call.hook == Hook::Resource && call.mode == Some(Mode::GET_ATTR) })
-    );
+    let calls = &runs[1].calls;
+    let wanted = (Hook::Resource, Some(Mode::GET_ATTR));
+    let checked = calls.iter().any(|c| (c.hook, c.mode) == wanted);
+    assert!(checked);
     runs[0].output.clone()
 }
 
 fn get_priority_zero_reply(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    let reply = &runs[0]
-        .output
-        .request_streams
+    let streams = &runs[0].output.request_streams;
+    let reply = &streams
         .iter()
-        .find(|(client, _)| *client == ClientId(REQUESTER))
+        .find(|stream| stream.0 == ClientId(REQUESTER))
         .unwrap()
         .1;
     // Mutation: change GetPriority(None)'s successful priority field from 0 to 1.
@@ -191,37 +192,40 @@ fn get_priority_zero_reply(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOut
 
 #[test]
 fn arbitrary_client_operands_use_owner_and_mode() {
-    // Mutations: force BadAccess but keep the policy value; ask about the requester, swap modes,
-    // use only core resources, skip retained owners, or check the client before its resource.
+    // Mutations: rewrite policy error/value, requester/mode/resolver, zombie owner, or check order.
     let xi = crate::nested::XI2_MAJOR_OPCODE;
     let sync_major = crate::nested::SYNC_MAJOR_OPCODE;
     use yserver_protocol::x11::sync;
+    let xi_set = req(xi, 44);
+    let xi_get = req(xi, 45);
+    let sync_set = req(sync_major, sync::SET_PRIORITY);
+    let sync_get = req(sync_major, sync::GET_PRIORITY);
     ad::device_rows(&[
         owner_row(
             "XISet zombie pixmap",
-            req(xi, 44),
+            xi_set,
             zombie_set_pointer_body,
             2,
             Mode::MANAGE,
         ),
-        owner_row("XIGet window", req(xi, 45), window_body, 1, Mode::GET_ATTR),
+        owner_row("XIGet window", xi_get, window_body, 1, Mode::GET_ATTR),
         owner_row(
             "SYNC SetPriority window",
-            req(sync_major, sync::SET_PRIORITY),
+            sync_set,
             set_priority_window_body,
             1,
             Mode::SET_ATTR,
         ),
         owner_row(
             "SYNC GetPriority window",
-            req(sync_major, sync::GET_PRIORITY),
+            sync_get,
             window_body,
             1,
             Mode::GET_ATTR,
         ),
         owner_row(
             "SYNC GetPriority counter",
-            req(sync_major, sync::GET_PRIORITY),
+            sync_get,
             get_priority_counter_body,
             3,
             Mode::GET_ATTR,
@@ -231,29 +235,24 @@ fn arbitrary_client_operands_use_owner_and_mode() {
 
 #[test]
 fn arbitrary_client_operands_skip_absent_unresolved_and_server_owned_ids() {
-    // Mutations: ask about absent/unresolved/server-owned ids, skip root Resource(GET_ATTR), or
-    // change GetPriority(None)'s reply priority from 0 to 1.
+    // Mutations: ask absent/unresolved/server ids, skip root Resource(GET_ATTR), or return priority 1.
     use yserver_protocol::x11::sync;
     let xi = crate::nested::XI2_MAJOR_OPCODE;
     let sync_major = crate::nested::SYNC_MAJOR_OPCODE;
-    let mut root = no_client_row("root-window", req(xi, 45), root_body);
+    let xi_set = req(xi, 44);
+    let xi_get = req(xi, 45);
+    let sync_set = req(sync_major, sync::SET_PRIORITY);
+    let sync_get = req(sync_major, sync::GET_PRIORITY);
+    let mut root = no_client_row("root-window", xi_get, root_body);
     root.expected_denial = Some(root_window_resource_check);
-    let mut get_priority_none = no_client_row(
-        "SYNC Get None",
-        req(sync_major, sync::GET_PRIORITY),
-        temporary_body,
-    );
+    let mut get_priority_none = no_client_row("SYNC Get None", sync_get, temporary_body);
     get_priority_none.expected_denial = Some(get_priority_zero_reply);
     ad::device_rows(&[
-        no_client_row("XISet None", req(xi, 44), xi_set_none_body),
-        no_client_row("XIGet None", req(xi, 45), temporary_body),
-        no_client_row(
-            "SYNC Set None",
-            req(sync_major, sync::SET_PRIORITY),
-            none_operands_body,
-        ),
+        no_client_row("XISet None", xi_set, xi_set_none_body),
+        no_client_row("XIGet None", xi_get, temporary_body),
+        no_client_row("SYNC Set None", sync_set, none_operands_body),
         get_priority_none,
-        no_client_row("unresolved", req(xi, 45), unresolved_body),
+        no_client_row("unresolved", xi_get, unresolved_body),
         root,
     ]);
 }
