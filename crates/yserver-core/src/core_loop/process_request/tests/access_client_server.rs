@@ -153,6 +153,7 @@ fn arbitrary_operand_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOut
         .iter()
         .filter(|call| matches!(call.hook, Hook::Resource | Hook::Client))
         .collect();
+    assert_eq!(trace.len(), 2);
     assert_eq!(trace[0].hook, Hook::Resource);
     assert_eq!(trace[1].hook, Hook::Client);
     let resource = trace[0];
