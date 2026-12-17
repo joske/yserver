@@ -90,11 +90,32 @@ fn xkb_access_device(minor: u8, selector: u16) -> u16 {
 }
 
 fn xkb_core_pointer_bad_class(minor: u8, selector: u16) -> bool {
-    match minor {
-        3..=14 | 17..=23 => selector == XKB_USE_CORE_POINTER,
-        15 | 16 => matches!(selector, XKB_USE_CORE_POINTER | XKB_DEFAULT_XI_ID),
-        _ => false,
-    }
+    matches!(minor, 3..=23)
+        && xkb_access_device(minor, selector) == crate::xinput::DEVICEID_MASTER_POINTER
+}
+
+fn emit_xkb_device_error(
+    state: &mut ServerState,
+    backend: &mut dyn Backend,
+    client_id: ClientId,
+    sequence: SequenceNumber,
+    reason: u32,
+    selector: u16,
+    minor: u16,
+    opcode: u8,
+) -> io::Result<RequestOutcome> {
+    let error_code = backend
+        .xkb_info()
+        .map_or(0, |(_, _, first_error)| first_error);
+    emit_x11_error_with_minor(
+        state,
+        client_id,
+        sequence,
+        error_code,
+        crate::core_loop::xkb_select::err_code2(reason, u32::from(selector)),
+        minor,
+        opcode,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,15 +224,13 @@ pub(super) fn handle_xkb_request(
         return Ok(outcome);
     }
     if xkb_core_pointer_bad_class(minor, selector) {
-        let error_code = backend
-            .xkb_info()
-            .map_or(0, |(_, _, first_error)| first_error);
-        return emit_x11_error_with_minor(
+        return emit_xkb_device_error(
             state,
+            backend,
             client_id,
             sequence,
-            error_code,
-            crate::core_loop::xkb_select::err_code2(XKB_ERR_BAD_CLASS, u32::from(selector)),
+            XKB_ERR_BAD_CLASS,
+            selector,
             u16::from(minor),
             header.opcode,
         );
@@ -604,15 +623,13 @@ fn handle_per_client_flags(
         return Ok(outcome);
     }
     if let Some(reason) = device_error_reason {
-        let error_base = backend
-            .xkb_info()
-            .map_or(0, |(_, _, first_error)| first_error);
-        return emit_x11_error_with_minor(
+        return emit_xkb_device_error(
             state,
+            backend,
             client_id,
             sequence,
-            error_base,
-            crate::core_loop::xkb_select::err_code2(reason, u32::from(device_spec)),
+            reason,
+            device_spec,
             u16::from(X_KB_PER_CLIENT_FLAGS),
             header.opcode,
         );

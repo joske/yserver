@@ -143,24 +143,47 @@ fn bell_order(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     access_device::expected_device_denial(r, runs)
 }
 
-fn core_pointer_selector_has_no_class_error(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert!(
-        runs[..2].iter().all(|run| {
-            let bytes = &run.output.request_streams[0].1;
-            bytes.len() < 8
-                || bytes[1] != XKB_ERROR
-                || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) != 0xfe00_0200
-        }),
-        "{}: Mutation: emit core-pointer BadClass for SelectEvents or GetDeviceInfo",
-        r.name
-    );
+fn core_pointer_any_device_succeeds(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    match r.name {
+        "SelectEvents core pointer" => {
+            for run in &runs[..2] {
+                assert!(
+                    run.output.effects.contains("state: 65535"),
+                    "Mutation: return BadAccess after the correct hook instead of applying SelectEvents"
+                );
+            }
+        }
+        "GetDeviceInfo core pointer" => {
+            for run in &runs[..2] {
+                assert!(
+                    run.output.effects.contains("XkbProxy { minor: 24 }"),
+                    "Mutation: return BadAccess after the correct hook instead of reaching GetDeviceInfo backend"
+                );
+            }
+        }
+        _ => unreachable!("only the two any-device core-pointer rows use this callback"),
+    }
     access_device::expected_device_denial(r, runs)
 }
 
 fn core_pointer_write_never_reaches_keyboard(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
     assert!(
-        !runs[0].output.effects.contains("XkbProxy { minor: 5 }"),
-        "Mutation: LatchLockState on pointer 2 reaches keyboard 3 after its access check"
+        runs[0].output.effects == runs[0].before_effects,
+        "Mutation: move the BadKeyboard class error below LatchLockState group and modifier writes"
+    );
+    access_device::expected_device_denial(r, runs)
+}
+
+fn core_pointer_bad_keyboard_frame(r: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
+    let mut expected = [0; 32];
+    expected[1] = XKB_ERROR;
+    expected[2..4].copy_from_slice(&11_u16.to_le_bytes());
+    expected[4..8].copy_from_slice(&0xfe00_0200_u32.to_le_bytes());
+    expected[8..10].copy_from_slice(&4_u16.to_le_bytes());
+    expected[10] = XKB;
+    assert_eq!(
+        runs[0].output.request_streams[0].1, expected,
+        "Mutation: hard-code minor 0 in the shared BadKeyboard error frame"
     );
     access_device::expected_device_denial(r, runs)
 }
@@ -195,11 +218,11 @@ fn xkb_device_access_modes_and_precedence() {
         xrow!("GetKbdByName load", 23, kbd_load, 3, M::GET_ATTR | M::MANAGE, init_kbd),
         xrow!("GetDeviceInfo", 24, device_info_default_xi, 3, M::GET_ATTR, init),
         xrow!("SetDeviceInfo", 25, set_device_info_pointer, 2, M::MANAGE, init),
-        { let mut r = xrow!("SelectEvents core pointer", 1, select_pointer, 2, M::USE, init); r.expected_denial = Some(core_pointer_selector_has_no_class_error); r },
-        { let mut r = xrow!("GetState core pointer", 4, state_pointer, 2, M::GET_ATTR, init); r.expected_wire_error = Some((XKB_ERROR, 0xfe00_0200)); r }, // Mutation: only emit BadClass when a policy is installed.
-        { let mut r = xrow!("LatchLockState core pointer", 5, latch_pointer, 2, M::SET_ATTR, init); r.expected_wire_error = Some((XKB_ERROR, 0xfe00_0200)); r.expected_denial = Some(core_pointer_write_never_reaches_keyboard); r }, // Mutation: after checking pointer 2, fall through and change keyboard 3.
+        { let mut r = xrow!("SelectEvents core pointer", 1, select_pointer, 2, M::USE, init); r.expected_denial = Some(core_pointer_any_device_succeeds); r },
+        { let mut r = xrow!("GetState core pointer", 4, state_pointer, 2, M::GET_ATTR, init); r.expected_wire_error = Some((XKB_ERROR, 0xfe00_0200)); r.expected_denial = Some(core_pointer_bad_keyboard_frame); r }, // Mutation: only emit BadClass when a policy is installed.
+        { let mut r = xrow!("LatchLockState core pointer", 5, latch_pointer, 2, M::SET_ATTR, init); r.expected_wire_error = Some((XKB_ERROR, 0xfe00_0200)); r.expected_denial = Some(core_pointer_write_never_reaches_keyboard); r }, // Mutation: move BadKeyboard below both group and modifier writes.
         xrow!("GetState default XI id", 4, state_default_xi, 3, M::GET_ATTR, init),
-        { let mut r = xrow!("GetDeviceInfo core pointer", 24, device_info_pointer, 2, M::GET_ATTR, init); r.expected_denial = Some(core_pointer_selector_has_no_class_error); r },
+        { let mut r = xrow!("GetDeviceInfo core pointer", 24, device_info_pointer, 2, M::GET_ATTR, init); r.expected_denial = Some(core_pointer_any_device_succeeds); r },
         // Mutation: use GetState's wire selector instead of keyboard 3.
         xrow!("GetState XKB id", 4, state_id1, 3, M::GET_ATTR, init),
         xrow!("GetState slave keyboard", 4, state_slave, 3, M::GET_ATTR, init),

@@ -84,8 +84,9 @@ fn list_fonts_body(_: &mut NotifyFixture) -> Vec<u8> {
 fn set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
     vec![1, 0, 0, 0, 1, b'a', 0, 0]
 }
-fn surplus_set_font_path_body(f: &mut NotifyFixture) -> Vec<u8> {
-    let mut body = set_font_path_body(f);
+fn surplus_set_font_path_body(_: &mut NotifyFixture) -> Vec<u8> {
+    // Three name bytes align the STR list exactly; only the following four are surplus.
+    let mut body = vec![1, 0, 0, 0, 3, b'a', b'b', b'c'];
     body.extend_from_slice(&[0; 4]);
     body
 }
@@ -404,7 +405,7 @@ fn remaining_server_requests_use_server_policy() {
     surplus.denial.device_mode = None;
     surplus.expected_calls.clear();
     surplus.expected_wire_error = Some((x11::error::BAD_LENGTH, 0));
-    surplus.expected_denial = Some(malformed_set_font_path_denial); // Mutation: drop the >=4 surplus check or move it after MANAGE.
+    surplus.expected_denial = Some(malformed_set_font_path_denial); // Mutation: change >= 4 to > 4 or move the surplus check after MANAGE.
 
     ad::device_rows(&[
         server_row("GrabServer", 36, empty_body, AccessMode::GRAB, no_action),
