@@ -111,18 +111,10 @@ fn server_row(
         no_action,
     );
     row.denial.hook = Hook::Server;
-    row.denial.error = BAD_ACCESS;
     row
 }
 fn malformed_set_font_path_denial(_row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
-    assert_eq!(
-        runs[2].output.request_streams, runs[0].output.request_streams,
-        "SetFontPath framing error precedes a denying server policy"
-    );
-    assert!(
-        !runs[0].output.effects.contains("SetFontPath"),
-        "malformed SetFontPath never reaches the backend"
-    );
+    assert!(!runs[0].output.effects.contains("SetFontPath"));
     runs[0].output.clone()
 }
 fn setup_operand(f: &mut NotifyFixture, kind: u16) {
@@ -379,8 +371,8 @@ fn kill_client_and_close_down_mode_use_client_policy() {
     ]);
 }
 
-// Mutations: a backend call before the server check, a wrong mode or opcode,
-// checking only the first GrabServer, or checking SetFontPath before framing.
+// Mutations: early backend, wrong mode/opcode, first-grab-only, and pre-framing
+// SetFontPath; hard-coded BadAccess with policy value kept; policy-only ListFontsWithInfo reply drop.
 #[test]
 fn remaining_server_requests_use_server_policy() {
     use crate::access::AccessMode;

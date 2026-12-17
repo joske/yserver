@@ -23,7 +23,7 @@ use std::{
     sync::Mutex,
 };
 
-use yserver_protocol::x11::{ClipRectangles, FontMetrics, ResourceId, glx, xfixes};
+use yserver_protocol::x11::{self, ClipRectangles, FontMetrics, ResourceId, glx, xfixes};
 
 use crate::{
     backend::{
@@ -3196,7 +3196,13 @@ impl Backend for RecordingBackend {
             max_names,
             pattern: pattern.to_owned(),
         });
-        Ok(Vec::new())
+        let mut terminator = Vec::new();
+        x11::write_list_fonts_with_info_terminator(
+            &mut terminator,
+            x11::ClientByteOrder::LittleEndian,
+            x11::SequenceNumber(0),
+        )?;
+        Ok(vec![terminator])
     }
 
     fn get_atom_name(
