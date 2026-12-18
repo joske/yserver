@@ -236,7 +236,6 @@ pub(super) fn handle_xkb_request(
         );
     }
     if minor == 3
-        && body.len() >= 24
         && let Err((code, value)) = crate::core_loop::process_request::validate_resource_if_present(
             state,
             client_id,

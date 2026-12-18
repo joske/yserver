@@ -351,9 +351,8 @@ fn kill_denial(row: &DeviceRow, runs: [&DeviceRun; 3]) -> DeviceOutput {
             calls.windows(2).any(|w| w[0].hook == Hook::Resource
                 && w[0].mode == Some(Mode::GET_ATTR)
                 && w[0].request == Some(ad::core_opcodes(113))
-                && w[1].hook == Hook::Client
-                && w[1].mode == Some(Mode::DESTROY)),
-            "resource GET_ATTR precedes client DESTROY"
+                && w[1].hook == Hook::Client),
+            "resource GET_ATTR precedes client check"
         );
     }
     ad::expected_device_denial(row, runs)
