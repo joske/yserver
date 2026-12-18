@@ -395,24 +395,36 @@ fn canonicalize(
     let mut i = 0;
     while i < n {
         if matches!(specs[i], x11rec::ALL_CLIENTS | x11rec::CURRENT_CLIENTS) {
-            let mut bases: Vec<u32> = state
-                .clients
-                .values()
-                .map(|c| c.resource_id_base)
-                .filter(|base| Some(*base) != exclude)
-                .collect();
-            // Xorg walks clients by index, i.e. by base.
-            bases.sort_unstable();
-            // yserver filters the sorted expansion through its client access hook.
-            if let Some((reader, request)) = reader.filter(|_| state.policies_installed()) {
-                bases.retain(|base| {
-                    let (target, _, _) = owning_client(state, *base).expect("running client base");
-                    matches!(
-                        state.check_client(reader, target, AccessMode::READ, Some(request)),
-                        Decision::Allow
-                    )
-                });
-            }
+            // Keep the no-policy path base-only: it needs no owner lookup or extra allocation.
+            let mut bases =
+                if let Some((reader, request)) = reader.filter(|_| state.policies_installed()) {
+                    let mut owners: Vec<(u32, ClientId)> = state
+                        .clients
+                        .iter()
+                        .filter(|(_, c)| Some(c.resource_id_base) != exclude)
+                        .map(|(id, c)| (c.resource_id_base, ClientId(*id)))
+                        .collect();
+                    // Xorg walks clients by index, i.e. by base.
+                    owners.sort_unstable_by_key(|(base, _)| *base);
+                    // yserver filters the sorted expansion through its client access hook.
+                    owners.retain(|(_, target)| {
+                        matches!(
+                            state.check_client(reader, *target, AccessMode::READ, Some(request)),
+                            Decision::Allow
+                        )
+                    });
+                    owners.into_iter().map(|(base, _)| base).collect()
+                } else {
+                    let mut bases: Vec<u32> = state
+                        .clients
+                        .values()
+                        .map(|c| c.resource_id_base)
+                        .filter(|base| Some(*base) != exclude)
+                        .collect();
+                    // Xorg walks clients by index, i.e. by base.
+                    bases.sort_unstable();
+                    bases
+                };
             if specs[i] == x11rec::ALL_CLIENTS {
                 bases.push(x11rec::FUTURE_CLIENTS);
             }
