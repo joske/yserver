@@ -78,7 +78,21 @@ pub(super) fn handle_x_resource_request(
             entries.sort_by_key(|(id, _, _)| *id);
             let clients: Vec<(u32, u32)> = entries
                 .iter()
-                .map(|(_, base, mask)| (*base, *mask))
+                // XLibre Xext/xres/xres.c:192 omits each denied client.
+                .filter_map(|(id, base, mask)| {
+                    match state.check_client(
+                        client_id,
+                        ClientId(*id),
+                        AccessMode::READ,
+                        Some(RequestOpcodes {
+                            major: header.opcode,
+                            minor,
+                        }),
+                    ) {
+                        Decision::Allow => Some((*base, *mask)),
+                        Decision::Deny(_) => None,
+                    }
+                })
                 .collect();
             debug!(
                 "client {} #{} X-Resource::QueryClients -> {} clients",
@@ -108,6 +122,26 @@ pub(super) fn handle_x_resource_request(
                     header.opcode,
                 );
             };
+            // XLibre Xext/xres/xres.c:242 checks after CLIENT_ID() resolves the range.
+            if let Decision::Deny(error) = state.check_client(
+                client_id,
+                target,
+                AccessMode::READ,
+                Some(RequestOpcodes {
+                    major: header.opcode,
+                    minor,
+                }),
+            ) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    error.code,
+                    error.value,
+                    u16::from(minor),
+                    header.opcode,
+                );
+            }
             let pairs = state.resources.resource_counts_by_owner(target);
             let types: Vec<(u32, u32)> = pairs
                 .iter()
@@ -137,6 +171,26 @@ pub(super) fn handle_x_resource_request(
                     header.opcode,
                 );
             };
+            // XLibre Xext/xres/xres.c:300 checks after CLIENT_ID() resolves the range.
+            if let Decision::Deny(error) = state.check_client(
+                client_id,
+                target,
+                AccessMode::READ,
+                Some(RequestOpcodes {
+                    major: header.opcode,
+                    minor,
+                }),
+            ) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    error.code,
+                    error.value,
+                    u16::from(minor),
+                    header.opcode,
+                );
+            }
             let bytes = state.resources.pixmap_bytes_by_owner(target);
             debug!(
                 "client {} #{} X-Resource::QueryClientPixmapBytes xid=0x{xid:x} -> {bytes}",
@@ -186,6 +240,18 @@ pub(super) fn handle_x_resource_request(
                 let Some(client) = state.clients.get(&id) else {
                     continue;
                 };
+                // XLibre Xext/xres/xres.c:431-442 checks once per merged client.
+                if let Decision::Deny(_) = state.check_client(
+                    client_id,
+                    ClientId(id),
+                    AccessMode::READ,
+                    Some(RequestOpcodes {
+                        major: header.opcode,
+                        minor,
+                    }),
+                ) {
+                    continue;
+                }
                 let base = client.resource_id_base;
                 // Xorg emits ClientXID first, then LocalClientPID.
                 if mask == 0 || mask & x11xres::CLIENT_XID_MASK != 0 {
