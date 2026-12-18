@@ -279,8 +279,8 @@ reference is Xorg 26.1.0; the [access-control design](superpowers/specs/2026-10-
 records the sites, modes, insertion points, denial results, and references.
 Work the server performs as `SERVER_OWNER` is not checked by request checks,
 and `SERVER_OWNER` is never a client-hook target. The receive check is the
-exception for rootless selection-bridge notifications ([design spec, line
-555](superpowers/specs/2026-10-30-access-control-layer-design.md#L555)).
+exception for rootless selection-bridge notifications (see the [design spec's
+“Who is checked” section](superpowers/specs/2026-10-30-access-control-layer-design.md#who-is-checked)).
 Deferred work, such as RECORD `FutureClients` and MIT-SCREEN-SAVER attributes,
 is checked for the client that installed it.
 
@@ -301,7 +301,7 @@ and denial outcomes; its implementation adds those checks with tests. A
 handler or event producer without access sites is a review question.
 
 The layer covers every site, but no policy is installed in production yet.
-Until SECURITY (PR 6), a client can read other clients' windows and observe
-global input. Selection notifications go through the receive check.
+Until the SECURITY extension is implemented, a client can read other clients'
+windows and observe global input. Selection notifications go through the receive check.
 Clipboard isolation is a non-goal of the layer: until selections have their
 own design, any client can read it, even after SECURITY.
