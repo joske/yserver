@@ -22,7 +22,7 @@ use yserver_protocol::x11::{
 };
 
 use crate::{
-    access::{AccessMode, EventDescription, EventSubject, RequestOpcodes, ResourceKind},
+    access::{AccessMode, Decision, EventDescription, EventSubject, RequestOpcodes, ResourceKind},
     core_loop::{
         client_io::{self, WriteOutcome},
         fanout::selected_copy_allowed,
@@ -333,6 +333,7 @@ fn check_client_specs(
     recorder: Option<ClientId>,
     client_id: ClientId,
     request: RequestOpcodes,
+    ask_client: bool,
 ) -> Result<(), Error> {
     let recorder = recorder.and_then(|r| state.clients.get(&r.0));
     for &spec in specs {
@@ -345,9 +346,9 @@ fn check_client_specs(
         if recorder.is_some_and(|r| (spec & !r.resource_id_mask) == r.resource_id_base) {
             return Err((x11::error::BAD_MATCH, 0));
         }
-        match owning_client(state, spec) {
-            Some((_, base, _)) if spec == base => {}
-            Some(_) if state.xid_occupied(spec) => {
+        let owner = match owning_client(state, spec) {
+            Some((owner, base, _)) if spec == base => owner,
+            Some((owner, _, _)) if state.xid_occupied(spec) => {
                 validate_arbitrary_resource_if_present(
                     state,
                     client_id,
@@ -355,9 +356,17 @@ fn check_client_specs(
                     AccessMode::GET_ATTR,
                     request,
                 )?;
+                owner
             }
             Some(_) => return Err((x11::error::BAD_VALUE, spec)),
             None => return Err((x11::error::BAD_MATCH, 0)),
+        };
+        // yserver's RECORD access rule asks after the specifier's existing checks.
+        if ask_client
+            && let Decision::Deny(error) =
+                state.check_client(client_id, owner, AccessMode::READ, Some(request))
+        {
+            return Err((error.code, error.value));
         }
     }
     Ok(())
@@ -366,7 +375,12 @@ fn check_client_specs(
 /// Xorg `RecordCanonicalizeClientSpecifiers`: XIDs become their client's
 /// base, duplicates go, and the first All/Current expands to every running
 /// client but `exclude` (All adds FutureClients) and replaces the list.
-fn canonicalize(state: &ServerState, specs: &[u32], exclude: Option<u32>) -> Vec<u32> {
+fn canonicalize(
+    state: &ServerState,
+    specs: &[u32],
+    exclude: Option<u32>,
+    reader: Option<(ClientId, RequestOpcodes)>,
+) -> Vec<u32> {
     let mut specs: Vec<u32> = specs
         .iter()
         .map(|&spec| {
@@ -389,6 +403,16 @@ fn canonicalize(state: &ServerState, specs: &[u32], exclude: Option<u32>) -> Vec
                 .collect();
             // Xorg walks clients by index, i.e. by base.
             bases.sort_unstable();
+            // yserver filters the sorted expansion through its client access hook.
+            if let Some((reader, request)) = reader.filter(|_| state.policies_installed()) {
+                bases.retain(|base| {
+                    let (target, _, _) = owning_client(state, *base).expect("running client base");
+                    matches!(
+                        state.check_client(reader, target, AccessMode::READ, Some(request)),
+                        Decision::Allow
+                    )
+                });
+            }
             if specs[i] == x11rec::ALL_CLIENTS {
                 bases.push(x11rec::FUTURE_CLIENTS);
             }
@@ -441,7 +465,7 @@ fn check_register(
     let specs: Vec<u32> = (0..n_clients)
         .map(|i| x11rec::read_list_u32(byte_order, body, x11rec::REGISTER_FIXED_BODY, i))
         .collect();
-    check_client_specs(state, &specs, recorder, client_id, request)?;
+    check_client_specs(state, &specs, recorder, client_id, request, true)?;
     let ranges_at = x11rec::REGISTER_FIXED_BODY + 4 * n_clients;
     let ranges: Vec<Range> = (0..n_ranges)
         .map(|i| Range::parse(byte_order, &body[ranges_at + x11rec::RANGE_SIZE * i..]))
@@ -518,6 +542,8 @@ fn register_clients(
     element_header: u8,
     specs: &[u32],
     ranges: &[Range],
+    actor: ClientId,
+    request: RequestOpcodes,
 ) {
     let exclude = state.record.contexts[&context]
         .recorder
@@ -525,7 +551,7 @@ fn register_clients(
     let canon = if specs.is_empty() {
         Vec::new()
     } else {
-        canonicalize(state, specs, exclude)
+        canonicalize(state, specs, exclude, Some((actor, request)))
     };
     let ctx = state
         .record
@@ -729,7 +755,15 @@ pub(crate) fn handle_record_request(
                     },
                 );
             }
-            register_clients(state, head.context, head.element_header, &specs, &ranges);
+            register_clients(
+                state,
+                head.context,
+                head.element_header,
+                &specs,
+                &ranges,
+                client_id,
+                request,
+            );
             log::debug!(
                 "client {} #{} RECORD {} context 0x{:x} clients={specs:x?} ranges={}",
                 client_id.0,
@@ -768,10 +802,10 @@ pub(crate) fn handle_record_request(
             let specs: Vec<u32> = (0..n_clients as usize)
                 .map(|i| x11rec::read_list_u32(byte_order, body, x11rec::UNREGISTER_FIXED_BODY, i))
                 .collect();
-            if let Err(err) = check_client_specs(state, &specs, None, client_id, request) {
+            if let Err(err) = check_client_specs(state, &specs, None, client_id, request, false) {
                 return error(state, err);
             }
-            let canon = canonicalize(state, &specs, None);
+            let canon = canonicalize(state, &specs, None, None);
             let ctx = state
                 .record
                 .contexts
