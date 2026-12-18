@@ -5,16 +5,17 @@ use super::{
     extensions::{ExtensionHook, RecordedExtensionCheck},
 };
 use crate::{
-    access::{AccessMode, Decision, DenyError, RequestOpcodes},
+    access::{AccessMode, Decision, DenyError},
     nested::X_RESOURCE_MAJOR_OPCODE as MAJOR,
 };
 use std::sync::{Arc, Mutex};
 use yserver_protocol::x11::{self, ClientId, ResourceId, x_resource as xres};
 
-const ONE: ClientId = ClientId(1);
-const TWO: ClientId = ClientId(2);
-const THREE: ClientId = ClientId(3);
+type Calls = Arc<Mutex<Vec<RecordedExtensionCheck>>>;
+
 const BASES: [u32; 3] = [0x0100_0000, 0x0200_0000, 0x0300_0000];
+const XID: u32 = xres::CLIENT_XID_MASK;
+const PID: u32 = xres::LOCAL_CLIENT_PID_MASK;
 const DENY: DenyError = DenyError {
     code: x11::error::BAD_ACCESS,
     value: 0x00de_ad03,
@@ -22,170 +23,128 @@ const DENY: DenyError = DenyError {
 
 fn fixture() -> NotifyFixture {
     let mut f = NotifyFixture::new();
-    for (id, base) in [(ONE, BASES[0]), (TWO, BASES[1]), (THREE, BASES[2])] {
-        let c = f.state.clients.get_mut(&id.0).unwrap();
-        c.resource_id_base = base;
-        c.resource_id_mask = 0x00ff_ffff;
+    for (id, base) in (1..=3).zip(BASES) {
+        let c = f.state.clients.get_mut(&id).unwrap();
+        (c.resource_id_base, c.resource_id_mask) = (base, 0x00ff_ffff);
     }
     f
 }
 
 fn query(f: &mut NotifyFixture, seq: u16, minor: u8, body: &[u8]) -> Vec<u8> {
-    f.dispatch(ONE, seq, MAJOR, minor, body);
-    f.drain(ONE)
+    f.dispatch(ClientId(1), seq, MAJOR, minor, body);
+    f.drain(ClientId(1))
 }
 
-fn policy(
-    f: &mut NotifyFixture,
-    deny: Option<ClientId>,
-) -> Arc<Mutex<Vec<RecordedExtensionCheck>>> {
+fn query_words(f: &mut NotifyFixture, seq: u16, minor: u8, body: &[u32]) -> Vec<u8> {
+    query(f, seq, minor, &words(body))
+}
+
+fn policy(f: &mut NotifyFixture, deny: Option<ClientId>) -> Calls {
     f.install_policy(move |_, call| {
-        if call.hook == ExtensionHook::Client && deny.is_none_or(|id| call.owner == Some(id)) {
-            Decision::Deny(DENY)
-        } else {
-            Decision::Allow
-        }
+        (call.hook == ExtensionHook::Client && deny.is_none_or(|id| call.owner == Some(id)))
+            .then_some(DENY)
+            .map_or(Decision::Allow, Decision::Deny)
     })
 }
 
-fn client_checks(calls: &[RecordedExtensionCheck], want: &[(u32, u32, u8)]) {
-    let actual: Vec<_> = calls
-        .iter()
-        .filter(|c| c.hook == ExtensionHook::Client)
-        .map(|c| {
-            (
-                c.client.0,
-                c.owner.expect("Client target").0,
-                c.mode,
-                c.request,
-            )
-        })
-        .collect();
-    let expected: Vec<_> = want
-        .iter()
-        .map(|&(actor, target, minor)| {
-            (
-                actor,
-                target,
-                Some(AccessMode::READ),
-                Some(RequestOpcodes {
-                    major: MAJOR,
-                    minor,
-                }),
-            )
-        })
-        .collect();
-    assert_eq!(actual, expected);
+fn client_checks(calls: &[RecordedExtensionCheck], minor: u8, targets: &[u32]) {
+    let clients = calls.iter().filter(|c| c.hook == ExtensionHook::Client);
+    assert_eq!(clients.clone().count(), targets.len());
+    for (&target, call) in targets.iter().zip(clients) {
+        assert_eq!(call.client, ClientId(1));
+        assert_eq!(call.owner, Some(ClientId(target)));
+        assert_eq!(call.mode, Some(AccessMode::READ));
+        assert_eq!(
+            call.request.map(|r| (r.major, r.minor)),
+            Some((MAJOR, minor))
+        );
+    }
 }
 
 fn seed_gc(f: &mut NotifyFixture) {
     f.state
         .resources
-        .seed_gc_for_test(TWO, ResourceId(BASES[1] + 1));
+        .seed_gc_for_test(ClientId(2), ResourceId(BASES[1] + 1));
 }
 
 #[test]
 fn query_clients_filters_denied_client() {
     // Mutations: abort the list, target the requester, or pass the wrong mode/request.
-    let mut none = fixture();
-    let baseline = query(&mut none, 1, xres::QUERY_CLIENTS, &[]);
     let mut allow = fixture();
+    let baseline = query(&mut allow, 1, xres::QUERY_CLIENTS, &[]);
     allow.install_policy(|_, _| Decision::Allow);
     assert_eq!(query(&mut allow, 1, xres::QUERY_CLIENTS, &[]), baseline);
     let mut f = fixture();
-    let calls = policy(&mut f, Some(TWO));
+    let calls = policy(&mut f, Some(ClientId(2)));
     let reply = query(&mut f, 1, xres::QUERY_CLIENTS, &[]);
     assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 2);
     assert_eq!(&reply[32..36], &BASES[0].to_le_bytes());
     assert_eq!(&reply[40..44], &BASES[2].to_le_bytes());
-    client_checks(&calls.lock().unwrap(), &[(1, 1, 1), (1, 2, 1), (1, 3, 1)]);
+    client_checks(&calls.lock().unwrap(), 1, &[1, 2, 3]);
 }
 
 #[test]
 fn singleton_queries_check_resolved_client_ranges() {
     // Mutations: check before lookup, after resource counting, skip the error, or use occupancy.
-    for minor in [
-        xres::QUERY_CLIENT_RESOURCES,
-        xres::QUERY_CLIENT_PIXMAP_BYTES,
-    ] {
+    for minor in xres::QUERY_CLIENT_RESOURCES..=xres::QUERY_CLIENT_PIXMAP_BYTES {
         let mut none = fixture();
         seed_gc(&mut none);
         let base = query(&mut none, 1, minor, &words(&[BASES[1]]));
         let unused = query(&mut none, 2, minor, &words(&[BASES[1] + 5]));
         let invalid = query(&mut none, 3, minor, &words(&[0x0400_0000]));
-        let mut allow = fixture();
-        seed_gc(&mut allow);
-        let calls = allow.install_policy(|_, _| Decision::Allow);
-        assert_eq!(query(&mut allow, 1, minor, &words(&[BASES[1]])), base);
-        assert_eq!(query(&mut allow, 2, minor, &words(&[BASES[1] + 5])), unused);
-        assert_eq!(query(&mut allow, 3, minor, &words(&[0x0400_0000])), invalid);
-        assert_eq!(invalid[1], x11::error::BAD_VALUE);
+        let calls = none.install_policy(|_, _| Decision::Allow);
+        assert_eq!(query(&mut none, 1, minor, &words(&[BASES[1]])), base);
+        assert_eq!(query(&mut none, 2, minor, &words(&[BASES[1] + 5])), unused);
+        assert_eq!(query(&mut none, 3, minor, &words(&[0x0400_0000])), invalid);
         assert_eq!(
-            u32::from_le_bytes(invalid[4..8].try_into().unwrap()),
-            0x0400_0000
+            (
+                invalid[1],
+                u32::from_le_bytes(invalid[4..8].try_into().unwrap())
+            ),
+            (x11::error::BAD_VALUE, 0x0400_0000)
         );
-        client_checks(&calls.lock().unwrap(), &[(1, 2, minor), (1, 2, minor)]);
+        client_checks(&calls.lock().unwrap(), minor, &[2, 2]);
         let mut denied = fixture();
         seed_gc(&mut denied);
-        assert!(denied.state.atoms.id_for("GC").is_none());
-        let calls = policy(&mut denied, Some(TWO));
+        let calls = policy(&mut denied, Some(ClientId(2)));
         let bytes = query(&mut denied, 1, minor, &words(&[BASES[1]]));
         assert_policy_error(&bytes, MAJOR, minor, DENY, "X-Resource singleton");
-        client_checks(&calls.lock().unwrap(), &[(1, 2, minor)]);
-        if minor == xres::QUERY_CLIENT_RESOURCES {
-            assert!(denied.state.atoms.id_for("GC").is_none());
-        }
+        client_checks(&calls.lock().unwrap(), minor, &[2]);
+        assert!(minor != xres::QUERY_CLIENT_RESOURCES || denied.state.atoms.id_for("GC").is_none());
     }
 }
 
 #[test]
 fn query_client_ids_filters_merged_client_once() {
     // Mutations: keep the denied client, check per specifier, or drop other merged masks.
-    let specs = words(&[
-        3,
-        BASES[1],
-        xres::CLIENT_XID_MASK,
-        BASES[2],
-        xres::CLIENT_XID_MASK,
-        0,
-        xres::LOCAL_CLIENT_PID_MASK,
-    ]);
-    let mut none = fixture();
-    let baseline = query(&mut none, 1, xres::QUERY_CLIENT_IDS, &specs);
-    let mut allow = fixture();
-    allow.install_policy(|_, _| Decision::Allow);
-    assert_eq!(
-        query(&mut allow, 1, xres::QUERY_CLIENT_IDS, &specs),
-        baseline
-    );
+    let specs = words(&[3, BASES[1], XID, BASES[2], XID, 0, PID]);
     let mut f = fixture();
-    let calls = policy(&mut f, Some(TWO));
+    let baseline = query(&mut f, 1, xres::QUERY_CLIENT_IDS, &specs);
+    let calls = policy(&mut f, Some(ClientId(2)));
     let reply = query(&mut f, 1, xres::QUERY_CLIENT_IDS, &specs);
-    let mut expected = baseline[..48].to_vec();
-    expected.extend_from_slice(&baseline[76..]);
-    expected[4..8].copy_from_slice(&11u32.to_le_bytes());
-    expected[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let mut expected = [&baseline[..48], &baseline[76..]].concat();
+    expected[4..12].copy_from_slice(&[11, 0, 0, 0, 3, 0, 0, 0]);
     assert_eq!(reply, expected);
-    let only_two = words(&[1, BASES[1], xres::CLIENT_XID_MASK]);
-    let empty = query(&mut f, 2, xres::QUERY_CLIENT_IDS, &only_two);
-    assert_eq!(empty.len(), 32);
-    assert_eq!(empty[0], 1);
-    assert_eq!(u32::from_le_bytes(empty[8..12].try_into().unwrap()), 0);
-    client_checks(
-        &calls.lock().unwrap(),
-        &[(1, 1, 4), (1, 2, 4), (1, 3, 4), (1, 2, 4)],
-    );
+    let empty = query_words(&mut f, 2, xres::QUERY_CLIENT_IDS, &[1, BASES[1], XID]);
+    assert!(empty.len() == 32 && empty[0] == 1 && empty[8..12] == [0; 4]);
+    client_checks(&calls.lock().unwrap(), 4, &[1, 2, 3, 2]);
 }
 
 #[test]
 fn query_version_and_resource_bytes_skip_client_checks() {
     // Mutation: add a blanket Client check at the top of the handler.
     let mut none = fixture();
-    let version = query(&mut none, 1, xres::QUERY_VERSION, &[]);
-    let sizes = query(&mut none, 2, xres::QUERY_RESOURCE_BYTES, &[]);
-    let mut f = fixture();
-    let calls = policy(&mut f, None);
-    assert_eq!(query(&mut f, 1, xres::QUERY_VERSION, &[]), version);
-    assert_eq!(query(&mut f, 2, xres::QUERY_RESOURCE_BYTES, &[]), sizes);
-    client_checks(&calls.lock().unwrap(), &[]);
+    let baseline = [
+        query_words(&mut none, 1, xres::QUERY_VERSION, &[1]),
+        query_words(&mut none, 2, xres::QUERY_RESOURCE_BYTES, &[BASES[1], 0]),
+    ];
+    let calls = policy(&mut none, None);
+    assert_eq!(
+        [
+            query_words(&mut none, 1, xres::QUERY_VERSION, &[1]),
+            query_words(&mut none, 2, xres::QUERY_RESOURCE_BYTES, &[BASES[1], 0]),
+        ],
+        baseline
+    );
+    client_checks(&calls.lock().unwrap(), 0, &[]);
 }

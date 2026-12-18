@@ -54,6 +54,24 @@ pub(super) fn handle_x_resource_request(
         .get(&client_id.0)
         .map_or(ClientByteOrder::LittleEndian, |c| c.byte_order);
     let minor = header.data;
+    let access_request = Some(RequestOpcodes::for_request(header));
+    let singleton_policy_error = |state: &mut ServerState, target| {
+        if let Decision::Deny(error) =
+            state.check_client(client_id, target, AccessMode::READ, access_request)
+        {
+            Some(emit_x11_error_with_minor(
+                state,
+                client_id,
+                sequence,
+                error.code,
+                error.value,
+                u16::from(minor),
+                header.opcode,
+            ))
+        } else {
+            None
+        }
+    };
     let reply = match minor {
         x11xres::QUERY_VERSION => {
             let (cmaj, cmin) = x11xres::parse_query_version(body).unwrap_or((0, 0));
@@ -76,24 +94,23 @@ pub(super) fn handle_x_resource_request(
                 .map(|(id, c)| (*id, c.resource_id_base, c.resource_id_mask))
                 .collect();
             entries.sort_by_key(|(id, _, _)| *id);
-            let clients: Vec<(u32, u32)> = entries
-                .iter()
-                // XLibre Xext/xres/xres.c:192 omits each denied client.
-                .filter_map(|(id, base, mask)| {
-                    match state.check_client(
-                        client_id,
-                        ClientId(*id),
-                        AccessMode::READ,
-                        Some(RequestOpcodes {
-                            major: header.opcode,
-                            minor,
-                        }),
-                    ) {
-                        Decision::Allow => Some((*base, *mask)),
-                        Decision::Deny(_) => None,
-                    }
-                })
-                .collect();
+            let mut clients = Vec::with_capacity(entries.len());
+            clients.extend(
+                entries
+                    .iter()
+                    // XLibre Xext/xres/xres.c:192 omits each denied client.
+                    .filter_map(|(id, base, mask)| {
+                        match state.check_client(
+                            client_id,
+                            ClientId(*id),
+                            AccessMode::READ,
+                            access_request,
+                        ) {
+                            Decision::Allow => Some((*base, *mask)),
+                            Decision::Deny(_) => None,
+                        }
+                    }),
+            );
             debug!(
                 "client {} #{} X-Resource::QueryClients -> {} clients",
                 client_id.0,
@@ -123,24 +140,8 @@ pub(super) fn handle_x_resource_request(
                 );
             };
             // XLibre Xext/xres/xres.c:242 checks after CLIENT_ID() resolves the range.
-            if let Decision::Deny(error) = state.check_client(
-                client_id,
-                target,
-                AccessMode::READ,
-                Some(RequestOpcodes {
-                    major: header.opcode,
-                    minor,
-                }),
-            ) {
-                return emit_x11_error_with_minor(
-                    state,
-                    client_id,
-                    sequence,
-                    error.code,
-                    error.value,
-                    u16::from(minor),
-                    header.opcode,
-                );
+            if let Some(result) = singleton_policy_error(state, target) {
+                return result;
             }
             let pairs = state.resources.resource_counts_by_owner(target);
             let types: Vec<(u32, u32)> = pairs
@@ -172,24 +173,8 @@ pub(super) fn handle_x_resource_request(
                 );
             };
             // XLibre Xext/xres/xres.c:300 checks after CLIENT_ID() resolves the range.
-            if let Decision::Deny(error) = state.check_client(
-                client_id,
-                target,
-                AccessMode::READ,
-                Some(RequestOpcodes {
-                    major: header.opcode,
-                    minor,
-                }),
-            ) {
-                return emit_x11_error_with_minor(
-                    state,
-                    client_id,
-                    sequence,
-                    error.code,
-                    error.value,
-                    u16::from(minor),
-                    header.opcode,
-                );
+            if let Some(result) = singleton_policy_error(state, target) {
+                return result;
             }
             let bytes = state.resources.pixmap_bytes_by_owner(target);
             debug!(
@@ -240,16 +225,10 @@ pub(super) fn handle_x_resource_request(
                 let Some(client) = state.clients.get(&id) else {
                     continue;
                 };
-                // XLibre Xext/xres/xres.c:431-442 checks once per merged client.
-                if let Decision::Deny(_) = state.check_client(
-                    client_id,
-                    ClientId(id),
-                    AccessMode::READ,
-                    Some(RequestOpcodes {
-                        major: header.opcode,
-                        minor,
-                    }),
-                ) {
+                // Yserver checks once per merged client; XLibre checks per specifier before deduplication.
+                if let Decision::Deny(_) =
+                    state.check_client(client_id, ClientId(id), AccessMode::READ, access_request)
+                {
                     continue;
                 }
                 let base = client.resource_id_base;
