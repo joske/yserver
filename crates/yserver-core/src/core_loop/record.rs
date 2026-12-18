@@ -82,6 +82,9 @@ struct MinorSets {
 struct Rcap {
     /// Client resource-id bases, or `FUTURE_CLIENTS`.
     clients: Vec<u32>,
+    /// Client whose canonical FutureClients registration admits later clients.
+    /// Stored with or without a policy for later admissions.
+    future_registrar: Option<ClientId>,
     /// Core and extension major request opcodes.
     requests: Set,
     request_minors: Vec<MinorSets>,
@@ -139,6 +142,7 @@ impl Rcap {
         });
         Self {
             clients,
+            future_registrar: None,
             requests: make_set(requests),
             request_minors,
             replies: make_set(replies),
@@ -240,6 +244,9 @@ impl RecordContext {
         if let Some((index, pos)) = self.find_client(spec) {
             let rcap = &mut self.rcaps[index];
             rcap.clients.swap_remove(pos);
+            if spec == x11rec::FUTURE_CLIENTS {
+                rcap.future_registrar = None;
+            }
             if rcap.clients.is_empty() {
                 self.rcaps.remove(index);
             }
@@ -574,10 +581,16 @@ fn register_clients(
     if specs.is_empty() {
         return;
     }
+    let mut future_registrar = None;
     for &spec in &canon {
         ctx.delete_client(spec);
+        if spec == x11rec::FUTURE_CLIENTS {
+            future_registrar = Some(actor);
+        }
     }
-    ctx.rcaps.insert(0, Rcap::from_ranges(canon, ranges));
+    let mut rcap = Rcap::from_ranges(canon, ranges);
+    rcap.future_registrar = future_registrar;
+    ctx.rcaps.insert(0, rcap);
 }
 
 /// Send one reply to a context's data connection. A recorder whose write
@@ -1041,11 +1054,42 @@ pub(crate) fn client_started(state: &mut ServerState, client: ClientId, setup_re
     else {
         return;
     };
+    // Snapshot before the mutable pass; no-policy admission must not allocate.
+    let admission = state.policies_installed().then(|| {
+        state
+            .record
+            .contexts
+            .values()
+            .map(|ctx| {
+                ctx.find_client(x11rec::FUTURE_CLIENTS)
+                    .and_then(|(index, _)| ctx.rcaps[index].future_registrar)
+                    .filter(|registrar| {
+                        state
+                            .clients
+                            .get(&registrar.0)
+                            .is_some_and(|registrar| !registrar.gone)
+                    })
+                    .is_some_and(|registrar| {
+                        matches!(
+                            state.check_client(registrar, client, AccessMode::READ, None),
+                            Decision::Allow
+                        )
+                    })
+            })
+            .collect::<Vec<_>>()
+    });
     let mut announce: Vec<(Recorder, u8)> = Vec::new();
-    for ctx in state.record.contexts.values_mut() {
+    // BTreeMap order keeps snapshot indices paired with these contexts.
+    for (context, ctx) in state.record.contexts.values_mut().enumerate() {
         let Some((index, _)) = ctx.find_client(x11rec::FUTURE_CLIENTS) else {
             continue;
         };
+        if admission
+            .as_ref()
+            .is_some_and(|admission| !admission[context])
+        {
+            continue;
+        }
         let rcap = &mut ctx.rcaps[index];
         rcap.clients.push(base);
         if let Some(recorder) = ctx.recorder
