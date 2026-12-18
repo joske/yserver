@@ -26,6 +26,8 @@ const XKB_ALL_BOOLEAN_CONTROLS_MASK: u32 = 0x1fff;
 const XKB_USE_CORE_KEYBOARD: u16 = 0x0100;
 const XKB_USE_CORE_POINTER: u16 = 0x0200;
 const XKB_DEFAULT_XI_ID: u16 = 0x0400;
+const XKB_ERR_BAD_DEVICE: u32 = 0xff;
+const XKB_ERR_BAD_CLASS: u32 = 0xfe;
 
 /// Xorg 21.1.24 `CHK_*_DEVICE` modes in `xkb/xkb.c`:
 ///
@@ -69,6 +71,53 @@ fn xkb_device_access_mode(minor: u8) -> Option<AccessMode> {
     })
 }
 
+/// The shared XKB path's yserver device admission rule. Xorg's
+/// `_XkbLookupAnyDevice` maps `XkbUseCorePtr` to the core pointer
+/// (`xkb/xkbUtils.c:82`), while `_XkbLookupLedDevice` maps
+/// `XkbDfltXIId` to the core pointer only for the LED requests
+/// (`:143`). Yserver maps `XkbUseCorePtr` to master pointer 2 for every
+/// minor with a device mode, maps `XkbDfltXIId` to pointer 2 only for
+/// minors 15 and 16, and maps `XkbUseCoreKbd`, XKB id 1, concrete keyboard
+/// ids and a missing short-body selector to its one shared master keyboard 3.
+pub(crate) fn xkb_access_device(minor: u8, selector: u16) -> u16 {
+    if selector == XKB_USE_CORE_POINTER
+        || (selector == XKB_DEFAULT_XI_ID && matches!(minor, 15 | 16))
+    {
+        crate::xinput::DEVICEID_MASTER_POINTER
+    } else {
+        crate::xinput::DEVICEID_MASTER_KEYBOARD
+    }
+}
+
+fn xkb_core_pointer_bad_class(minor: u8, selector: u16) -> bool {
+    matches!(minor, 3..=23)
+        && xkb_access_device(minor, selector) == crate::xinput::DEVICEID_MASTER_POINTER
+}
+
+fn emit_xkb_device_error(
+    state: &mut ServerState,
+    backend: &mut dyn Backend,
+    client_id: ClientId,
+    sequence: SequenceNumber,
+    reason: u32,
+    selector: u16,
+    minor: u16,
+    opcode: u8,
+) -> io::Result<RequestOutcome> {
+    let error_code = backend
+        .xkb_info()
+        .map_or(0, |(_, _, first_error)| first_error);
+    emit_x11_error_with_minor(
+        state,
+        client_id,
+        sequence,
+        error_code,
+        crate::core_loop::xkb_select::err_code2(reason, u32::from(selector)),
+        minor,
+        opcode,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_xkb_request(
     state: &mut ServerState,
@@ -102,20 +151,37 @@ pub(super) fn handle_xkb_request(
         "client {} #{} XkbProxy minor={}",
         client_id.0, sequence.0, minor
     );
-    // Xorg's per-request order: the request size (REQUEST_AT_LEAST_SIZE,
-    // for the handlers ported so far), then BadAccess for a client that
-    // hasn't called XkbUseExtension (every XKB request but UseExtension).
+    // Xorg 21.1.24 uses REQUEST_SIZE_MATCH for 0:177, 3:499, 4:587,
+    // 5:632, 6:699, 7:778, 8:1469, 10:2979, 12:3243, 13:3360,
+    // 15:3504, 16:3725, 17:4101, 19:5182, 21:5805 (forwarded path),
+    // and 24:6561. REQUEST_AT_LEAST_SIZE applies to 1:226, 9:2790,
+    // 11:3178, 14:3437, 18:4536 and 20:5765. The yserver minimum stays
+    // zero for 22, 23 and 25; Xorg's REQUEST_AT_LEAST_SIZE at 5945, 6021
+    // and 6976 is a gap this handler leaves as is. The local PerClientFlags
+    // path keeps its own exact check.
     let min_body = match minor {
         X_KB_SELECT_EVENTS => 12,
-        5 => 12, // LatchLockState
-        X_KB_SET_CONTROLS => 96,
         X_KB_SET_MAP => 32,
         X_KB_SET_COMPAT_MAP => 12,
         X_KB_SET_INDICATOR_MAP => 8,
         X_KB_SET_NAMES | X_KB_SET_GEOMETRY => 24,
         _ => 0,
     };
-    if body.len() < min_body {
+    let exact_body = match minor {
+        0 => Some(4),
+        3 => Some(24),
+        4 | 6 | 12 => Some(4),
+        5 => Some(12),
+        7 => Some(96),
+        8 => Some(24),
+        10 | 13 | 17 | 19 => Some(8),
+        15 => Some(12),
+        16 => Some(28),
+        21 => Some(24),
+        24 => Some(12),
+        _ => None,
+    };
+    if exact_body.is_some_and(|expected| body.len() != expected) || body.len() < min_body {
         return emit_x11_error_with_minor(
             state,
             client_id,
@@ -139,19 +205,35 @@ pub(super) fn handle_xkb_request(
             header.opcode,
         );
     }
-    // Yserver's admission rule maps every selector (including XkbUseCorePtr,
-    // XkbDfltXIId, XKB ID 1, and slave IDs) to master keyboard 3.
-    // Xorg checks Bell before looking up its window (xkb/xkb.c:504).
+    // Minors 22, 23 and 25 can have an empty body; a missing selector
+    // follows yserver's keyboard-3 default without reading past it.
+    let selector = body
+        .get(..2)
+        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(XKB_USE_CORE_KEYBOARD);
     if state.policies_installed()
         && let Some(mode) = xkb_device_access_mode(minor)
         && let Some(outcome) = super::xi::check_device_access(
             state,
             (client_id, sequence, RequestOpcodes::for_request(header)),
-            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            xkb_access_device(minor, selector),
             mode,
         )?
     {
         return Ok(outcome);
+    }
+    if xkb_core_pointer_bad_class(minor, selector) {
+        return emit_xkb_device_error(
+            state,
+            backend,
+            client_id,
+            sequence,
+            XKB_ERR_BAD_CLASS,
+            selector,
+            u16::from(minor),
+            header.opcode,
+        );
     }
     if minor == 3
         && body.len() >= 24
@@ -497,52 +579,60 @@ fn handle_per_client_flags(
     let auto_ctrls = u32_at(16);
     let auto_ctrl_values = u32_at(20);
 
-    // XKB's existing core-keyboard replies report device ID 1. Other numeric
-    // IDs resolve through the same live XI registry used by device requests,
-    // whose role comes from the device's classes. Keep the XKB sentinels as
-    // aliases; distinguish a present pointer from a missing device so the
-    // error value matches Xorg's BadClass/BadDevice lookup results.
-    let device_error_reason = match device_spec {
-        XKB_USE_CORE_KEYBOARD | XKB_DEFAULT_XI_ID => None,
-        XKB_USE_CORE_POINTER => Some(2), // XkbErr_BadClass
-        id if id == u16::from(crate::core_loop::xkb_layout::XKB_DEVICE_ID) => None,
+    // XKB id 1 and every keyboard selector update yserver's shared keyboard
+    // 3. Resolve the class first, but defer an existing wrong-class device's
+    // BadClass until after its access check, preserving Xorg's error order.
+    // Missing IDs remain BadDevice with no access check.
+    let (access_device, device_error_reason) = match device_spec {
+        XKB_USE_CORE_KEYBOARD | XKB_DEFAULT_XI_ID => {
+            (crate::xinput::DEVICEID_MASTER_KEYBOARD, None)
+        }
+        XKB_USE_CORE_POINTER => (
+            crate::xinput::DEVICEID_MASTER_POINTER,
+            Some(XKB_ERR_BAD_CLASS),
+        ),
+        id if id == u16::from(crate::core_loop::xkb_layout::XKB_DEVICE_ID) => {
+            (crate::xinput::DEVICEID_MASTER_KEYBOARD, None)
+        }
         id => match state.xi_devices.device(id) {
-            None => Some(1), // XkbErr_BadDevice
+            None => (
+                crate::xinput::DEVICEID_MASTER_KEYBOARD,
+                Some(XKB_ERR_BAD_DEVICE),
+            ),
             Some(_)
                 if !crate::core_loop::process_request::xi1_device_has_keys(
                     &state.xi_devices,
                     id,
                 ) =>
             {
-                Some(2)
-            } // XkbErr_BadClass
-            Some(_) => None,
+                (id, Some(XKB_ERR_BAD_CLASS)) // XkbErr_BadClass
+            }
+            Some(_) => (crate::xinput::DEVICEID_MASTER_KEYBOARD, None),
         },
     };
-    if let Some(reason) = device_error_reason {
-        let error_base = backend
-            .xkb_info()
-            .map_or(0, |(_, _, first_error)| first_error);
-        return emit_x11_error_with_minor(
-            state,
-            client_id,
-            sequence,
-            error_base,
-            crate::core_loop::xkb_select::err_code2(reason, u32::from(device_spec)),
-            u16::from(X_KB_PER_CLIENT_FLAGS),
-            header.opcode,
-        );
-    }
-    if state.policies_installed()
+    if device_error_reason != Some(XKB_ERR_BAD_DEVICE)
+        && state.policies_installed()
         && let Some(mode) = xkb_device_access_mode(X_KB_PER_CLIENT_FLAGS)
         && let Some(outcome) = super::xi::check_device_access(
             state,
             (client_id, sequence, RequestOpcodes::for_request(header)),
-            crate::xinput::DEVICEID_MASTER_KEYBOARD,
+            access_device,
             mode,
         )?
     {
         return Ok(outcome);
+    }
+    if let Some(reason) = device_error_reason {
+        return emit_xkb_device_error(
+            state,
+            backend,
+            client_id,
+            sequence,
+            reason,
+            device_spec,
+            u16::from(X_KB_PER_CLIENT_FLAGS),
+            header.opcode,
+        );
     }
     if change & !XKB_PCF_ALL_FLAGS_MASK != 0 {
         return emit_x11_error_with_minor(

@@ -1908,6 +1908,26 @@ impl ServerState {
         })
     }
 
+    /// Ask installed policies whether a client may perform `mode` on `target`.
+    /// With no policies or for `SERVER_OWNER`, this returns without invoking a hook.
+    pub(crate) fn check_client(
+        &self,
+        client: ClientId,
+        target: ClientId,
+        mode: crate::access::AccessMode,
+        request: Option<crate::access::RequestOpcodes>,
+    ) -> crate::access::Decision {
+        if !self.policies_installed() {
+            return crate::access::Decision::Allow;
+        }
+        if client == crate::resources::SERVER_OWNER {
+            return crate::access::Decision::Allow;
+        }
+        self.first_denial(request, |policy, context| {
+            policy.client(context, client, target, mode)
+        })
+    }
+
     /// Ask installed policies whether a client may perform `mode` on a property.
     pub(crate) fn check_property(
         &self,

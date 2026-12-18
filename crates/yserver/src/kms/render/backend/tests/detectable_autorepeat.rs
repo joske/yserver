@@ -109,15 +109,15 @@ fn per_client_flags_rejects_non_keyboard_device() {
     let error = kbd_map_drain(&mut peer);
     assert_eq!(error.len(), 32);
     assert_eq!((error[0], error[1]), (0, 162)); // XKB BadKeyboard
-    assert_eq!(&error[4..8], &0x0200_0200u32.to_le_bytes());
+    assert_eq!(&error[4..8], &0xfe00_0200u32.to_le_bytes());
 
     for (sequence, device_spec, error_value) in [
         (
             3,
             yserver_core::xinput::DEVICEID_MASTER_POINTER,
-            0x0200_0002u32,
+            0xfe00_0002u32,
         ),
-        (4, 127, 0x0100_007fu32),
+        (4, 127, 0xff00_007fu32),
     ] {
         body[0..2].copy_from_slice(&device_spec.to_le_bytes());
         request(
@@ -153,7 +153,7 @@ fn per_client_flags_accepts_reported_keyboard_device() {
     let mut peer = client(&mut state, 62);
     use_xkb(&mut state, &mut backend, 62, &mut peer);
 
-    request(&mut state, &mut backend, 62, 2, XKB_OPCODE, 24, &[]);
+    request(&mut state, &mut backend, 62, 2, XKB_OPCODE, 24, &[0; 12]);
     let device_info = kbd_map_drain(&mut peer);
     assert_eq!(device_info.len(), 36, "GetDeviceInfo reply");
     assert_eq!(device_info[0], 1, "GetDeviceInfo reply type");

@@ -1,5 +1,5 @@
 use crate::{
-    access::{AccessMode, RequestOpcodes, ResourceKind, ResourceTarget},
+    access::{AccessMode, Decision, RequestOpcodes, ResourceKind, ResourceTarget},
     backend::{Backend, OriginContext},
     core_loop::process_request::{RequestOutcome, emit_x11_error, write_to_client},
     server::ServerState,
@@ -27,6 +27,16 @@ pub(super) fn handle_get_font_path(
     sequence: SequenceNumber,
 ) -> io::Result<RequestOutcome> {
     debug!("client {} #{} GetFontPath", client_id.0, sequence.0);
+    if let Decision::Deny(error) = state.check_server(
+        client_id,
+        AccessMode::GET_ATTR,
+        Some(RequestOpcodes {
+            major: 52,
+            minor: 0,
+        }),
+    ) {
+        return emit_x11_error(state, client_id, sequence, error.code, error.value, 52);
+    }
     let paths = backend.font_path();
     let Some(client) = state.clients.get_mut(&client_id.0) else {
         return Ok(RequestOutcome::Handled);
@@ -113,10 +123,30 @@ pub(super) fn handle_set_font_path(
         paths.push(String::from_utf8_lossy(bytes).into_owned());
         off = end;
     }
+    if body.len() - off >= 4 {
+        return emit_x11_error(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_LENGTH,
+            0,
+            header.opcode,
+        );
+    }
     debug!(
         "client {} #{} SetFontPath {:?}",
         client_id.0, sequence.0, paths
     );
+    if let Decision::Deny(error) = state.check_server(
+        client_id,
+        AccessMode::MANAGE,
+        Some(RequestOpcodes {
+            major: 51,
+            minor: 0,
+        }),
+    ) {
+        return emit_x11_error(state, client_id, sequence, error.code, error.value, 51);
+    }
     match backend.set_font_path(origin, &paths) {
         Ok(()) => Ok(RequestOutcome::Handled),
         Err(bad_index) => emit_x11_error(
@@ -139,6 +169,16 @@ pub(super) fn handle_list_fonts(
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     if let Some(request) = x11::list_fonts_request(body) {
+        if let Decision::Deny(error) = state.check_server(
+            client_id,
+            AccessMode::GET_ATTR,
+            Some(RequestOpcodes {
+                major: 49,
+                minor: 0,
+            }),
+        ) {
+            return emit_x11_error(state, client_id, sequence, error.code, error.value, 49);
+        }
         debug!(
             "client {} #{} ListFonts max={} pattern={:?}",
             client_id.0, sequence.0, request.max_names, request.pattern
@@ -175,6 +215,16 @@ pub(super) fn handle_list_fonts_with_info(
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
     if let Some(request) = x11::list_fonts_request(body) {
+        if let Decision::Deny(error) = state.check_server(
+            client_id,
+            AccessMode::GET_ATTR,
+            Some(RequestOpcodes {
+                major: 50,
+                minor: 0,
+            }),
+        ) {
+            return emit_x11_error(state, client_id, sequence, error.code, error.value, 50);
+        }
         debug!(
             "client {} #{} ListFontsWithInfo max={} pattern={:?}",
             client_id.0, sequence.0, request.max_names, request.pattern

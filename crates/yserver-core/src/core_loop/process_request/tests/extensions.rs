@@ -12,6 +12,7 @@ pub(crate) enum ExtensionHook {
     Dispatch,
     Resource,
     Device,
+    Client,
     Property,
     Send,
     Receive,
@@ -32,7 +33,7 @@ pub(crate) struct RecordedExtensionCheck {
     pub(super) send: Option<(ResourceId, Option<u16>)>,
     pub(super) receive: Option<EventSubject>,
     pub(super) events: Option<Vec<EventDescription>>,
-    /// Owner returned by the live-resource resolver.
+    /// Resource owner or target client for the Client hook.
     pub(super) owner: Option<ClientId>,
     /// Owner associated with this particular target instance.
     pub(super) target_owner: Option<ClientId>,
@@ -169,6 +170,7 @@ impl RecordingExtensionPolicy {
         send: Option<(ResourceId, Option<u16>)>,
         receive: Option<EventSubject>,
         events: Option<&EventBatch<'_>>,
+        client_target: Option<ClientId>,
     ) -> Decision {
         if !self.record_calls {
             return self
@@ -190,8 +192,8 @@ impl RecordingExtensionPolicy {
             request: ctx.request(),
             peer: ctx.peer(client).copied(),
             admission: ctx.admission(client).cloned(),
-            owner: target
-                .and_then(|target| ctx.owner(target.id, target.kind))
+            owner: client_target
+                .or_else(|| target.and_then(|target| ctx.owner(target.id, target.kind)))
                 .or_else(|| match (hook, receive) {
                     (ExtensionHook::Receive, Some(EventSubject::Window(window))) => {
                         ctx.owner(window, ResourceKind::Window)
@@ -252,6 +254,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -273,6 +276,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -287,6 +291,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             ctx,
             client,
             extension,
+            None,
             None,
             None,
             None,
@@ -316,6 +321,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -338,6 +344,30 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             None,
             None,
+            None,
+        )
+    }
+
+    fn client(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        target: ClientId,
+        mode: AccessMode,
+    ) -> Decision {
+        self.check(
+            ExtensionHook::Client,
+            ctx,
+            client,
+            "",
+            None,
+            None,
+            None,
+            Some(mode),
+            None,
+            None,
+            None,
+            Some(target),
         )
     }
 
@@ -358,6 +388,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             Some((window, property)),
             Some(mode),
+            None,
             None,
             None,
             None,
@@ -384,6 +415,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             Some((window, device)),
             None,
             Some(events),
+            None,
         )
     }
 
@@ -406,6 +438,7 @@ impl AccessPolicy for RecordingExtensionPolicy {
             None,
             Some(subject),
             Some(events),
+            None,
         )
     }
 }

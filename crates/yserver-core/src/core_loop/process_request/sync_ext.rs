@@ -3,7 +3,8 @@ use crate::{
     backend::Backend,
     core_loop::process_request::{
         RequestOutcome, check_creation, check_resource, emit_x11_error_with_minor,
-        validate_arbitrary_resource_if_present, validate_resource_if_present, write_to_client,
+        validate_arbitrary_client_if_present, validate_arbitrary_resource_if_present,
+        validate_resource_if_present, write_to_client,
     },
     server::ServerState,
 };
@@ -133,6 +134,23 @@ pub(super) fn handle_sync_request(
         ($id:expr, $mode:expr) => {
             crate::core_loop::process_request::return_on_access_denial!(
                 validate_arbitrary_resource_if_present(
+                    state,
+                    client_id,
+                    ResourceId($id),
+                    $mode,
+                    access_request,
+                ),
+                state,
+                client_id,
+                sequence,
+                access_request,
+            );
+        };
+    }
+    macro_rules! check_arbitrary_client {
+        ($id:expr, $mode:expr) => {
+            crate::core_loop::process_request::return_on_access_denial!(
+                validate_arbitrary_client_if_present(
                     state,
                     client_id,
                     ResourceId($id),
@@ -845,6 +863,7 @@ pub(super) fn handle_sync_request(
                 && resource != 0
             {
                 check_arbitrary_resource!(resource, AccessMode::GET_ATTR);
+                check_arbitrary_client!(resource, AccessMode::SET_ATTR);
             }
         }
         x11sync::GET_PRIORITY => {
@@ -852,6 +871,7 @@ pub(super) fn handle_sync_request(
                 && resource != 0
             {
                 check_arbitrary_resource!(resource, AccessMode::GET_ATTR);
+                check_arbitrary_client!(resource, AccessMode::GET_ATTR);
             }
             let reply = x11sync::encode_get_priority_reply(byte_order, sequence, 0);
             let Some(client) = state.clients.get_mut(&client_id.0) else {

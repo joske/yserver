@@ -58,6 +58,21 @@ use yserver_protocol::{
 // NotViewable(3) / etc., but Xorg's permissive behaviour
 // (set the grab and let later events sort it out) keeps GTK
 // happy across pause/resume sleeps.
+
+fn xi2_grab_operand_error(state: &ServerState, kind: ResourceKind, id: ResourceId) -> Option<u8> {
+    match kind {
+        ResourceKind::Window => state
+            .resources
+            .window(id)
+            .is_none()
+            .then_some(x11::error::BAD_WINDOW),
+        ResourceKind::Cursor => {
+            (id.0 != 0 && !state.resources.cursor_exists(id)).then_some(x11::error::BAD_CURSOR)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn handle_xi_grab_device(
     state: &mut ServerState,
     backend: &mut dyn Backend,
@@ -135,16 +150,7 @@ pub(super) fn handle_xi_grab_device(
             ),
             (ResourceId(cursor), ResourceKind::Cursor, AccessMode::USE),
         ] {
-            let error = match kind {
-                ResourceKind::Window => state
-                    .resources
-                    .window(id)
-                    .is_none()
-                    .then_some(x11::error::BAD_WINDOW),
-                ResourceKind::Cursor => (id.0 != 0 && !state.resources.cursor_exists(id))
-                    .then_some(x11::error::BAD_CURSOR),
-                _ => None,
-            };
+            let error = xi2_grab_operand_error(state, kind, id);
             if let Some(code) = error {
                 return emit_x11_error_with_minor(
                     state,
@@ -1012,16 +1018,7 @@ pub(super) fn handle_xi_passive_grab_device(
                 AccessMode::SET_ATTR,
             ),
         ] {
-            let error = match kind {
-                ResourceKind::Window => state
-                    .resources
-                    .window(id)
-                    .is_none()
-                    .then_some(x11::error::BAD_WINDOW),
-                ResourceKind::Cursor => (id.0 != 0 && !state.resources.cursor_exists(id))
-                    .then_some(x11::error::BAD_CURSOR),
-                _ => None,
-            };
+            let error = xi2_grab_operand_error(state, kind, id);
             if let Some(code) = error {
                 return emit_x11_error_with_minor(
                     state,

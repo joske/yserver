@@ -23,7 +23,7 @@ use std::{
     sync::Mutex,
 };
 
-use yserver_protocol::x11::{ClipRectangles, FontMetrics, ResourceId, glx, xfixes};
+use yserver_protocol::x11::{self, ClipRectangles, FontMetrics, ResourceId, glx, xfixes};
 
 use crate::{
     backend::{
@@ -79,6 +79,16 @@ pub enum RecordedCall {
     /// `realize_window_storage` with the background paint left to the core.
     RealizeWindowStorageDeferred(u32),
     ReleaseWindowStorage(u32),
+    FontPath,
+    SetFontPath(Vec<String>),
+    ListFontsProxy {
+        max_names: u16,
+        pattern: String,
+    },
+    ListFontsWithInfoProxy {
+        max_names: u16,
+        pattern: String,
+    },
     ConfigureSubwindow {
         host_xid: u32,
         config: HostSubwindowConfig,
@@ -3147,12 +3157,30 @@ impl Backend for RecordingBackend {
         })
     }
 
+    fn set_font_path(
+        &mut self,
+        _origin: Option<OriginContext>,
+        paths: &[String],
+    ) -> Result<(), usize> {
+        self.record(RecordedCall::SetFontPath(paths.to_vec()));
+        Ok(())
+    }
+
+    fn font_path(&self) -> Vec<String> {
+        self.record(RecordedCall::FontPath);
+        vec!["built-ins".to_string()]
+    }
+
     fn list_fonts_proxy(
         &mut self,
         _origin: Option<OriginContext>,
-        _max_names: u16,
-        _pattern: &str,
+        max_names: u16,
+        pattern: &str,
     ) -> io::Result<Vec<u8>> {
+        self.record(RecordedCall::ListFontsProxy {
+            max_names,
+            pattern: pattern.to_owned(),
+        });
         // 32-byte stub reply header that downstream parsers can ignore.
         Ok(vec![0u8; 32])
     }
@@ -3160,11 +3188,21 @@ impl Backend for RecordingBackend {
     fn list_fonts_with_info_proxy(
         &mut self,
         _origin: Option<OriginContext>,
-        _max_names: u16,
-        _pattern: &str,
+        max_names: u16,
+        pattern: &str,
         _intern_atom: &mut dyn FnMut(&str) -> u32,
     ) -> io::Result<Vec<Vec<u8>>> {
-        Ok(Vec::new())
+        self.record(RecordedCall::ListFontsWithInfoProxy {
+            max_names,
+            pattern: pattern.to_owned(),
+        });
+        let mut terminator = Vec::new();
+        x11::write_list_fonts_with_info_terminator(
+            &mut terminator,
+            x11::ClientByteOrder::LittleEndian,
+            x11::SequenceNumber(0),
+        )?;
+        Ok(vec![terminator])
     }
 
     fn get_atom_name(

@@ -283,7 +283,7 @@ fn per_client_flags_rejects_before_mutation() {
         (
             per_client_flags_body(ClientByteOrder::LittleEndian, 0x0200, 0, 0, 0, 0, 0).to_vec(),
             0, // RecordingBackend has no XKB error base; KMS adds BadKeyboard's base.
-            0x0200_0200,
+            0xfe00_0200,
         ),
         (
             per_client_flags_body(ClientByteOrder::LittleEndian, 0x0100, 4, 4, 0x2000, 0, 0)

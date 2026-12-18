@@ -16,7 +16,7 @@ use crate::{
     xinput::{XI2_PROPERTY_EVENT_MASK, XiProperty},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::Hash,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -50,9 +50,10 @@ struct DeviceRequest {
 pub(super) type DeviceCall = (ClientId, u16, AccessMode, Option<RequestOpcodes>);
 #[derive(Clone, Copy)]
 pub(super) struct DenialScript {
+    pub(super) hook: ExtensionHook,
     pub(super) device_mode: Option<(u16, AccessMode)>,
     pub(super) deny_matching_device_call: Option<usize>,
-    error: DenyError,
+    pub(super) error: DenyError,
     errors_by_call: Option<&'static [DenyError]>,
 }
 pub(super) struct DeviceRow {
@@ -72,13 +73,16 @@ pub(super) struct DeviceRow {
 pub(super) struct DeviceOutput {
     pub(super) request_streams: Streams,
     observe_streams: Streams,
-    effects: String,
+    pub(super) effects: String,
     pub(super) barriers: Vec<(u32, u32)>,
 }
 pub(super) struct DeviceRun {
     pub(super) output: DeviceOutput,
     pre_observe_streams: Streams,
-    before_effects: String,
+    pub(super) before_effects: String,
+    pub(super) pixmaps_before_requests: BTreeSet<u32>,
+    pub(super) pixmaps_after_requests: BTreeSet<u32>,
+    pub(super) zombie_clients_after_requests: HashMap<u32, u8>,
     pub(super) before_barriers: Vec<(u32, u32)>,
     pub(super) calls: Vec<RecordedExtensionCheck>,
     floating_keyboard_syncs: usize,
@@ -277,10 +281,21 @@ fn drain_streams(fixture: &mut NotifyFixture, clients: &[ClientId]) -> Streams {
 fn sorted<K: Eq + Hash + Ord, V>(map: &HashMap<K, V>) -> BTreeMap<&K, &V> {
     map.iter().collect()
 }
-fn effects(fixture: &NotifyFixture) -> String {
+fn effects(fixture: &NotifyFixture, disconnects: &[ClientId]) -> String {
+    let pixmaps = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect::<BTreeSet<_>>();
     format!(
-        "{:?}",
+        "pixmaps={pixmaps:?}; {:?}",
         (
+            fixture.state.clients.keys().collect::<BTreeSet<_>>(),
+            sorted(&fixture.state.zombie_clients),
+            sorted(&fixture.state.close_down_modes),
+            fixture.state.server_grab_owner,
+            disconnects,
             (
                 fixture.backend.calls(),
                 fixture.backend.change_keyboard_mapping_calls,
@@ -311,22 +326,35 @@ fn effects(fixture: &NotifyFixture) -> String {
     )
 }
 fn device_calls(calls: &[RecordedExtensionCheck]) -> Vec<DeviceCall> {
+    policy_calls(calls, ExtensionHook::Device)
+}
+fn policy_target(call: &RecordedExtensionCheck, hook: ExtensionHook) -> u16 {
+    match hook {
+        ExtensionHook::Device => call.device.unwrap_or(u16::MAX),
+        ExtensionHook::Client => call
+            .owner
+            .map_or(u16::MAX, |owner| u16::try_from(owner.0).unwrap_or(u16::MAX)),
+        ExtensionHook::Server => 0,
+        _ => u16::MAX,
+    }
+}
+fn policy_calls(calls: &[RecordedExtensionCheck], hook: ExtensionHook) -> Vec<DeviceCall> {
     calls
         .iter()
-        .filter(|call| call.hook == ExtensionHook::Device)
+        .filter(|call| call.hook == hook)
         .map(|call| {
             (
                 call.client,
-                call.device.expect("device"),
+                policy_target(call, hook),
                 call.mode.expect("mode"),
                 call.request,
             )
         })
         .collect()
 }
-fn assert_device_calls(run: &DeviceRun, row: &DeviceRow, label: &str) {
+fn assert_policy_calls(run: &DeviceRun, row: &DeviceRow, label: &str) {
     assert_eq!(
-        device_calls(&run.calls),
+        policy_calls(&run.calls, row.denial.hook),
         row.expected_calls,
         "{} {label} calls",
         row.name
@@ -382,6 +410,10 @@ fn barrier_snapshot(fixture: &NotifyFixture) -> Vec<(u32, u32)> {
     barriers.into_iter().collect()
 }
 fn wire_error(bytes: &[u8]) -> (u8, u32) {
+    if bytes.len() < 8 {
+        // Let the device row name a missing error frame in its assertion.
+        return (u8::MAX, u32::MAX);
+    }
     let value = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     (bytes[1], value)
 }
@@ -399,7 +431,7 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         (row.observe)(&mut fixture, row.device);
         (
             drain_streams(&mut fixture, &clients),
-            effects(&fixture),
+            effects(&fixture, &[]),
             call_start,
         )
     };
@@ -421,9 +453,9 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         let script = row.denial;
         let matching_device_calls = AtomicUsize::new(0);
         Some(fixture.install_policy(move |index, call| {
-            let matching_device = call.hook == ExtensionHook::Device
+            let matching_device = call.hook == script.hook
                 && script.device_mode.is_none_or(|(device, mode)| {
-                    call.device == Some(device) && call.mode == Some(mode)
+                    policy_target(call, script.hook) == device && call.mode == Some(mode)
                 });
             let matching_ordinal =
                 matching_device.then(|| matching_device_calls.fetch_add(1, Ordering::Relaxed));
@@ -447,7 +479,14 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         None
     };
 
+    let pixmaps_before_requests = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect();
     let syncs_before_requests = fixture.backend.sync_floating_keyboard_states_calls;
+    let mut disconnects = Vec::new();
     for (index, request) in row.requests.iter().enumerate() {
         let body = (request.body)(&mut fixture);
         let outcome = dispatch_request(
@@ -456,7 +495,9 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
             *request,
             &body,
         );
-        if let RequestOutcome::PendingXiConfig(request) = outcome {
+        if let RequestOutcome::Disconnect(client) = outcome {
+            disconnects.push(client);
+        } else if let RequestOutcome::PendingXiConfig(request) = outcome {
             assert!(
                 !deny,
                 "{}: denied request entered the config lane",
@@ -466,6 +507,13 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
         }
     }
     let syncs_after_requests = fixture.backend.sync_floating_keyboard_states_calls;
+    let pixmaps_after_requests = fixture
+        .state
+        .resources
+        .pixmaps_iter()
+        .map(|pixmap| pixmap.id.0)
+        .collect();
+    let zombie_clients_after_requests = fixture.state.zombie_clients.clone();
     let request_streams = drain_streams(&mut fixture, &clients);
     fixture.state.host_access.policies.clear();
     (row.observe)(&mut fixture, row.device);
@@ -473,13 +521,16 @@ fn run_row(row: &DeviceRow, policy: bool, deny: bool) -> DeviceRun {
     let output = DeviceOutput {
         request_streams,
         observe_streams,
-        effects: effects(&fixture),
+        effects: effects(&fixture, &disconnects),
         barriers: barrier_snapshot(&fixture),
     };
     DeviceRun {
         output,
         pre_observe_streams,
         before_effects,
+        pixmaps_before_requests,
+        pixmaps_after_requests,
+        zombie_clients_after_requests,
         before_barriers,
         calls: calls.map_or_else(Vec::new, |calls| calls.lock().unwrap().clone()),
         floating_keyboard_syncs: syncs_after_requests - syncs_before_requests,
@@ -498,13 +549,13 @@ pub(super) fn device_rows(rows: &[DeviceRow]) {
             let bytes = &plain.output.request_streams[0].1;
             assert_eq!(wire_error(bytes), expected, "{}", row.name);
         }
-        assert_device_calls(&allow, row, "allow-all");
+        assert_policy_calls(&allow, row, "allow-all");
         let expected = row
             .expected_denied_calls
             .as_deref()
             .unwrap_or(&row.expected_calls);
         assert_eq!(
-            device_calls(&denied.calls),
+            policy_calls(&denied.calls, row.denial.hook),
             expected,
             "{} denied calls",
             row.name
@@ -548,6 +599,7 @@ pub(super) fn row(
             data: None,
         }],
         denial: DenialScript {
+            hook: ExtensionHook::Device,
             device_mode: (device != u16::MAX).then_some((device, mode)),
             deny_matching_device_call: None,
             error: DENIAL,
@@ -559,6 +611,11 @@ pub(super) fn row(
         expected_denial: None,
         expected_wire_error: None,
     }
+}
+
+pub(super) fn row_with_data(mut row: DeviceRow, data: u8) -> DeviceRow {
+    row.requests[0].data = Some(data);
+    row
 }
 fn drow(
     name: &'static str,

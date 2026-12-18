@@ -54,6 +54,7 @@ pub(crate) use window_destroy::{destroy_window_subtree, execute_destroy};
 mod windows;
 mod xi;
 mod xkb;
+pub(crate) use xkb::xkb_access_device;
 #[cfg(unix)]
 mod xshm;
 mod xtest;
@@ -1472,6 +1473,33 @@ pub(super) fn validate_arbitrary_resource_if_present(
         request,
         arbitrary_resource_kind_for_access,
     )
+}
+
+/// Check the client that owns an arbitrary policy-visible resource operand,
+/// preserving None, unresolved-id, and server-owned behavior.
+pub(super) fn validate_arbitrary_client_if_present(
+    state: &ServerState,
+    client: ClientId,
+    id: ResourceId,
+    mode: AccessMode,
+    request: RequestOpcodes,
+) -> Result<(), (u8, u32)> {
+    if !state.policies_installed() || id.0 == 0 {
+        return Ok(());
+    }
+    let Some(kind) = arbitrary_resource_kind_for_access(state, id) else {
+        return Ok(());
+    };
+    let Some(owner) = state.access_resource_owner(id, kind) else {
+        return Ok(());
+    };
+    if owner == crate::resources::SERVER_OWNER {
+        return Ok(());
+    }
+    match state.check_client(client, owner, mode, Some(request)) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(error) => Err((error.code, error.value)),
+    }
 }
 
 /// Check an operand whose historical validation is missing, without
