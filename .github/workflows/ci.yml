@@ -186,7 +186,10 @@ jobs:
       - name: Run xorg-integration-tests on Xorg and yserver
         run: |
           docker run --rm -v "$PWD:/src" -w /src mirror.gcr.io/library/archlinux:latest bash -euc '
-            pacman -Syu --noconfirm --needed base-devel rustup git meson ninja libxshmfence \
+            # The Xorg oracle is pinned to an archive snapshot (xorg-server 21.1.26);
+            # moving it, e.g. to 26.1, is a deliberate change to this date.
+            echo "Server = https://archive.archlinux.org/repos/2026/12/15/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+            pacman -Syyuu --noconfirm --needed base-devel rustup git meson ninja libxshmfence \
               libxkbcommon libinput shaderc systemd-libs fontconfig pkgconf mesa vulkan-swrast \
               xorg-fonts-misc xorg-server xorg-server-devel xf86-video-dummy evemu \
               xf86-input-wacom libxi libxtst libxrandr libxfixes libxext pixman libevdev \
