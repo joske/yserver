@@ -1219,9 +1219,13 @@ fn record_explicit_xid_and_bad_specifiers_use_client_access() {
     let mut f = record_access_fixture();
     add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
     set_client_range(&mut f, CLIENT, CLIENT_BASE);
+    let range = x11rec::Range {
+        core_requests: (1, 2), // Mutation: clear this existing range on client denial.
+        ..Default::default()
+    };
     let context = ResourceId(CLIENT_TWO_BASE | 0x8003);
     let denied = ResourceId(CLIENT_BASE | 0x8002);
-    create_context(&mut f, CLIENT_TWO, context, &[CLIENT_BASE], &[]);
+    create_context(&mut f, CLIENT_TWO, context, &[CLIENT_BASE], &[range]);
     let before = get_context_report(&mut f, context);
     let calls = Arc::new(Mutex::new(Vec::new()));
     install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
