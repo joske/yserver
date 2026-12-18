@@ -40,7 +40,7 @@
 - **Plan 1a/1b/2/3a constraints hold unchanged:**
   - no-policy parity for every access addition;
   - a denial returns the policy's `DenyError` with the request's opcodes, except where the spec's denial table says the entry is left out;
-  - cite Xorg 21.1.24, or XLibre where Xorg has no site; yserver rules are named as such and never attributed to Xorg;
+  - cite Xorg 26.1.0 (/data/Projects/xorg-26.1.0; user 2026-12-17: 26.1 wins where 21.1 differs), or XLibre where Xorg has no site; yserver rules are named as such and never attributed to Xorg;
   - reuse first;
   - commits are signed and carry `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and `Implemented-By:`;
   - no new `YSERVER_*` env vars.
