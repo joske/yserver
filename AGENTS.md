@@ -14,6 +14,7 @@ focus is on yserver (KMS)
 - when adding or changing ioctls, watch for libc linuxisms: request-type aliases like `libc::Ioctl` are not portable across all supported targets, and musl/FreeBSD have regressed here before. Keep ioctl request typing/buildability valid on Linux glibc, Linux musl, and FreeBSD.
 - design docs (specs) go in docs/superpowers/specs
 - impl plans go in docs/superpowers/plans
+- follow the design in docs/high-level-design.md; a new extension, request or event path is designed together with its access-control sites (see "Access control" there)
 - work on feature branch for phases
 - squash merge when ready (ask confirmation); PRs with multiple commits serving distinct purposes are fast-forward merged instead, so each commit stays bisectable
 - Spec compliance is the goal, but if Xorg deviates from spec (unlikely), we need to follow Xorg, clients are tested for 40+ years on Xorg.

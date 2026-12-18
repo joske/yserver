@@ -17,6 +17,13 @@ const NEW_CONTEXT: ResourceId = ResourceId(0x0010_8002);
 const CLIENT_BASE: u32 = 0x0100_0000;
 const CLIENT_TWO_BASE: u32 = 0x0200_0000;
 const CLIENT_THREE_BASE: u32 = 0x0300_0000;
+const ALL_CONTEXT_FOUR: &[u32] = &[
+    0,
+    CLIENT_TWO_BASE,
+    CLIENT_THREE_BASE,
+    x11rec::FUTURE_CLIENTS,
+    0x0400_0000,
+];
 const DENY_ERROR: DenyError = DenyError {
     code: x11::error::BAD_ACCESS,
     value: 0xA55A_1234,
@@ -697,6 +704,275 @@ fn get_context_report(fixture: &mut RecordAccessFixture, context: ResourceId) ->
     )
 }
 
+const CREATE: u8 = x11rec::CREATE_CONTEXT;
+const REGISTER: u8 = x11rec::REGISTER_CLIENTS;
+const UNREGISTER: u8 = x11rec::UNREGISTER_CLIENTS;
+type AccessCalls = Arc<Mutex<Vec<RecordedExtensionCheck>>>;
+
+fn reg(
+    f: &mut RecordAccessFixture,
+    (seq, minor, context, specs): (u16, u8, ResourceId, &[u32]),
+) -> Vec<u8> {
+    run_record_request(f, CLIENT, seq, minor, &register_body(context, specs, &[]))
+}
+
+fn denied_reg(
+    f: &mut RecordAccessFixture,
+    calls: &AccessCalls,
+    row: (u16, u8, ResourceId, &[u32], &[ClientId]),
+) {
+    let (seq, minor, context, specs, targets) = row;
+    calls.lock().unwrap().clear();
+    assert_policy_error(&reg(f, (seq, minor, context, specs)), seq, minor);
+    assert_client_calls(calls, targets, minor);
+}
+
+fn bad_reg(
+    f: &mut RecordAccessFixture,
+    calls: &AccessCalls,
+    (seq, context, spec, code): (u16, ResourceId, u32, u8),
+) {
+    assert_eq!(reg(f, (seq, REGISTER, context, &[spec]))[1], code);
+    assert_client_calls(calls, &[], REGISTER);
+}
+
+fn unreg(f: &mut RecordAccessFixture, (seq, context, specs): (u16, ResourceId, &[u32])) -> Vec<u8> {
+    run_record_request(f, CLIENT, seq, UNREGISTER, &unregister_body(context, specs))
+}
+
+fn context_op(
+    f: &mut RecordAccessFixture,
+    (client, seq, context): (ClientId, u16, ResourceId),
+) -> Vec<u8> {
+    run_record_request(
+        f,
+        client,
+        seq,
+        x11rec::ENABLE_CONTEXT,
+        &context_request_body(context),
+    )
+}
+
+fn resource_pos(trace: &[RecordedExtensionCheck], id: ResourceId, mode: AccessMode) -> usize {
+    trace
+        .iter()
+        .position(|c| c.target.is_some_and(|t| t.id == id && c.mode == Some(mode)))
+        .unwrap()
+}
+
+fn install_client_policy(f: &mut RecordAccessFixture, calls: &AccessCalls, denied: &[ClientId]) {
+    f.state.host_access.policies.clear();
+    calls.lock().unwrap().clear();
+    let denied = denied.to_vec();
+    f.state
+        .install_access_policy(Arc::new(RecordingExtensionPolicy::custom(
+            Arc::clone(calls),
+            "",
+            move |_, c| {
+                (c.hook == ExtensionHook::Client
+                    && (denied.contains(&c.client) || c.owner.is_some_and(|t| denied.contains(&t))))
+                .then_some(DENY_ERROR)
+                .map_or(Decision::Allow, Decision::Deny)
+            },
+        )));
+}
+
+fn assert_client_calls(calls: &AccessCalls, targets: &[ClientId], minor: u8) {
+    let recorded = calls.lock().unwrap();
+    let actual = recorded
+        .iter()
+        .filter(|c| c.hook == ExtensionHook::Client)
+        .collect::<Vec<_>>();
+    assert!(
+        actual.len() == targets.len()
+            && actual.iter().zip(targets).all(|(c, target)| {
+                c.client == CLIENT
+                    && c.owner == Some(*target)
+                    && c.mode == Some(AccessMode::READ)
+                    && c.request
+                        == Some(RequestOpcodes {
+                            major: crate::nested::RECORD_MAJOR_OPCODE,
+                            minor,
+                        })
+            }),
+        "RECORD Client hook trace: {actual:?}"
+    );
+}
+
+fn assert_context_clients(
+    f: &mut RecordAccessFixture,
+    context: ResourceId,
+    enabled: bool,
+    clients: &[u32],
+) {
+    let empty: &[x11rec::Range] = &[];
+    let infos: Vec<(u32, &[x11rec::Range])> =
+        clients.iter().map(|&client| (client, empty)).collect();
+    assert_eq!(
+        get_context_report(f, context),
+        x11rec::encode_get_context_reply(
+            ClientByteOrder::LittleEndian,
+            SequenceNumber(9),
+            enabled,
+            0,
+            &infos,
+        )
+    );
+}
+
+fn reset_policy(f: &mut RecordAccessFixture, calls: &AccessCalls) {
+    f.state.host_access.policies.clear();
+    calls.lock().unwrap().clear();
+}
+
+fn prepare_future_context(f: &mut RecordAccessFixture) {
+    f.state.start_instant = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    add_client(f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(f, CLIENT_THREE, CLIENT_THREE_BASE);
+    create_context(f, CLIENT, CONTEXT, &[], &[]);
+    let range = x11rec::Range {
+        client_started: 1,
+        ..Default::default()
+    };
+    let body = register_body(CONTEXT, &[x11rec::FUTURE_CLIENTS], &[range]);
+    run_record_request(f, CLIENT_TWO, 2, x11rec::REGISTER_CLIENTS, &body);
+    drop(context_op(f, (CLIENT_THREE, 3, CONTEXT)));
+}
+
+fn prepare_all_clients_context(f: &mut RecordAccessFixture) {
+    add_client(f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(f, CLIENT_THREE, CLIENT_THREE_BASE);
+    create_context(f, CLIENT, CONTEXT, &[], &[]);
+    let all = register_body(CONTEXT, &[x11rec::ALL_CLIENTS], &[]);
+    for (client, seq) in [(CLIENT_TWO, 2), (CLIENT, 3)] {
+        run_record_request(f, client, seq, x11rec::REGISTER_CLIENTS, &all);
+    }
+}
+
+fn report_has(f: &mut RecordAccessFixture, context: ResourceId, client: u32) -> bool {
+    get_context_report(f, context)
+        .windows(4)
+        .any(|bytes| bytes == client.to_le_bytes())
+}
+
+fn admit_client(
+    f: &mut RecordAccessFixture,
+    id: ClientId,
+    base: u32,
+    registered: Option<bool>,
+) -> Vec<u8> {
+    add_client(f, id, base);
+    crate::core_loop::record::client_started(&mut f.state, id, &[0x5a; 4]);
+    if let Some(registered) = registered {
+        assert_eq!(report_has(f, CONTEXT, base), registered);
+    }
+    let peer = &mut f
+        .peers
+        .iter_mut()
+        .find(|entry| entry.0 == CLIENT_THREE)
+        .expect("recorder peer")
+        .1;
+    read_all_available(peer)
+}
+
+fn assert_admission_calls(calls: &AccessCalls, expected: &[(ClientId, ClientId)]) {
+    let actual = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.hook == ExtensionHook::Client)
+        .map(|c| (c.client, c.owner, c.mode, c.request))
+        .collect::<Vec<_>>();
+    let expected = expected
+        .iter()
+        .map(|(actor, target)| (*actor, Some(*target), Some(AccessMode::READ), None))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected, "admission trace differs");
+}
+
+#[test]
+fn record_future_clients_uses_registrar_for_admission() {
+    // Mutations: ask the context owner, pass request opcodes, check after push, or emit ClientStarted on denial.
+    use super::access_notify_support::split_frames;
+
+    let mut allowed = record_access_fixture();
+    prepare_future_context(&mut allowed);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut allowed, &calls, &[]);
+    let stream = admit_client(&mut allowed, ClientId(4), 0x0400_0000, Some(true));
+    assert_admission_calls(&calls, &[(CLIENT_TWO, ClientId(4))]);
+    let frames = split_frames(&stream, ClientByteOrder::LittleEndian);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][1], x11rec::CLIENT_STARTED);
+    assert_eq!(
+        u32::from_le_bytes(frames[0][12..16].try_into().unwrap()),
+        0x0400_0000
+    );
+    let mut denied = record_access_fixture();
+    prepare_future_context(&mut denied);
+    install_client_policy(&mut denied, &calls, &[CLIENT_TWO]);
+    let denied_stream = admit_client(&mut denied, ClientId(4), 0x0400_0000, Some(false));
+    assert_admission_calls(&calls, &[(CLIENT_TWO, ClientId(4))]);
+    assert!(denied.state.clients.contains_key(&ClientId(4).0));
+    assert!(denied_stream.is_empty());
+}
+
+#[test]
+fn record_future_clients_skips_absent_or_gone_registrar_only_with_policy() {
+    // Mutations: use is_none_or for registrar lookup, drop !registrar.gone, apply liveness without a policy, or use the live owner.
+    use crate::core_loop::process_disconnect::process_disconnect;
+
+    let mut live = record_access_fixture();
+    prepare_future_context(&mut live);
+    let live_stream = admit_client(&mut live, ClientId(4), 0x0400_0000, Some(true));
+
+    let mut gone = record_access_fixture();
+    prepare_future_context(&mut gone);
+    process_disconnect(&mut gone.state, &mut gone.backend, CLIENT_TWO);
+    assert_eq!(
+        admit_client(&mut gone, ClientId(4), 0x0400_0000, Some(true)),
+        live_stream
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    for disconnected in [true, false] {
+        let mut f = record_access_fixture();
+        prepare_future_context(&mut f);
+        if disconnected {
+            process_disconnect(&mut f.state, &mut f.backend, CLIENT_TWO);
+        } else {
+            f.state.clients.get_mut(&CLIENT_TWO.0).unwrap().gone = true;
+        }
+        install_client_policy(&mut f, &calls, &[]);
+        let _ = admit_client(&mut f, ClientId(4), 0x0400_0000, Some(false));
+        assert_admission_calls(&calls, &[]);
+    }
+}
+
+#[test]
+fn record_future_clients_keeps_latest_all_clients_registrar_per_context() {
+    // Mutations: omit client 4 in the AllClients report, skip its hook, retain the first registrar, or apply the second context's denial to both.
+    let mut solo = record_access_fixture();
+    prepare_all_clients_context(&mut solo);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut solo, &calls, &[]);
+    let _ = admit_client(&mut solo, ClientId(4), 0x0400_0000, None);
+    assert_admission_calls(&calls, &[(CLIENT, ClientId(4))]);
+    assert_context_clients(&mut solo, CONTEXT, false, ALL_CONTEXT_FOUR);
+
+    let mut f = record_access_fixture();
+    prepare_all_clients_context(&mut f);
+
+    create_context(&mut f, CLIENT, NEW_CONTEXT, &[], &[]);
+    let future = register_body(NEW_CONTEXT, &[x11rec::FUTURE_CLIENTS], &[]);
+    run_record_request(&mut f, CLIENT_TWO, 4, x11rec::REGISTER_CLIENTS, &future);
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    let _ = admit_client(&mut f, ClientId(4), 0x0400_0000, None);
+    assert_admission_calls(&calls, &[(CLIENT, ClientId(4)), (CLIENT_TWO, ClientId(4))]);
+    assert_context_clients(&mut f, CONTEXT, false, ALL_CONTEXT_FOUR);
+    assert_context_clients(&mut f, NEW_CONTEXT, false, &[x11rec::FUTURE_CLIENTS]);
+}
+
 #[test]
 fn register_denied_spec_keeps_lists() {
     // Mutation: ignore the denied spec check; GetContext must report the newly registered client.
@@ -761,6 +1037,7 @@ fn register_denied_spec_keeps_lists() {
         Some(CLIENT_TWO),
         Some(CLIENT_TWO),
     );
+    assert_client_calls(&calls, &[], x11rec::REGISTER_CLIENTS);
 }
 
 #[test]
@@ -934,6 +1211,135 @@ fn enable_context_denied_before_bad_match() {
         Some(CLIENT),
         Some(CLIENT),
     );
+}
+
+#[test]
+fn record_explicit_xid_and_bad_specifiers_use_client_access() {
+    // Mutations: wrong actor/mode, write-before-denial on occupied XID, ignored denial, bad order, or pre-error check.
+    let mut f = record_access_fixture();
+    add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
+    set_client_range(&mut f, CLIENT, CLIENT_BASE);
+    let range = x11rec::Range {
+        core_requests: (1, 2), // Mutation: clear this existing range on client denial.
+        ..Default::default()
+    };
+    let context = ResourceId(CLIENT_TWO_BASE | 0x8003);
+    let denied = ResourceId(CLIENT_BASE | 0x8002);
+    create_context(&mut f, CLIENT_TWO, context, &[CLIENT_BASE], &[range]);
+    let before = get_context_report(&mut f, context);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    denied_reg(
+        &mut f,
+        &calls,
+        (1, CREATE, denied, &[CLIENT_TWO_BASE], &[CLIENT_TWO]),
+    );
+    assert!(!f.state.record.contains(denied.0));
+    denied_reg(
+        &mut f,
+        &calls,
+        (2, REGISTER, context, &[CLIENT_TWO_BASE], &[CLIENT_TWO]),
+    );
+    assert_eq!(get_context_report(&mut f, context), before);
+    let xid = ResourceId(CLIENT_TWO_BASE | 0x8001);
+    f.state.sync_counters.insert(
+        xid.0,
+        crate::server::SyncCounter {
+            owner: CLIENT_TWO,
+            value: 7,
+        },
+    );
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    denied_reg(
+        &mut f,
+        &calls,
+        (3, REGISTER, context, &[xid.0], &[CLIENT_TWO]),
+    );
+    assert_eq!(get_context_report(&mut f, context), before);
+    install_client_policy(&mut f, &calls, &[]);
+    assert!(reg(&mut f, (4, REGISTER, context, &[xid.0])).is_empty());
+    let trace = calls.lock().unwrap();
+    assert!(
+        resource_pos(&trace, context, AccessMode::USE)
+            < resource_pos(&trace, xid, AccessMode::GET_ATTR)
+            && resource_pos(&trace, xid, AccessMode::GET_ATTR)
+                < trace
+                    .iter()
+                    .position(|c| c.hook == ExtensionHook::Client)
+                    .unwrap()
+    );
+    drop(trace);
+    assert_client_calls(&calls, &[CLIENT_TWO], REGISTER);
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    bad_reg(
+        &mut f,
+        &calls,
+        (5, context, CLIENT_TWO_BASE | 0x8004, x11::error::BAD_VALUE),
+    );
+    assert_eq!(context_op(&mut f, (CLIENT_TWO, 6, context)).len(), 32);
+    bad_reg(
+        &mut f,
+        &calls,
+        (7, context, CLIENT_TWO_BASE, x11::error::BAD_MATCH),
+    );
+}
+
+#[test]
+fn record_expansion_and_unregister_filtering() {
+    // Mutations: filter only All, map order, abort on denial, omit FutureClients, check-then-skip CurrentClients, context-owner actor, check recorder, or gate UnregisterClients.
+    let mut f = record_access_fixture();
+    add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(&mut f, CLIENT_THREE, CLIENT_THREE_BASE);
+    let map = f.state.clients.keys().copied().collect::<Vec<_>>();
+    for (i, id) in map.iter().enumerate() {
+        set_client_range(&mut f, ClientId(*id), (3 - i as u32) * 0x0100_0000);
+    }
+    let order = map.iter().rev().copied().map(ClientId).collect::<Vec<_>>();
+    let context = ResourceId(f.state.clients[&CLIENT.0].resource_id_base | 0x8002);
+    let current_context = ResourceId(f.state.clients[&CLIENT_TWO.0].resource_id_base | 0x8003);
+    create_context(&mut f, CLIENT_TWO, current_context, &[], &[]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    assert!(reg(&mut f, (1, CREATE, context, &[x11rec::ALL_CLIENTS])).is_empty());
+    assert_client_calls(&calls, &order, CREATE);
+    let bases = order
+        .iter()
+        .filter(|id| **id != CLIENT_TWO)
+        .map(|id| f.state.clients[&id.0].resource_id_base)
+        .chain([x11rec::FUTURE_CLIENTS])
+        .collect::<Vec<_>>();
+    assert_context_clients(&mut f, context, false, &bases);
+    assert_eq!(
+        context_op(&mut f, (CLIENT_THREE, 2, current_context)).len(),
+        32
+    );
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    assert!(
+        reg(
+            &mut f,
+            (3, REGISTER, current_context, &[x11rec::CURRENT_CLIENTS])
+        )
+        .is_empty()
+    );
+    let current = order
+        .iter()
+        .copied()
+        .filter(|id| *id != CLIENT_THREE)
+        .collect::<Vec<_>>();
+    assert_client_calls(&calls, &current, REGISTER);
+    let client_base = f.state.clients[&CLIENT.0].resource_id_base;
+    assert_context_clients(&mut f, current_context, true, &[client_base]);
+    reset_policy(&mut f, &calls);
+    let c2 = f.state.clients[&CLIENT_TWO.0].resource_id_base;
+    let c3 = f.state.clients[&CLIENT_THREE.0].resource_id_base;
+    let removal = ResourceId(f.state.clients[&CLIENT.0].resource_id_base | 0x8004);
+    create_context(&mut f, CLIENT, removal, &[c2, c3], &[]);
+    install_client_policy(&mut f, &calls, &[CLIENT, CLIENT_TWO, CLIENT_THREE]);
+    assert!(unreg(&mut f, (4, removal, &[c2])).is_empty());
+    assert_context_clients(&mut f, removal, false, &[c3]);
+    assert!(unreg(&mut f, (5, removal, &[x11rec::CURRENT_CLIENTS])).is_empty());
+    assert_context_clients(&mut f, removal, false, &[]);
+    assert_client_calls(&calls, &[], UNREGISTER);
 }
 
 #[test]
