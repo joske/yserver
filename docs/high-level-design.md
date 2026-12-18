@@ -301,7 +301,8 @@ and denial outcomes; its implementation adds those checks with tests. A
 handler or event producer without access sites is a review question.
 
 The layer covers every site, but no policy is installed in production yet.
-Until the SECURITY extension is implemented, a client can read other clients'
-windows and observe global input. Selection notifications go through the receive check.
+Until the SECURITY extension is implemented, a client can read
+other clients' windows and observe global input. Selection notifications go
+through the receive check.
 Clipboard isolation is a non-goal of the layer: until selections have their
 own design, any client can read it, even after SECURITY.
