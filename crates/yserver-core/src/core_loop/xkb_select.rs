@@ -313,9 +313,10 @@ pub(crate) fn new_keyboard_recipients(state: &ServerState, changed: u16) -> Vec<
     )
 }
 
-/// The recipients of an event Xorg delivers through the device's interest
-/// list: XKB-initialised clients whose interest (any device spec) passes
-/// `wants`.
+/// The recipients of an event delivered through the keyboard's interest
+/// list: XKB-initialised clients whose interest passes `wants` and whose
+/// stored device spec resolves to yserver's one XKB keyboard for
+/// XkbSelectEvents (minor 1).
 pub(crate) fn interest_recipients(
     state: &ServerState,
     wants: impl Fn(&XkbInterest) -> bool,
@@ -325,7 +326,12 @@ pub(crate) fn interest_recipients(
         state
             .xkb_interests
             .iter()
-            .filter(|((id, _), i)| xkb_initialized(state, ClientId(*id)) && wants(i))
+            .filter(|((id, spec), i)| {
+                xkb_initialized(state, ClientId(*id))
+                    && crate::core_loop::process_request::xkb_access_device(1, *spec)
+                        == crate::xinput::DEVICEID_MASTER_KEYBOARD
+                    && wants(i)
+            })
             .map(|((id, _), _)| *id),
     )
 }

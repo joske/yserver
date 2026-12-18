@@ -996,7 +996,9 @@ are XKB exact-length `BadLength`, the corrected local `PerClientFlags`
 `XkbErr_BadDevice`/`XkbErr_BadClass` reason bytes (`0xff`/`0xfe`), core-pointer
 keyboard/Bell/LED `BadKeyboard` with `XkbErr_BadClass`, and Xorg's
 SetFontPath surplus-byte `BadLength`; each applies with no policy as a protocol
-or Xorg-parity fix.
+or Xorg-parity fix. A `SelectEvents` subscription on `XkbUseCorePtr` receives no
+keyboard interest-list notifications, matching Xorg where the core pointer has
+no XKB state.
 
 **Client state.** The policy is told three things, in this order of a client's
 life:

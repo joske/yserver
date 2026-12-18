@@ -54,6 +54,7 @@ pub(crate) use window_destroy::{destroy_window_subtree, execute_destroy};
 mod windows;
 mod xi;
 mod xkb;
+pub(crate) use xkb::xkb_access_device;
 #[cfg(unix)]
 mod xshm;
 mod xtest;

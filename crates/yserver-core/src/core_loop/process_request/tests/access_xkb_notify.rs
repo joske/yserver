@@ -546,6 +546,39 @@ fn receive_xkb_state_snapshot_advances_when_every_copy_is_denied() {
     }
 }
 
+/// Mutation: remove interest_recipients' device-spec filter so XkbUseCorePtr
+/// receives the keyboard's StateNotify too.
+#[test]
+fn state_notify_reaches_only_keyboard_interest_specs() {
+    let mut f = base_fixture();
+    for (client, device) in [(SENDER, 0x0100u16), (DENIED, 0x0200), (ALLOWED, 0x0100)] {
+        f.dispatch(client, 1, XKB_MAJOR, 0, &[1, 0, 0, 0]);
+        let mut body = [0; 12];
+        body[..2].copy_from_slice(&device.to_le_bytes());
+        body[2..4].copy_from_slice(&SEL_STATE.to_le_bytes());
+        body[6..8].copy_from_slice(&SEL_STATE.to_le_bytes());
+        f.dispatch(client, 2, XKB_MAJOR, 1, &body);
+        f.drain(client);
+    }
+    f.dispatch(
+        SENDER,
+        3,
+        XKB_MAJOR,
+        5,
+        &[0, 1, 0x10, 0x10, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+
+    assert!(
+        f.drain(DENIED).is_empty(),
+        "pointer interest got StateNotify"
+    );
+    let keyboard = f.drain(ALLOWED);
+    assert!(
+        keyboard.len() == 32 && keyboard[..2] == [XKB_EVENT_BASE, STATE],
+        "keyboard interest did not get one StateNotify: {keyboard:?}"
+    );
+}
+
 // ---- shared fanout -------------------------------------------------------
 
 /// `fanout_event_to_clients_with_receive`: one check per distinct recipient

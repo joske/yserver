@@ -79,7 +79,7 @@ fn xkb_device_access_mode(minor: u8) -> Option<AccessMode> {
 /// minor with a device mode, maps `XkbDfltXIId` to pointer 2 only for
 /// minors 15 and 16, and maps `XkbUseCoreKbd`, XKB id 1, concrete keyboard
 /// ids and a missing short-body selector to its one shared master keyboard 3.
-fn xkb_access_device(minor: u8, selector: u16) -> u16 {
+pub(crate) fn xkb_access_device(minor: u8, selector: u16) -> u16 {
     if selector == XKB_USE_CORE_POINTER
         || (selector == XKB_DEFAULT_XI_ID && matches!(minor, 15 | 16))
     {
