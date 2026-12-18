@@ -928,7 +928,9 @@ yserver's handlers in the plan, with these rules:
   `GetDeviceInfo` and `SetDeviceInfo` continue operating on pointer 2 without
   this keyboard-class error.
 
-  Each XKB request's length is checked first: an exact length for Xorg's
+  Inside the XKB handler, each request's length is checked first (the
+  extension-dispatch check and an unknown minor's `BadRequest` come before
+  it): an exact length for Xorg's
   `REQUEST_SIZE_MATCH` requests, with or without a policy, and the existing
   minimum for the others (none for ListComponents, GetKbdByName and
   SetDeviceInfo, a yserver gap left as is). Then initialization, then the
