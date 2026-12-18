@@ -551,17 +551,17 @@ fn receive_xkb_state_snapshot_advances_when_every_copy_is_denied() {
 #[test]
 fn state_notify_reaches_only_keyboard_interest_specs() {
     let mut f = base_fixture();
-    for (client, device) in [(SENDER, 0x0100u16), (DENIED, 0x0200), (ALLOWED, 0x0100)] {
+    for (client, device) in [(DENIED, 0x0200u16), (ALLOWED, 0x0100)] {
         f.dispatch(client, 1, XKB_MAJOR, 0, &[1, 0, 0, 0]);
+        f.drain(client);
         let mut body = [0; 12];
         body[..2].copy_from_slice(&device.to_le_bytes());
         body[2..4].copy_from_slice(&SEL_STATE.to_le_bytes());
         body[6..8].copy_from_slice(&SEL_STATE.to_le_bytes());
         f.dispatch(client, 2, XKB_MAJOR, 1, &body);
-        f.drain(client);
     }
     f.dispatch(
-        SENDER,
+        ALLOWED,
         3,
         XKB_MAJOR,
         5,
@@ -570,7 +570,7 @@ fn state_notify_reaches_only_keyboard_interest_specs() {
 
     assert!(
         f.drain(DENIED).is_empty(),
-        "pointer interest got StateNotify"
+        "pointer selector client received bytes"
     );
     let keyboard = f.drain(ALLOWED);
     assert!(
