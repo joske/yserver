@@ -1043,9 +1043,9 @@ pub fn record_device_event(state: &mut ServerState, event: RecordedDeviceEvent) 
     }
 }
 
-/// Xorg's ClientStateRunning callback: every context holding FutureClients
-/// registers the new client on that RCAP; enabled ones whose RCAP selects
-/// clientStarted record the setup reply the client received.
+/// Yserver gates admission on installed policies; Xorg's `record.c` registers
+/// new clients with each FutureClients context unconditionally. Without a policy,
+/// yserver takes no admission snapshot; enabled contexts selecting clientStarted record setup.
 pub(crate) fn client_started(state: &mut ServerState, client: ClientId, setup_reply: &[u8]) {
     let Some((base, order)) = state
         .clients
