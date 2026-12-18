@@ -262,8 +262,46 @@ it. Several monitors can use VRR at once; others keep their fixed refresh.
 Color management / HDR is a valid future direction but not yet
 implemented.
 
-## What's not in this document
+## Access control
 
-- Security model. yserver does not yet enforce per-client
-  capability restrictions; a client can read other clients'
-  windows, observe global input, and inspect the clipboard. 
+Access control is a layer of checks on what connected clients may do. One
+`AccessPolicy` trait ([`crates/yserver-core/src/access.rs`](../crates/yserver-core/src/access.rs))
+defines nine checks: server, extension access, extension dispatch, resource,
+device, client, property, send, and receive. It also receives the lifecycle
+notifications `client_connected`, `connection_gone`, `owner_gone`, and
+`generation_ended`. Checks use the `AccessMode` bits; policies run in list
+order, and the first denial wins.
+
+Checks generally run after an operand's own validation and before its effect.
+Where Xorg orders a check earlier, such as checking `SetCloseDownMode` before
+its mode error, the design follows Xorg site by site. The compatibility
+reference is Xorg 26.1.0; the [access-control design](superpowers/specs/2026-10-30-access-control-layer-design.md)
+records the sites, modes, insertion points, denial results, and references.
+Work the server performs as `SERVER_OWNER` is not checked by request checks,
+and `SERVER_OWNER` is never a client-hook target. The receive check is the
+exception for rootless selection-bridge notifications ([design spec, line
+555](superpowers/specs/2026-10-30-access-control-layer-design.md#L555)).
+Deferred work, such as RECORD `FutureClients` and MIT-SCREEN-SAVER attributes,
+is checked for the client that installed it.
+
+Each site interprets `Deny` (see the design spec's “A denial is interpreted by
+its site” table):
+
+- A whole request usually returns the policy's error. Extension dispatch
+  answers `BadRequest(0)`, and a denied extension is reported absent.
+- A listed entry can be omitted, or a delivery can be skipped.
+- A few replies are cleared instead of refused.
+
+With no policy installed, access checks return before doing any work, and the
+access sites leave each reply, reply order, and error unchanged.
+
+A new extension, request, or event path is designed together with its access
+sites. Its design specifies each check kind's sites, modes, insertion points,
+and denial outcomes; its implementation adds those checks with tests. A
+handler or event producer without access sites is a review question.
+
+The layer covers every site, but no policy is installed in production yet.
+Until SECURITY (PR 6), a client can read other clients' windows and observe
+global input. Selection notifications go through the receive check.
+Clipboard isolation is a non-goal of the layer: until selections have their
+own design, any client can read it, even after SECURITY.
