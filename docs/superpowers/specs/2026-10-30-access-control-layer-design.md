@@ -988,10 +988,11 @@ have no yserver handler, so no site; yserver has no `-ac` switch, so there is
 no counterpart to Xorg's host-management bypass in `AuthorizedClient`
 (`os/access.c:1298`).
 
-Every addition above, including lookups, scans, snapshots, redaction and RECORD
-registration bookkeeping, runs only when a policy is installed; with no policy
-the replies, their order and the error precedence are unchanged, and no device
-or client check reaches input activation or replay. The no-policy wire changes
+Every addition above, including lookups, scans, snapshots, redaction and RECORD's
+admission check, runs only when a policy is installed. RECORD always records the
+FutureClients registrar, with or without a policy. With no policy the replies,
+their order and the error precedence are unchanged, and no device or client
+check reaches input activation or replay. The no-policy wire changes
 are XKB exact-length `BadLength`, the corrected local `PerClientFlags`
 `XkbErr_BadDevice`/`XkbErr_BadClass` reason bytes (`0xff`/`0xfe`), core-pointer
 keyboard/Bell/LED `BadKeyboard` with `XkbErr_BadClass`, and Xorg's

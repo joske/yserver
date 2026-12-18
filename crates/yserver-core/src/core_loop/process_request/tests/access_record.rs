@@ -762,9 +762,10 @@ fn install_client_policy(f: &mut RecordAccessFixture, calls: &AccessCalls, denie
             Arc::clone(calls),
             "",
             move |_, c| {
-                (c.hook == ExtensionHook::Client && c.owner.is_some_and(|t| denied.contains(&t)))
-                    .then_some(DENY_ERROR)
-                    .map_or(Decision::Allow, Decision::Deny)
+                (c.hook == ExtensionHook::Client
+                    && (denied.contains(&c.client) || c.owner.is_some_and(|t| denied.contains(&t))))
+                .then_some(DENY_ERROR)
+                .map_or(Decision::Allow, Decision::Deny)
             },
         )));
 }
@@ -815,6 +816,138 @@ fn assert_context_clients(
 fn reset_policy(f: &mut RecordAccessFixture, calls: &AccessCalls) {
     f.state.host_access.policies.clear();
     calls.lock().unwrap().clear();
+}
+
+fn prepare_future_context(f: &mut RecordAccessFixture) {
+    use std::time::{Duration, Instant};
+
+    f.state.start_instant = Instant::now() + Duration::from_secs(30);
+    add_client(f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(f, CLIENT_THREE, CLIENT_THREE_BASE);
+    create_context(f, CLIENT, CONTEXT, &[], &[]);
+    let range = x11rec::Range {
+        client_started: 1,
+        ..Default::default()
+    };
+    let body = register_body(CONTEXT, &[x11rec::FUTURE_CLIENTS], &[range]);
+    run_record_request(f, CLIENT_TWO, 2, x11rec::REGISTER_CLIENTS, &body);
+    context_op(f, (CLIENT_THREE, 3, CONTEXT));
+    read_record_stream(f, CLIENT_THREE);
+}
+
+fn read_record_stream(f: &mut RecordAccessFixture, client: ClientId) -> Vec<u8> {
+    let peer = &mut f
+        .peers
+        .iter_mut()
+        .find(|entry| entry.0 == client)
+        .expect("recorder peer")
+        .1;
+    read_all_available(peer)
+}
+
+fn report_has(f: &mut RecordAccessFixture, context: ResourceId, client: u32) -> bool {
+    get_context_report(f, context)
+        .windows(4)
+        .any(|bytes| bytes == client.to_le_bytes())
+}
+
+fn admit_client(f: &mut RecordAccessFixture, id: ClientId, base: u32, registered: bool) -> Vec<u8> {
+    add_client(f, id, base);
+    crate::core_loop::record::client_started(&mut f.state, id, &[0x5a; 4]);
+    assert_eq!(report_has(f, CONTEXT, base), registered);
+    assert!(
+        f.state.clients.contains_key(&id.0),
+        "admission disconnects client"
+    );
+    read_record_stream(f, CLIENT_THREE)
+}
+
+fn assert_admission_calls(calls: &AccessCalls, expected: &[(ClientId, ClientId)]) {
+    let recorded = calls.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .filter(|c| c.hook == ExtensionHook::Client)
+            .map(|c| (c.client, c.owner, c.mode, c.request))
+            .eq(expected
+                .iter()
+                .map(|(actor, target)| { (*actor, Some(*target), Some(AccessMode::READ), None) })),
+        "admission trace differs"
+    );
+}
+
+#[test]
+fn record_future_clients_uses_registrar_for_admission() {
+    // Mutations: ask the context owner, pass request opcodes, check after push, or emit ClientStarted on denial.
+    use super::access_notify_support::split_frames;
+
+    let mut allowed = record_access_fixture();
+    prepare_future_context(&mut allowed);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut allowed, &calls, &[]);
+    let stream = admit_client(&mut allowed, ClientId(4), 0x0400_0000, true);
+    assert_admission_calls(&calls, &[(CLIENT_TWO, ClientId(4))]);
+    let frames = split_frames(&stream, ClientByteOrder::LittleEndian);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][1], x11rec::CLIENT_STARTED);
+    assert_eq!(
+        u32::from_le_bytes(frames[0][12..16].try_into().unwrap()),
+        0x0400_0000
+    );
+
+    let mut denied = record_access_fixture();
+    prepare_future_context(&mut denied);
+    install_client_policy(&mut denied, &calls, &[CLIENT_TWO]);
+    let denied_stream = admit_client(&mut denied, ClientId(4), 0x0400_0000, false);
+    assert_admission_calls(&calls, &[(CLIENT_TWO, ClientId(4))]);
+    assert!(denied_stream.is_empty());
+}
+
+#[test]
+fn record_future_clients_skips_gone_registrar_only_with_policy() {
+    // Mutations: apply registrar liveness without a policy, or use the live context owner as registrar.
+    use crate::core_loop::process_disconnect::process_disconnect;
+
+    let mut live = record_access_fixture();
+    prepare_future_context(&mut live);
+    let live_stream = admit_client(&mut live, ClientId(4), 0x0400_0000, true);
+
+    let mut gone = record_access_fixture();
+    prepare_future_context(&mut gone);
+    process_disconnect(&mut gone.state, &mut gone.backend, CLIENT_TWO);
+    assert_eq!(
+        admit_client(&mut gone, ClientId(4), 0x0400_0000, true),
+        live_stream
+    );
+
+    let mut protected = record_access_fixture();
+    prepare_future_context(&mut protected);
+    process_disconnect(&mut protected.state, &mut protected.backend, CLIENT_TWO);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut protected, &calls, &[]);
+    let _ = admit_client(&mut protected, ClientId(4), 0x0400_0000, false);
+    assert_admission_calls(&calls, &[]);
+}
+
+#[test]
+fn record_future_clients_keeps_latest_all_clients_registrar_per_context() {
+    // Mutations: retain the first registrar, recognize only literal FutureClients, or reuse one context's decision.
+    let mut f = record_access_fixture();
+    add_client(&mut f, CLIENT_TWO, CLIENT_TWO_BASE);
+    add_client(&mut f, CLIENT_THREE, CLIENT_THREE_BASE);
+    create_context(&mut f, CLIENT, CONTEXT, &[], &[]);
+    let all = register_body(CONTEXT, &[x11rec::ALL_CLIENTS], &[]);
+    for (client, seq) in [(CLIENT_TWO, 2), (CLIENT, 3)] {
+        run_record_request(&mut f, client, seq, x11rec::REGISTER_CLIENTS, &all);
+    }
+    create_context(&mut f, CLIENT, NEW_CONTEXT, &[], &[]);
+    let future = register_body(NEW_CONTEXT, &[x11rec::FUTURE_CLIENTS], &[]);
+    run_record_request(&mut f, CLIENT_TWO, 4, x11rec::REGISTER_CLIENTS, &future);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_client_policy(&mut f, &calls, &[CLIENT_TWO]);
+    let _ = admit_client(&mut f, ClientId(4), 0x0400_0000, true);
+    assert_admission_calls(&calls, &[(CLIENT, ClientId(4)), (CLIENT_TWO, ClientId(4))]);
+    assert!(!report_has(&mut f, NEW_CONTEXT, 0x0400_0000));
 }
 
 #[test]
