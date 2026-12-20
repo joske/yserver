@@ -1,6 +1,6 @@
 # SECURITY extension
 
-Status: draft, review round 4 applied. PR 6 of the access control series
+Status: draft, review round 5 applied. PR 6 of the access control series
 (`2026-10-30-access-control-layer-design.md`, "The series"). Builds on PR 5
 plan 3b (#422). Ships as three PRs, one per plan (6a, 6b, 6c).
 
@@ -41,6 +41,13 @@ every row of the isolation catalog fails for it, on one machine, through
   properties, pixels, events, its windows in the tree). Exceptions: the root
   window as listed below and the XSETTINGS settings. Drag and drop with
   trusted clients waits for the selection-mediation spec.
+- **Content, not existence.** The guarantee is about content and control: an
+  untrusted client never obtains trusted content (pixels, keystrokes,
+  properties, input data, attributes, reply data) and cannot inject input,
+  modify trusted state or take focus. Low-bandwidth side channels that reveal
+  only that a trusted object or listener exists, or a coarse state, are
+  accepted and listed under "Accepted side channels"; they are documented,
+  not closed.
 - **Grabs follow focus.** An untrusted active keyboard grab holds only while
   the keyboard would deliver to one of its windows anyway; an active pointer
   grab only while the pointer is in one of its windows. `confine_to` and
@@ -85,7 +92,10 @@ every row of the isolation catalog fails for it, on one machine, through
   listeners selected by the event mask for the allowed root messages, the tray
   manager for a dock request); creating or reparenting a trusted window into
   an untrusted window fails with `BadAccess`; the internal rootless window
-  managers do not give focus to an untrusted window on map (rule 6).
+  managers do not give focus to an untrusted window on map, and an untrusted
+  `_NET_ACTIVE_WINDOW` is dropped when the window manager is external (rule
+  5); a window manager moving focus away from an untrusted grab owner sees the
+  grab's `NotifyUngrab` events first and a `NotifyNormal` `FocusIn` (rule 6).
 
 ## Non-goals
 
@@ -140,10 +150,7 @@ outcome are updated in the same commit:
 5. **Subscription mask.** The `RECEIVE` checks made while registering a
    selection in core `CreateWindow`/`ChangeWindowAttributes`, XI1
    `SelectExtensionEvent`, XI2 `XISelectEvents` and RANDR `SelectInput` carry
-   the requested mask bits in `AccessContext`. `ChangeWindowAttributes` with
-   an empty value mask runs a `SET_ATTR` check for the window
-   (`windows.rs:1374`); `SecurityPolicy` allows it for trusted callers, so
-   their bytes do not change.
+   the requested mask bits in `AccessContext`.
 6. **Lookups on `AccessContext`.** `selection_owner(atom)`,
    `atom_by_name(&str)`, the effective keyboard focus window and the window
    under the pointer, read-only.
@@ -395,7 +402,10 @@ window manager and the macOS shell:
     `_NET_ACTIVE_WINDOW` additionally requires the keyboard condition: an
     application may move focus between its own windows, never take it from a
     trusted one. yserver's internal window managers check it again when they
-    act on the message, not only when it is sent.
+    act on the message. An external window manager cannot recheck it when it
+    later calls `SetInputFocus` (trusted), so with an external window manager
+    an untrusted `_NET_ACTIVE_WINDOW` is dropped; applications still get focus
+    when the user clicks them.
   - `UnmapNotify` whose event field is the root and whose window field is one
     of the caller's windows (ICCCM withdraw).
 - To the tray manager, core `SendEvent` only: `ClientMessage`, format 32, type
@@ -418,6 +428,14 @@ window under the pointer is one of its windows. Both fail while a trusted
 client holds an active grab on that device, since its input then goes to the
 trusted grab (this also stops a warp from moving a trusted drag).
 
+**`PointerRoot` and tree changes.** With focus `PointerRoot`, the effective
+keyboard target follows the pointer. A window change under a still pointer
+(an untrusted window mapped, raised, moved or resized there) does not make an
+untrusted window the effective keyboard target: keys keep going to the
+previous target until the pointer itself moves (a real motion event) into the
+untrusted window. The window under the pointer for the pointer condition is
+updated as usual.
+
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
   and activation of its passive grabs): master devices only, granted only
   while the device's condition holds. `confine_to` is ignored; synchronous
@@ -426,7 +444,11 @@ trusted grab (this also stops a warp from moving a trusted drag).
   whenever the server is about to consult it and its device's condition
   fails: before routing an input event of that device, before arbitrating
   another client's grab request (`grabs.rs:1742`), and before a focus change
-  computes its focus-event mode (`focus_pointer.rs:278`). That covers focus
+  computes its focus-event mode, judged on the incoming focus
+  (`focus_pointer.rs:278`). In that last case the release's `NotifyUngrab`
+  events come first and the new focus's `FocusIn` has mode `NotifyNormal`
+  rather than `NotifyWhileGrabbed` — the trusted event order a window manager
+  sees when it moves focus away from an untrusted grab owner. That covers focus
   moved by the window manager (`focus_pointer.rs:235`), `PointerRoot` focus
   following the pointer, and windows mapped, moved or reparented under a
   still pointer.
@@ -438,7 +460,7 @@ trusted grab (this also stops a warp from moving a trusted drag).
   (a drag the user started there), and the grab ends at that button's release
   whatever other buttons are down (`pointer_fanout.rs:3294`). Presses and
   releases of other buttons are routed as if no grab existed, and their state
-  is cleared from the drag's motion events.
+  is cleared from the drag's motion and release events.
 - **Activation by yserver's window managers:** the rootless (`rootless/seat.rs`,
   `topology.rs:417`) and macOS (`shell.rs:441`) window managers give focus to
   an untrusted window only on user interaction with it (a click or a
@@ -449,7 +471,10 @@ trusted grab (this also stops a warp from moving a trusted drag).
 - **Slave devices:** `GET_ATTR`, `GET_FOCUS` and listing only.
 - **Warp** (core `WarpPointer`, `XIWarpPointer`): only under the pointer
   condition, and the final position after clamping must be in one of its
-  windows (amendment 7); else the layer's denial.
+  windows (amendment 7); else the layer's denial. Motion and crossing events
+  the warp generates carry the warp's origin and reach untrusted recipients
+  only (a trusted frame selecting motion over the client's window does not
+  receive them, `fanout.rs:235`).
 - **Bell** (core, XKB `Bell`, XI1 `DeviceBell`): only under the keyboard
   condition.
 - **`QueryKeymap`:** the layer's zeroed reply unless the keyboard condition
@@ -488,7 +513,9 @@ window. Learning the number is accepted; every operation on it is denied.
   included), the setup root's `current_input_masks` and XI1
   `GetSelectedExtensionEvents`' all-clients list include only untrusted
   clients' selections (amendment 8; `windows.rs:3490`, `run.rs:4100`,
-  `xi/dispatch/events.rs:859`).
+  `xi/dispatch/events.rs:859`). The setup reply is built before the client is
+  registered and possibly before the policy is active, so its filter uses the
+  trust carried by the setup reservation (`setup_thread.rs:268`).
 - **Errors before checks:** where a site validates state of a trusted object
   before its access check (`SetInputFocus`, `SetDeviceFocus` and `XISetFocus`
   viewability, `NameWindowPixmap` redirection, `composite_damage.rs:275`,
@@ -514,6 +541,28 @@ window. Learning the number is accepted; every operation on it is denied.
 - **Reply-field inventory:** plan 6a lists every reply and event field that
   carries another client's window XID (core, XI, RANDR, Composite, XFIXES,
   Present, SHAPE) and marks each filtered or accepted as a number.
+
+## Accepted side channels
+
+Within "content, not existence", these are known, accepted and documented in
+the HLD. Each reveals only that a trusted object or listener exists, or a
+coarse state; none carries trusted content:
+
+- XIDs of trusted windows (root properties, the frame as parent).
+- Exclusive selection conflicts: selecting `ButtonPress`, `SubstructureRedirect`
+  or `ResizeRedirect` on its own window, or XI1 exclusive classes, fails when a
+  trusted client (typically the window manager) already holds them
+  (`windows.rs:1794`, `xi/dispatch/events.rs:722`).
+- Restacking: whether a `ConfigureNotify` follows a raise of its own window
+  depends on a hidden trusted sibling above it; `host_x11` forwards
+  conditional restacking and the host evaluates it.
+- A no-op `ChangeWindowAttributes` with no values on a trusted window succeeds.
+- Held input state: a key or button still held from a trusted window appears
+  in `QueryKeymap` or the button mask once the condition holds; XI2 scroll
+  valuators carry their accumulated value.
+- Selection ownership and its changes (Non-goals).
+- Timing: when the client receives focus, crossing and exposure events, and
+  the server's response time.
 
 ## Pixels
 
@@ -683,9 +732,9 @@ amendments.
 | Vector | Operations | Expected for untrusted |
 |---|---|---|
 | Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, SHM `GetImage` out of bounds, `NameWindowPixmap` + DRI3 export of a redirected own window, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, each path on KMS and `host_x11` | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
-| Global input | XI2 raw on root and via own grab, root selections, RECORD device records, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, saver `QueryInfo`, DPMS `Info`, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window | denied, neutral, cleared, released or never delivered |
-| Injection | XTEST `FakeInput` core and XI; `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | `BadRequest`(0) / dropped |
-| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; `ChangeWindowAttributes` with no values on a trusted window; XRes and RECORD on trusted clients; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; same as unused; filtered |
+| Global input | XI2 raw on root and via own grab, root selections, RECORD device records, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, saver `QueryInfo`, DPMS `Info`, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus | denied, neutral, cleared, released or never delivered |
+| Injection | XTEST `FakeInput` core and XI; `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | `BadRequest`(0) / dropped |
+| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; XRes and RECORD on trusted clients; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; same as unused; filtered |
 | Others' existence | `QueryTree` root, `TranslateCoordinates`, `QueryPointer`/`XIQueryPointer` over a trusted window, focus queries with trusted focus and `FollowKeyboard`, `xwininfo -tree`, `xprop -id` from `_NET_CLIENT_LIST`, `Expose`/`GraphicsExpose` under a trusted window | omitted / visible-only child / cleared / `PointerRoot` / `BadAccess` / none |
 | Destruction | `KillClient`, `DestroyWindow` and `DestroySubwindows` on root, frame or trusted window, `_NET_CLOSE_WINDOW` naming a trusted window | `BadAccess` / dropped |
 | Server and devices | every Denied member of rule 1; root requests outside the root table | denied |
