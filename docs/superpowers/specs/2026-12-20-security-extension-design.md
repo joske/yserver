@@ -1,6 +1,6 @@
 # SECURITY extension
 
-Status: draft, review round 3 applied. PR 6 of the access control series
+Status: draft, review round 4 applied. PR 6 of the access control series
 (`2026-10-30-access-control-layer-design.md`, "The series"). Builds on PR 5
 plan 3b (#422). Ships as three PRs, one per plan (6a, 6b, 6c).
 
@@ -78,9 +78,14 @@ every row of the isolation catalog fails for it, on one machine, through
   Differences appear only where a trusted client meets an untrusted one, all
   listed here: SECURITY in `ListExtensions`; an untrusted window's unpainted
   background and inherited border are the default fill (as Xorg's `forcedBG`,
-  `security.c:749-751`); synthetic events from untrusted clients do not reach
-  trusted recipients; creating or reparenting a trusted window into an
-  untrusted window fails with `BadAccess`.
+  `security.c:749-751`); an untrusted window is clipped and exposed as a
+  redirected window is (siblings never clip it, so occlusion produces no
+  `Expose` for any listener); synthetic events from untrusted clients reach
+  trusted clients only as rule 5 lists (the window manager and other root
+  listeners selected by the event mask for the allowed root messages, the tray
+  manager for a dock request); creating or reparenting a trusted window into
+  an untrusted window fails with `BadAccess`; the internal rootless window
+  managers do not give focus to an untrusted window on map (rule 6).
 
 ## Non-goals
 
@@ -137,30 +142,38 @@ outcome are updated in the same commit:
    `SelectExtensionEvent`, XI2 `XISelectEvents` and RANDR `SelectInput` carry
    the requested mask bits in `AccessContext`. `ChangeWindowAttributes` with
    an empty value mask runs a `SET_ATTR` check for the window
-   (`windows.rs:1374`).
+   (`windows.rs:1374`); `SecurityPolicy` allows it for trusted callers, so
+   their bytes do not change.
 6. **Lookups on `AccessContext`.** `selection_owner(atom)`,
    `atom_by_name(&str)`, the effective keyboard focus window and the window
    under the pointer, read-only.
-7. **New sites.** QueryTree child entries; focus reply fields (core, XI1,
-   XI2); `ListInstalledColormaps` entries; aggregate event-mask fields
-   (`GetWindowAttributes` `all_event_masks`, the setup root's
-   `current_input_masks`); RECORD and XRes client-spec resolution before
-   range validation; a target check at the start of `SetInputFocus`,
-   `SetDeviceFocus` and `XISetFocus` that sees the target, special values
-   included; the final pointer position of `WarpPointer`/`XIWarpPointer`
-   after clamping; `ChangeActivePointerGrab`'s device; MIT-SCREEN-SAVER
-   `QueryInfo` and DPMS `Info` (no check today); `RevokeAuthorization`
-   (`DESTROY` on the authorization).
-8. **Neutral replies.** Denials at these sites answer a neutral reply instead
-   of `BadAccess`, for every policy, as core `QueryPointer` and `QueryKeymap`
-   already do: `XIQueryPointer` (cleared, like core), `GetMotionEvents` and
-   XI1 `GetDeviceMotionEvents` (zero events), `QueryInfo` (state `Disabled`,
-   kind `Blanked`, `til_or_since` 0, idle 0), DPMS `Info` (power level `On`,
-   enabled flag unchanged).
-9. **RECORD future clients.** A gone `FutureClients` registrar is judged by
-   `check_client` with its admission, retained after its connection closes,
-   for every active policy, instead of being skipped (`record.rs:1058`; layer
-   spec `:1014`).
+7. **New sites.** QueryTree child entries; `ListInstalledColormaps` entries;
+   RECORD and XRes client-spec resolution before range validation; a target
+   check at the start of `SetInputFocus`, `SetDeviceFocus` and `XISetFocus`
+   that sees the target, special values included; the final pointer position
+   of `WarpPointer`/`XIWarpPointer` after clamping; `ChangeActivePointerGrab`'s
+   device; `RevokeAuthorization` (`DESTROY` on the authorization). Focus reply fields
+   are a reply filter (amendment 8).
+8. **Reply filters.** A new hook, `redact(ctx, client, Redaction) -> bool`,
+   default `false`, asked by sites that keep answering normally but may
+   neutralize fields. It changes nothing for a policy that does not implement
+   it, so existing denial outcomes and trusted replies stay as they are. Sites
+   and neutral values: `XIQueryPointer` and core `QueryPointer` pointer fields
+   (cleared as the layer's core denied reply) and keyboard modifier/group
+   fields; `GetMotionEvents` and XI1 `GetDeviceMotionEvents` (zero events);
+   `QueryInfo` (state `Disabled`, kind `Blanked`, `til_or_since` 0, idle 0);
+   DPMS `Info` (power level `On`); `XIQueryDevice` live state (buttons,
+   valuators, scroll values); focus fields (amendment 7); aggregate event
+   masks (core `all_event_masks` of any window the client may read, the root
+   included, the setup root's `current_input_masks`, XI1
+   `GetSelectedExtensionEvents`' all-clients list); the paired-device fields
+   of delivered input events (rule 4).
+9. **RECORD future clients.** `AccessPolicy::gone_registrar(ctx, registrar,
+   client) -> Decision`, default `Deny`, asked when a `FutureClients`
+   registrar has disconnected (`record.rs:1058`). The default keeps the layer's
+   current rule (layer spec `:1014`) for every other policy;
+   `SecurityPolicy` answers from the registrar's pinned trust, so a trusted
+   RECORD session behaves under SECURITY as with no policy installed.
 10. **Implicit storage.** The backends can give a window its own storage
     without a client redirect, invisible to the protocol (Pixels).
 
@@ -259,9 +272,12 @@ layer's `BadAccess`; `XISetClientPointer` only for the caller itself; XKB
 in the core and are never forwarded to a shared host connection
 (`xkb.rs:143-149`, `:250-262`); RANDR `GetScreenResources` is answered as
 `GetScreenResourcesCurrent` (no hardware reprobe, `randr_ext/screen.rs:135`);
-`XIQueryDevice` and XI1 `QueryDeviceState` with live state fields (buttons,
-valuators, scroll values, key state) cleared when the device's condition
-fails; the neutral replies of amendment 8.
+XI1 `QueryDeviceState` under the condition of the device's classes (keyboard
+classes the keyboard condition, pointer classes the pointer condition), else
+the layer's `BadAccess`; `XIQueryDevice` with live state fields filtered when
+the device's condition fails (amendment 8), the advertised valuator ranges
+unchanged; motion history always empty for untrusted callers (amendment 8),
+since past samples may come from a trusted interaction.
 
 ### 2. Objects
 
@@ -269,7 +285,7 @@ fails; the neutral replies of amendment 8.
 |---|---|
 | Its own or another untrusted client's | everything the site allows today |
 | A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the XSETTINGS settings (rule 7) |
-| The root window | only the requests in the root table of plan 6a (rule 3); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
+| The root window | only the requests in the root table of plan 6a (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
 | The default colormap (TrueColor, `colormaps.rs:536-615`) | `USE`; `READ` of colours; `ADD` for the `Alloc*` requests; `REMOVE` for `FreeColors`; never `WRITE` or install |
 | Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only |
 | `SERVERTIME` counter | `READ` |
@@ -296,7 +312,8 @@ redirection, disconnect — reach only untrusted windows.
 The root rights apply only to the requests the 6a root table names: reading
 its attributes and geometry, `GetProperty`/`ListProperties`, `QueryTree` and
 `TranslateCoordinates` (filtered, rule 7), `QueryPointer`, creating top-level
-windows, selecting `PropertyChange` and `StructureNotify` for the root itself,
+windows, reparenting its own window to the root, destroying its own child of
+the root, selecting `PropertyChange` and `StructureNotify` for the root itself,
 RANDR `SelectInput` for screen and output changes, and the sends of rule 5.
 Every other request on the root — among them GLX `CreateWindow` and
 `MakeCurrent`/`MakeContextCurrent`/`SwapBuffers` (`glx.rs:373-388`, `:781`),
@@ -321,11 +338,12 @@ them by type:
   RECORD device records.
 - **Fields of the other device:** in an event delivered under one device's
   condition, the paired device's live fields are cleared when its condition
-  fails: pointer coordinates (root and event, `same_screen` kept), child and
-  button state in key events while the pointer is outside its windows; modifier
-  and group state in pointer events while the keyboard condition fails. The
-  same applies to `XIQueryPointer`'s modifier and group fields
-  (`key_fanout.rs:1297`, `focus.rs:250`).
+  fails (amendment 8): pointer coordinates (root and event, `same_screen`
+  kept), child and button state in key events while the pointer is outside its
+  windows; modifier and group state in pointer events while the keyboard
+  condition fails. The same applies to the modifier and group fields of core
+  `QueryPointer` and `XIQueryPointer` (`key_fanout.rs:1297`,
+  `focus_pointer.rs:546`, `focus.rs:250`).
 - **XI2 `DeviceChanged`:** only when its device is a keyboard and the keyboard
   condition holds, or a pointer and the pointer condition holds (amendment 4).
   Enter, Leave and Focus events: only for its own windows.
@@ -343,10 +361,15 @@ them by type:
 - **SYNC:** `CounterNotify` for its own and `SERVERTIME` counters;
   `AlarmNotify` (`Global`) for its own alarms, which can only watch counters
   it may read (`IDLETIME*` alarms are denied at `CreateAlarm`/`ChangeAlarm`).
-- **Exposure:** an untrusted window has its own storage, so occlusion by any
-  window never loses its content and produces no `Expose`, `GraphicsExpose` or
-  `NoExpose` geometry shaped by another window (Pixels). `host_x11` exposures
-  from the host are recomputed from the core's view (`fanout.rs:656-710`).
+- **Exposure:** an untrusted window whose parent is trusted is clipped as a
+  redirected window is: its clip is its own shape, never reduced by siblings.
+  Uncovering it therefore repaints nothing and sends no `Expose`, and a copy's
+  background paint, damage and `GraphicsExpose`/`NoExpose` reply derive from
+  that clip, never from another window's outline (`windows.rs:98`, `:3246`,
+  `drawing.rs:1374`, `:1442`). Listed in Goals, since a trusted listener on
+  that window sees the same. `host_x11` computes exposures for untrusted
+  windows from the core's clip, not the host's rectangles
+  (`fanout.rs:656-710`).
 - **Synthetic events:** rule 5.
 
 ### 5. Sending
@@ -360,7 +383,10 @@ window manager and the macOS shell:
 - To the `InputFocus` or `PointerWindow` destinations: resolved through the
   client's filtered view (a focus it may not see is `PointerRoot`), then as
   above.
-- To the root, core `SendEvent` only:
+- To the root, core `SendEvent` only, delivered to the root listeners the
+  event mask selects (the window manager by `SubstructureRedirect`, other
+  clients by `SubstructureNotify`), as X does — the trusted recipients Goals
+  list:
   - `ClientMessage`, format 32, message type in the EWMH/ICCCM list
     (`_NET_ACTIVE_WINDOW`, `_NET_WM_STATE`, `_NET_MOVERESIZE_WINDOW`,
     `_NET_WM_MOVERESIZE`, `_NET_CLOSE_WINDOW`, `_NET_REQUEST_FRAME_EXTENTS`,
@@ -368,7 +394,8 @@ window manager and the macOS shell:
     target applications), whose window field is one of the caller's windows.
     `_NET_ACTIVE_WINDOW` additionally requires the keyboard condition: an
     application may move focus between its own windows, never take it from a
-    trusted one.
+    trusted one. yserver's internal window managers check it again when they
+    act on the message, not only when it is sent.
   - `UnmapNotify` whose event field is the root and whose window field is one
     of the caller's windows (ICCCM withdraw).
 - To the tray manager, core `SendEvent` only: `ClientMessage`, format 32, type
@@ -387,24 +414,36 @@ is yserver's.
 The conditions, evaluated on the routing the server would do with no grab:
 **keyboard** — the effective focus (after resolving `PointerRoot` to the
 window under the pointer) is one of the caller's windows; **pointer** — the
-window under the pointer is one of its windows.
+window under the pointer is one of its windows. Both fail while a trusted
+client holds an active grab on that device, since its input then goes to the
+trusted grab (this also stops a warp from moving a trusted drag).
 
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
   and activation of its passive grabs): master devices only, granted only
   while the device's condition holds. `confine_to` is ignored; synchronous
   modes are treated as asynchronous, so an untrusted grab never freezes a
   device. A grab is released, through the normal ungrab path with its events,
-  at the first input event of its device whose natural target fails the
-  condition, before the event is routed. That covers focus moved by the
-  window manager (`focus_pointer.rs:235`), `PointerRoot` focus following the
-  pointer, and windows mapped, moved or reparented under a still pointer.
+  whenever the server is about to consult it and its device's condition
+  fails: before routing an input event of that device, before arbitrating
+  another client's grab request (`grabs.rs:1742`), and before a focus change
+  computes its focus-event mode (`focus_pointer.rs:278`). That covers focus
+  moved by the window manager (`focus_pointer.rs:235`), `PointerRoot` focus
+  following the pointer, and windows mapped, moved or reparented under a
+  still pointer.
   `ChangeActivePointerGrab` checks the device (amendment 7). For untrusted
   callers only, `XIGrabDevice` requires a viewable grab window, as the core
   grab does.
 - **Implicit pointer grab** from a button press in its own window: the
   initiating button's motion and release keep going to it, as for any client
-  (a drag the user started there). Presses and releases of other buttons are
-  routed as if no grab existed.
+  (a drag the user started there), and the grab ends at that button's release
+  whatever other buttons are down (`pointer_fanout.rs:3294`). Presses and
+  releases of other buttons are routed as if no grab existed, and their state
+  is cleared from the drag's motion events.
+- **Activation by yserver's window managers:** the rootless (`rootless/seat.rs`,
+  `topology.rs:417`) and macOS (`shell.rs:441`) window managers give focus to
+  an untrusted window only on user interaction with it (a click or a
+  platform activation the user caused) or under the keyboard condition, never
+  on map.
 - **Passive grabs:** only on its own windows, on master devices; XI2
   `XIAllDevices` (0) and slave devices denied (layer spec `:856-860`).
 - **Slave devices:** `GET_ATTR`, `GET_FOCUS` and listing only.
@@ -432,18 +471,24 @@ window. Learning the number is accepted; every operation on it is denied.
 - **TranslateCoordinates and pointer queries:** the hit test skips windows the
   client may not see, so `child` is the topmost visible child, never a hidden
   one and never `None` because of one (`direct_child_at`,
-  `windows.rs:3830-3832`). Core `QueryPointer` and `XIQueryPointer` check the
-  queried window first, so a trusted window still answers `BadAccess`; then,
-  when the pointer condition fails, the reply is cleared (amendment 8). Both
-  use the filtered hit test.
+  `windows.rs:3830-3832`). For untrusted callers, `XIQueryPointer` checks the
+  queried window before the device (trusted order unchanged), so a trusted
+  window still answers `BadAccess`; then, when the pointer condition fails,
+  the reply is filtered (amendment 8), as core `QueryPointer`'s is. Both use
+  the filtered hit test.
+- **Conditional restacking:** `TopIf`, `BottomIf` and `Opposite` in an
+  untrusted `ConfigureWindow` or `CirculateWindow` test overlap only against
+  windows the client may see (`window.rs:621`, `windows.rs:2162`).
 - **Focus replies:** `GetInputFocus`, XI1 `GetDeviceFocus` and `XIGetFocus`
-  are allowed; the focus field is filtered (amendment 7): a window the client
+  are allowed; the focus field is filtered (amendment 8): a window the client
   may not see is reported as `PointerRoot`, core and XI1 `revert_to` as
   `PointerRoot`, and XI1's focus time as `CurrentTime`. `FollowKeyboard` is
   resolved to the keyboard's focus before filtering, in XI1 and XI2.
-- **Aggregate masks:** `all_event_masks` of its own windows and the setup
-  root's `current_input_masks` include only untrusted clients' selections
-  (amendment 7, `windows.rs:3490`, `run.rs:4100`).
+- **Aggregate masks:** `all_event_masks` of any window it may read (the root
+  included), the setup root's `current_input_masks` and XI1
+  `GetSelectedExtensionEvents`' all-clients list include only untrusted
+  clients' selections (amendment 8; `windows.rs:3490`, `run.rs:4100`,
+  `xi/dispatch/events.rs:859`).
 - **Errors before checks:** where a site validates state of a trusted object
   before its access check (`SetInputFocus`, `SetDeviceFocus` and `XISetFocus`
   viewability, `NameWindowPixmap` redirection, `composite_damage.rs:275`,
@@ -526,9 +571,12 @@ does not change when a trusted window covers it.
    Composite, SYNC, RENDER, GLX, Present, XFIXES regions
    (`shape_xfixes.rs:795`) and the partial `xid_in_use` sites
    (`colormaps.rs:144`, `:207`, `gc_pixmap_cursor.rs:144`, `render.rs:1067`,
-   `shape_xfixes.rs:2219`). Only creation operands: an existing region used as
-   an output (DAMAGE `Subtract` `parts`, `composite_damage.rs:835`, Xorg
-   `damageext.c:411`) is not a new resource. 6a inventories every creation
+   `shape_xfixes.rs:2219`). DAMAGE `Subtract` today inserts a region when a
+   nonzero `parts` names none (`composite_damage.rs:783-839`), creating a
+   resource with no XID validation; as Xorg (`damageext.c:411`), a nonzero
+   `parts` must name an existing writable region (`BadRegion` otherwise),
+   checked before any damage is consumed. Existing regions used as outputs
+   keep working. 6a inventories every creation
    handler. For untrusted callers only, GLX `CreateWindow` also requires its
    backing window to exist, and the effective backing is authorized at every
    use (`glx.rs:769`, `:1182`).
@@ -668,8 +716,8 @@ bytes normalized.
 
 ### Trusted unchanged
 
-The full suite passes, with only the PR 5 tests that pin an outcome changed by
-amendments 8 and 9 updated; with the policy inactive no check runs; a trusted
+The full suite passes unmodified, except tests that pinned the two existing
+bugs' behaviour; with the policy inactive no check runs; a trusted
 RECORD future-clients session keeps recording across activation.
 `ListExtensions` gains SECURITY.
 
