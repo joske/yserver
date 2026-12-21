@@ -1,6 +1,6 @@
 # SECURITY extension
 
-Status: draft, review round 6 applied. PR 6 of the access control series
+Status: draft, review round 7 applied. PR 6 of the access control series
 (`2026-10-30-access-control-layer-design.md`, "The series"). Builds on PR 5
 plan 3b (#422). Ships as three PRs, one per plan (6a, 6b, 6c).
 
@@ -95,9 +95,11 @@ every row of the isolation catalog fails for it, on one machine, through
   managers do not give focus to an untrusted window on map, and an untrusted
   `_NET_ACTIVE_WINDOW` is dropped when the window manager is external (rule
   5); a window manager moving focus away from an untrusted grab owner sees the
-  grab's `NotifyUngrab` events first and a `NotifyNormal` `FocusIn` (rule 6).; a window manager sees crossing events into an untrusted window that
-  appeared under a still pointer at the next pointer motion instead of at once
-  (rule 6); a trusted frame selecting motion does not receive motion from an
+  grab's `NotifyUngrab` events first and a `NotifyNormal` `FocusIn` (rule 6); a window manager sees crossing events into an untrusted
+  window that appeared under a still pointer, and the matching `LeaveNotify`
+  on the window it covered, at the next pointer motion instead of at once
+  (rule 6); an untrusted warp no longer fires a trusted negative `IDLETIME`
+  alarm, since it is not activity; a trusted frame selecting motion does not receive motion from an
   untrusted warp; a trusted grab request that would have met an untrusted grab
   whose condition no longer holds succeeds, because that grab is released
   first (rule 6); `BadAuthorizationProtocol` carries error value 0 where Xorg
@@ -191,6 +193,20 @@ outcome are updated in the same commit:
    RECORD session behaves under SECURITY as with no policy installed.
 10. **Implicit storage.** The backends can give a window its own storage
     without a client redirect, invisible to the protocol (Pixels).
+11. **Deferred pointer entry.** The crossing transition itself, not only the
+    delivery of its events, can be held by the policy: a hook
+    `AccessPolicy::defer_entry(ctx, window) -> bool`, default false, asked
+    when a tree change (not pointer motion) would move the window under the
+    pointer into `window`. When true, the sprite's window, crossing events
+    and keyboard descendant routing stay as they were until the next real
+    pointer motion (rule 6). Today the layer keeps the transition and drops
+    only denied copies (layer spec `:486`).
+12. **Grab activation gate.** A matched passive grab activates only when
+    `AccessPolicy::may_activate_grab(ctx, grab) -> bool`, default true,
+    allows it, asked before activation rather than per delivered copy. Today
+    the layer activates the grab even when its activating copy is denied
+    (layer spec `:447`); under SECURITY that would leave input captured by a
+    grab whose rule 6 condition does not hold.
 
 ## Activation
 
@@ -443,13 +459,13 @@ crossing events into it, no change of the keyboard's descendant routing (a
 concrete focus window whose pointer child becomes untrusted, `key_fanout.rs:1905`,
 `xi1_focus.rs:139`) or of the `PointerRoot` target, and the pointer condition
 does not yet hold for it. Everything happens at the next real pointer motion,
-as if the window had appeared then. This keeps keys from moving to an
+as if the window had appeared then (amendment 11). This keeps keys from moving to an
 untrusted window without the user, including through a focus-follows-mouse
 window manager reacting to a crossing. Moving out of an untrusted window under
 a still pointer happens at once, as today.
 
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
-  and activation of its passive grabs): master devices only, granted only
+  and activation of its passive grabs, amendment 12): master devices only, granted only
   while the device's condition holds. `confine_to` is ignored; synchronous
   modes are treated as asynchronous, so an untrusted grab never freezes a
   device. A grab is released, through the normal ungrab path with its events,
@@ -479,9 +495,15 @@ a still pointer happens at once, as today.
   platform activation the user caused) or under the keyboard condition, never
   on map. They execute an untrusted client's window-management requests
   (activation, `_NET_WM_MOVERESIZE`, `_NET_MOVERESIZE_WINDOW`) only while the
-  user is interacting with that window (a button held on it), checked when the
-  request is executed and before any native side effect such as releasing
-  mouse capture (`windows/rootless/shell.rs:886`). This is an explicit
+  user is interacting with that window: a pointer-driven move or resize
+  requires a live button press on that window whose native capture it owns;
+  a keyboard-driven one (`_NET_WM_MOVERESIZE_*_KEYBOARD`, `rootless/wm.rs:407`)
+  requires the keyboard condition; activation requires either. The check is
+  made where the command takes effect, before any native side effect such as
+  releasing mouse capture (`windows/rootless/shell.rs:820`, `:886`). They
+  also ignore an untrusted window's `WM_TRANSIENT_FOR` when it names a
+  trusted window, for placement and for native parenting (`rootless/wm.rs:272`),
+  so a dialog's placement does not reveal a trusted window's geometry. This is an explicit
   exception to the layer's exemption of deferred rootless work (layer spec
   `:545`).
 - **Passive grabs:** only on its own windows, on master devices; XI2
@@ -492,7 +514,10 @@ a still pointer happens at once, as today.
   windows (amendment 7); else the layer's denial. An untrusted warp is not
   user activity: it does not reset idle time, wake DPMS or the screen saver
   (`pointer_fanout.rs:1116`), or trigger a native pointer lock
-  (`rootless/lock.rs:105`). Motion and crossing events the warp generates
+  (`rootless/lock.rs:105`). Under `host_x11` an untrusted warp stays local:
+  it is not forwarded to the host (`focus_pointer.rs:776`), so the host
+  pointer, host idle state and the host's returned motion are untouched.
+  Motion and crossing events the warp generates
   carry the warp's origin and reach untrusted recipients only (a trusted frame selecting motion over the client's window does not
   receive them, `fanout.rs:235`).
 - **Bell** (core, XKB `Bell`, XI1 `DeviceBell`): only under the keyboard
@@ -582,6 +607,16 @@ coarse state; none carries trusted content:
 - Held input state: a key or button still held from a trusted window appears
   in `QueryKeymap` or the button mask once the condition holds; XI2 scroll
   valuators carry their accumulated value.
+- Overlay input: an untrusted window that shows nothing over a trusted one
+  (`InputOnly`, or fully transparent with an ARGB visual) receives the clicks
+  and, with `PointerRoot` focus, the keys the user meant for what they see.
+  The server cannot tell what the user sees; Xorg does not prevent it either.
+  Closing it needs the compositor or window manager.
+- Focus given by a trusted window manager: a trusted `SetInputFocus` to an
+  untrusted window (for example a window manager that focuses every newly
+  mapped window) is the trusted client's decision and is honoured, as in
+  Xorg. Rule 6 only stops untrusted clients and yserver's own window
+  managers from moving focus without the user.
 - Selection ownership and its changes (Non-goals).
 - Timing: when the client receives focus, crossing and exposure events, and
   the server's response time.
@@ -645,8 +680,9 @@ does not change when a trusted window covers it.
    `shape_xfixes.rs:2219`). DAMAGE `Subtract` today inserts a region when a
    nonzero `parts` names none (`composite_damage.rs:783-839`), creating a
    resource with no XID validation; as Xorg (`damageext.c:411`), a nonzero
-   `parts` must name an existing writable region (`BadRegion` otherwise),
-   checked before any damage is consumed. Existing regions used as outputs
+   `parts` must name an existing region (`BadRegion` for an ID naming no
+   region) that the caller may write (the layer's policy error otherwise,
+   layer spec `:316`), both checked before any damage is consumed. Existing regions used as outputs
    keep working. 6a inventories every creation
    handler. For untrusted callers only, GLX `CreateWindow` also requires its
    backing window to exist, and the effective backing is authorized at every
