@@ -1,6 +1,6 @@
 # SECURITY extension
 
-Status: draft, review round 7 applied. PR 6 of the access control series
+Status: draft, review round 8 and coverage inventory applied. PR 6 of the access control series
 (`2026-10-30-access-control-layer-design.md`, "The series"). Builds on PR 5
 plan 3b (#422). Ships as three PRs, one per plan (6a, 6b, 6c).
 
@@ -102,7 +102,11 @@ every row of the isolation catalog fails for it, on one machine, through
   alarm, since it is not activity; a trusted frame selecting motion does not receive motion from an
   untrusted warp; a trusted grab request that would have met an untrusted grab
   whose condition no longer holds succeeds, because that grab is released
-  first (rule 6); `BadAuthorizationProtocol` carries error value 0 where Xorg
+  first (rule 6); a warp between untrusted windows in different trusted frames
+  produces no crossing events on those frames; a trusted structure listener
+  on an untrusted dialog whose `WM_TRANSIENT_FOR` names a trusted window sees
+  the placement the window manager uses without that parent;
+  `BadAuthorizationProtocol` carries error value 0 where Xorg
   may carry a stale value.
 
 ## Non-goals
@@ -183,7 +187,8 @@ outcome are updated in the same commit:
    -1); focus fields (amendment 7); aggregate event
    masks (core `all_event_masks` of any window the client may read, the root
    included, the setup root's `current_input_masks`, XI1
-   `GetSelectedExtensionEvents`' all-clients list); the paired-device fields
+   `GetSelectedExtensionEvents`' all-clients list, where a retained mask
+   keeps the trust of the client that made it); the paired-device fields
    of delivered input events (rule 4).
 9. **RECORD future clients.** `AccessPolicy::gone_registrar(ctx, registrar,
    client) -> Decision`, default `Deny`, asked when a `FutureClients`
@@ -192,7 +197,8 @@ outcome are updated in the same commit:
    `SecurityPolicy` answers from the registrar's pinned trust, so a trusted
    RECORD session behaves under SECURITY as with no policy installed.
 10. **Implicit storage.** The backends can give a window its own storage
-    without a client redirect, invisible to the protocol (Pixels).
+    without a client redirect, invisible to the protocol (Pixels): DAMAGE
+    reports to ancestors and trusted listeners as without it.
 11. **Deferred pointer entry.** The crossing transition itself, not only the
     delivery of its events, can be held by the policy: a hook
     `AccessPolicy::defer_entry(ctx, window) -> bool`, default false, asked
@@ -258,11 +264,13 @@ Denied, with the members the table must contain:
 
 - **Server-wide state:** RANDR `SetScreenConfig`, `SetScreenSize`,
   `SetCrtcConfig`, `SetCrtcGamma`, `SetCrtcTransform`, `SetPanning`,
-  `SetOutputPrimary`, output and provider property changes, `CreateMode`,
+  `SetOutputPrimary`, output and provider property changes
+  (`ConfigureOutputProperty`, `ChangeOutputProperty`, `DeleteOutputProperty`
+  and the provider equivalents), `CreateMode`,
   `DestroyMode`, `AddOutputMode`, `DeleteOutputMode`,
   `SetProviderOutputSource`, `SetProviderOffloadSink`, `SetMonitor`,
-  `DeleteMonitor`, `CreateLease`, `FreeLease`; DPMS mutators and DPMS
-  `SelectInput`; MIT-SCREEN-SAVER `Suspend`, `SetAttributes`,
+  `DeleteMonitor`, `CreateLease`, `FreeLease`; DPMS mutators (`SetTimeouts`, `Enable`,
+  `Disable`, `ForceLevel`) and DPMS `SelectInput`; MIT-SCREEN-SAVER `Suspend`, `SetAttributes`,
   `UnsetAttributes`, `SelectInput`; core `SetScreenSaver`, `ForceScreenSaver`;
   VidMode `SetGamma`, `SetGammaRamp`, `SwitchMode`, `SwitchToMode`,
   `LockModeSwitch`, `ModModeLine`, `AddModeLine`, `DeleteModeLine`,
@@ -272,18 +280,20 @@ Denied, with the members the table must contain:
   `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
   `ReleaseOverlayWindow`; `GrabServer` (Xorg allows it; it freezes every
   trusted client).
-- **Device state:** `ChangeKeyboardMapping`, `ChangePointerMapping`,
+- **Device state:** `ChangeKeyboardMapping`, `SetPointerMapping`,
   `SetModifierMapping`, `ChangeKeyboardControl`, `ChangePointerControl`; XKB
   `LatchLockState`, `SetControls`, `SetMap`, `SetCompatMap`,
   `SetIndicatorMap`, `SetNamedIndicator`, `SetNames`, `SetGeometry`,
-  `SetDeviceInfo`, `GetKbdByName` (it loads a global keymap); XI1
+  `SetDeviceInfo`, `SetDebuggingFlags`, `GetKbdByName` (it loads a global keymap); XI1
   `SetDeviceMode`, `SetDeviceValuators`, `ChangeDeviceControl`,
   `ChangeKeyboardDevice`, `ChangePointerDevice`, `ChangeFeedbackControl`,
   `ChangeDeviceKeyMapping`, `SetDeviceModifierMapping`,
   `SetDeviceButtonMapping`, `GrabDevice`, `GrabDeviceKey`,
   `GrabDeviceButton`, `AllowDeviceEvents`, device property changes; XI2
   `XIChangeHierarchy`; XFIXES `ChangeCursor`, `ChangeCursorByName` (global
-  cursors), `CreatePointerBarrier`, `DeletePointerBarrier`.
+  cursors), `CreatePointerBarrier`, `DeletePointerBarrier`; XI2
+  `XIBarrierReleasePointer`; the delete forms of XI1 `GetDeviceProperty` and
+  XI2 `XIGetProperty` (they need `SET_PROP`).
 - **Live input:** XFIXES `GetCursorImage`, `GetCursorImageAndName`,
   `SelectCursorInput`, `HideCursor`, `ShowCursor`; XTEST `CompareCursor` (the
   operand cannot be judged at dispatch; untrusted clients have no use for
@@ -308,9 +318,21 @@ classes the keyboard condition, pointer classes the pointer condition), else
 the layer's `BadAccess`; `XIQueryDevice` with live state fields filtered when
 the device's condition fails (amendment 8), the advertised valuator ranges
 unchanged; motion history always empty for untrusted callers (amendment 8),
-since past samples may come from a trusted interaction.
+since past samples may come from a trusted interaction; core
+`GetKeyboardControl` with `led_mask` cleared and XI1 `GetFeedbackControl`
+with LED values cleared unless the keyboard condition holds; `XIAllowEvents`
+as core `AllowEvents` and XI1 `AllowDeviceEvents`, acting only on its own
+grab; SYNC `SetPriority`/`GetPriority` only for itself or another untrusted
+client (`BadAccess` for a trusted one); `XIGetClientPointer` for a window it
+may not see as for a missing window (rule 7); GLX `VendorPrivate` and
+`VendorPrivateWithReply` classified per vendor code (`glx.rs:1298`), unknown
+codes Denied. SYNC `ListSystemCounters` lists every descriptor, `IDLETIME*`
+included (static); their values stay denied.
 
 ### 2. Objects
+
+`ChangeSaveSet` (core and XFIXES) naming a trusted window: `BadAccess`, as
+Xorg's manage-access check on the window.
 
 | Object | Untrusted client may |
 |---|---|
@@ -374,7 +396,10 @@ them by type:
   windows; modifier and group state in pointer events while the keyboard
   condition fails. The same applies to the modifier and group fields of core
   `QueryPointer` and `XIQueryPointer` (`key_fanout.rs:1297`,
-  `focus_pointer.rs:546`, `focus.rs:250`).
+  `focus_pointer.rs:546`, `focus.rs:250`), to the `focus` flag of core and XI2
+  crossing events (a keyboard field), and to the pointer and modifier fields of
+  XI2 Focus events. XI1 `DeviceStateNotify` after `DeviceFocusIn` is built
+  through the same filter as `QueryDeviceState`, at delivery.
 - **XI2 `DeviceChanged`:** only when its device is a keyboard and the keyboard
   condition holds, or a pointer and the pointer condition holds (amendment 4).
   Enter, Leave and Focus events: only for its own windows.
@@ -389,6 +414,11 @@ them by type:
   `ConfigureNotify`, RANDR `ScreenChangeNotify` and `RRNotify`, and the
   XSETTINGS `MANAGER` announcement (rule 7). Nothing about the root's
   children.
+- **Barriers:** XI2 barrier events are denied by type (an untrusted client
+  cannot own a barrier).
+- **RANDR:** every `RRNotify` subtype and the initial snapshot are screen
+  configuration, allowed as RANDR configuration reads are.
+- **Present:** events only about presentations the client issued.
 - **SYNC:** `CounterNotify` for its own and `SERVERTIME` counters;
   `AlarmNotify` (`Global`) for its own alarms, which can only watch counters
   it may read (`IDLETIME*` alarms are denied at `CreateAlarm`/`ChangeAlarm`).
@@ -413,7 +443,8 @@ window manager and the macOS shell:
   recipients only.
 - To the `InputFocus` or `PointerWindow` destinations: resolved through the
   client's filtered view (a focus it may not see is `PointerRoot`), then as
-  above.
+  above; a `PointerWindow` whose hit window is not one of its windows drops
+  the event (core and XI1).
 - To the root, core `SendEvent` only, delivered to the root listeners the
   event mask selects (the window manager by `SubstructureRedirect`, other
   clients by `SubstructureNotify`), as X does — the trusted recipients Goals
@@ -429,7 +460,11 @@ window manager and the macOS shell:
     act on the message. An external window manager cannot recheck it when it
     later calls `SetInputFocus` (trusted), so with an external window manager
     an untrusted `_NET_ACTIVE_WINDOW` is dropped; applications still get focus
-    when the user clicks them.
+    when the user clicks them. For the same reason, with an external window
+    manager the pointer variants of `_NET_WM_MOVERESIZE` and
+    `_NET_MOVERESIZE_WINDOW` are delivered only while the caller's implicit
+    grab on that window is active, and the keyboard variants only under the
+    keyboard condition, checked at send.
   - `UnmapNotify` whose event field is the root and whose window field is one
     of the caller's windows (ICCCM withdraw).
 - To the tray manager, core `SendEvent` only: `ClientMessage`, format 32, type
@@ -462,7 +497,30 @@ does not yet hold for it. Everything happens at the next real pointer motion,
 as if the window had appeared then (amendment 11). This keeps keys from moving to an
 untrusted window without the user, including through a focus-follows-mouse
 window manager reacting to a crossing. Moving out of an untrusted window under
-a still pointer happens at once, as today.
+a still pointer happens at once, as today. An untrusted warp counts as a tree
+change, not motion: a warp into an untrusted child of a trusted focus frame
+does not move keyboard routing into it. While entry is held, if the window
+the sprite is held on stops being viewable, the sprite moves to the deepest
+viewable window under the pointer that is not the held untrusted candidate
+(its trusted ancestor, at worst the root), with the usual crossing events.
+
+**Input provenance.** Every pointer and keyboard sample entering the core
+carries its cause, set where the backend decodes it:
+- *Physical* — a device or native motion, key or button event the user made
+  (libinput; host `MotionNotify`, key and button events; native mouse-move,
+  key and button messages; rootless `PointerMotionLocal`, `PointerRelative`).
+- *Boundary* — a native or host enter, leave, refresh, capture or
+  activation-time position, a compositor enter, a tree change (rootless
+  `PointerEnter`/`PointerLeave`, host crossings, AppKit and Win32 entry and
+  capture positions, Wayland pointer enter and leave).
+- *Warp* — a client warp, with the client.
+- *Injected* — XTEST, XIT, host events with `send_event` set.
+- *Replayed* — queue playback and `AllowEvents` replay keep the original
+  sample's cause.
+
+Only Physical motion completes a held entry. A Boundary or Warp sample never
+moves keyboard delivery into an untrusted window. Plan 6b tags each decoder
+named in the coverage inventory.
 
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
   and activation of its passive grabs, amendment 12): master devices only, granted only
@@ -483,7 +541,8 @@ a still pointer happens at once, as today.
   `ChangeActivePointerGrab` checks the device (amendment 7). For untrusted
   callers only, `XIGrabDevice` requires a viewable grab window, as the core
   grab does.
-- **Implicit pointer grab** from a button press in its own window: the
+- **Implicit pointer grab** (master, XI2 slave and XI1 device implicit grabs
+  alike) from a button press in its own window: the
   initiating button's motion and release keep going to it, as for any client
   (a drag the user started there), and the grab ends at that button's release
   whatever other buttons are down (`pointer_fanout.rs:3294`). Presses and
@@ -493,7 +552,15 @@ a still pointer happens at once, as today.
   `topology.rs:417`) and macOS (`shell.rs:441`) window managers give focus to
   an untrusted window only on user interaction with it (a click or a
   platform activation the user caused) or under the keyboard condition, never
-  on map. They execute an untrusted client's window-management requests
+  on map: an untrusted window is shown without native activation or key
+  window status (Windows without `SetForegroundWindow`/`SetActiveWindow`,
+  `windows/rootless/shell.rs:604-611`; macOS without `activate` and
+  `makeKeyAndOrderFront`, `macos/rootless/shell.rs:463-470`), and a state it
+  requested before mapping (fullscreen, maximized) or later uses the
+  non-activating native variants (`SWP_NOACTIVATE`, `SW_SHOWMAXNOACTIVE` or
+  equivalent, `shell.rs:749`, `:842`) unless the user is interacting with it.
+  Native focus the platform or compositor gives on its own is honoured, as a
+  trusted window manager's `SetInputFocus` is. They execute an untrusted client's window-management requests
   (activation, `_NET_WM_MOVERESIZE`, `_NET_MOVERESIZE_WINDOW`) only while the
   user is interacting with that window: a pointer-driven move or resize
   requires a live button press on that window whose native capture it owns;
@@ -503,7 +570,12 @@ a still pointer happens at once, as today.
   releasing mouse capture (`windows/rootless/shell.rs:820`, `:886`). They
   also ignore an untrusted window's `WM_TRANSIENT_FOR` when it names a
   trusted window, for placement and for native parenting (`rootless/wm.rs:272`),
-  so a dialog's placement does not reveal a trusted window's geometry. This is an explicit
+  so a dialog's placement does not reveal a trusted window's geometry; an
+  inferred popup parent (`rootless` inference, Wayland fallback parent) is
+  never a window of the other trust. Each decoded work item records the
+  requesting client, its trust and the gesture facts (the press's window and
+  serial; on Wayland the seat serial records its window), so the
+  execution-time check has them. This is an explicit
   exception to the layer's exemption of deferred rootless work (layer spec
   `:545`).
 - **Passive grabs:** only on its own windows, on master devices; XI2
@@ -514,9 +586,11 @@ a still pointer happens at once, as today.
   windows (amendment 7); else the layer's denial. An untrusted warp is not
   user activity: it does not reset idle time, wake DPMS or the screen saver
   (`pointer_fanout.rs:1116`), or trigger a native pointer lock
-  (`rootless/lock.rs:105`). Under `host_x11` an untrusted warp stays local:
-  it is not forwarded to the host (`focus_pointer.rs:776`), so the host
-  pointer, host idle state and the host's returned motion are untouched.
+  (`rootless/lock.rs:105`). An untrusted warp stays local on every backend:
+  it is not forwarded to the `host_x11` host (`focus_pointer.rs:776`) nor
+  applied as a native warp on Windows or macOS (`surface/platform.rs:1130`,
+  `macos/rootless/shell.rs:691`), so no outside pointer, idle state or echo
+  motion changes.
   Motion and crossing events the warp generates
   carry the warp's origin and reach untrusted recipients only (a trusted frame selecting motion over the client's window does not
   receive them, `fanout.rs:235`).
@@ -617,7 +691,16 @@ coarse state; none carries trusted content:
   mapped window) is the trusted client's decision and is honoured, as in
   Xorg. Rule 6 only stops untrusted clients and yserver's own window
   managers from moving focus without the user.
-- Selection ownership and its changes (Non-goals).
+- Which slave device was used last: a master's classes change on a slave
+  switch, visible in `GetPointerMapping` and device class replies.
+- Auto-repeat of a key the user still holds after focus moves to an
+  untrusted window (the user is holding it while that window has focus).
+- Outside the client model, documented: the `host_x11` host server and its
+  synthetic events, the build-gated XIT test input, the operator's recording
+  sink, and window titles and icons shown natively (an untrusted client can
+  name its window like another application).
+- Selection ownership and its changes, displacing a trusted owner, and the
+  native clipboard bridges (Non-goals).
 - Timing: when the client receives focus, crossing and exposure events, and
   the server's response time.
 
@@ -778,6 +861,31 @@ Follows `security.c:173-675`, `os/auth.c:283-301`, `os/mitauth.c:139-161`:
 - What an untrusted client can and cannot do, with the selection and drag and
   drop limits stated as in Non-goals.
 
+## Coverage inventory
+
+The rules were checked against a code-derived inventory, not only against
+review findings, so the spec's coverage can be re-checked mechanically. Four
+axes, each enumerated from the code:
+
+1. **Requests.** Every request of core and the 23 exposed extensions, from
+   xcb-proto, against rule 1's classes (551 requests). Plan 6a turns it into
+   the classification table; an unlisted request is Denied.
+2. **Events and input.** Every generation and delivery site (734 sites:
+   fanout, propagation, grabs, freeze and replay, crossings, focus, synthetic,
+   XI1, XI2, XKB, RANDR, XFIXES, DAMAGE, Present, SYNC, selection, barriers)
+   and every place a backend feeds input to the core.
+3. **Backends.** The rootless boundary (`WmRequest`, `RootlessEvent`,
+   `HostRequest`, `RootlessInput`), the `Backend` trait, every native
+   activation, capture, warp and lock call on Windows, macOS and Wayland, and
+   `host_x11` forwarding and host event decoding.
+4. **Resources and lifecycle.** Pixel read and export paths, shared server
+   resources, XID allocation, setup, credentials, disconnect, retention,
+   timers and server-wide settings.
+
+Each site maps to a rule above, an accepted side channel, or a Non-goal; plan
+6a commits the inventory beside the classification table, and a new request,
+event or backend entry point is added to it with its rule.
+
 ## Testing
 
 ### Isolation catalog
@@ -840,8 +948,8 @@ per plan.
   invisibility (list, reply and order sites, aggregate masks, client
   enumeration, XSETTINGS reads, inventory). Tests mark a client untrusted
   through a test-only admission; production cannot create one yet.
-- **6b — input, events, sending, pixels.** Amendments 3, 4 and 10; rules 4, 5,
-  6; own storage and no-inheritance on KMS and `host_x11`; the in-repo
+- **6b — input, events, sending, pixels.** Amendments 3, 4, 10, 11 and 12; rules 4, 5,
+  6; input provenance at every decoder; own storage and no-inheritance on KMS and `host_x11`; the in-repo
   catalog.
 - **6c — protocol and credentials.** SECURITY dispatch and discovery,
   generated credentials, commit point, timer, revocation, reload provenance,
