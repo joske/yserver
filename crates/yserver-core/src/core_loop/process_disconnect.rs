@@ -291,9 +291,6 @@ pub fn process_disconnect_reporting(
         .retain(|(owner, _), _| *owner != client_id.0);
     crate::core_loop::process_request::release_xfixes_client_state(state, backend, client_id);
     state
-        .shape_windows
-        .retain(|window, _| !dead_windows.contains(window));
-    state
         .shape_select_masks
         .retain(|(owner, window), _| *owner != client_id.0 && !dead_windows.contains(window));
     // SYNC: the client's own await dies with it (Xorg `FreeAwait`); its

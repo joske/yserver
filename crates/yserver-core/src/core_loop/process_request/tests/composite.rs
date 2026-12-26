@@ -678,6 +678,7 @@ fn overlay_window_create_and_release_notify_root_substructure_listeners() {
 
 #[test]
 fn release_overlay_window_destroys_cow_resource_on_final_release() {
+    use yserver_protocol::x11::shape::KIND_BOUNDING;
     // Final release (backend returns Ok(true)) must DESTROY the COW
     // resource record entirely (record removed from `windows`, edge
     // removed from `root.children`) so a subsequent `GetOverlayWindow`
@@ -758,6 +759,8 @@ fn release_overlay_window_destroys_cow_resource_on_final_release() {
         emit_idle: true,
     };
 
+    let cow = crate::resources::COMPOSITE_OVERLAY_WINDOW;
+    crate::nested::set_shape_rects(&mut state, cow, KIND_BOUNDING, Vec::new());
     // Final release — client 1 holds the only claim.
     dispatch_composite_minor(
         &mut state,
@@ -797,6 +800,7 @@ fn release_overlay_window_destroys_cow_resource_on_final_release() {
     );
     assert!(state.present_pending_msc.is_empty());
     assert!(state.present_event_selections.is_empty());
+    assert!(!state.shape_windows.contains_key(&cow));
 
     dispatch_composite_minor(
         &mut state,
