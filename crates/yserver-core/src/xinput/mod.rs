@@ -1650,6 +1650,20 @@ pub fn encode_xi1_device_valuator(
     }
 }
 
+/// One Xorg `InputClients` node. DevicePresence may prepend duplicates, so
+/// each node owns its per-device XI1 and XI2 masks.
+#[derive(Debug, Clone)]
+pub struct XiInputClient {
+    pub client: yserver_protocol::x11::ClientId,
+    /// True for Xorg's server-owned placeholder kept while DNP masks retain
+    /// the window's OtherInputMasks allocation after the last client leaves.
+    pub server_owned_placeholder: bool,
+    /// Per-device recognized XI1 classes; NoExtensionEvent leaves this empty.
+    pub xi1_masks: std::collections::HashMap<u16, std::collections::HashSet<u32>>,
+    /// Per-device XI2 masks; a positive wire length may leave this empty.
+    pub xi2_masks: std::collections::HashMap<u16, u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3111,18 +3125,4 @@ mod tests {
             "slave keyboard is never touchpad"
         );
     }
-}
-
-/// One Xorg `InputClients` node. DevicePresence may prepend duplicates, so
-/// each node owns its per-device XI1 and XI2 masks.
-#[derive(Debug, Clone)]
-pub struct XiInputClient {
-    pub client: yserver_protocol::x11::ClientId,
-    /// True for Xorg's server-owned placeholder kept while DNP masks retain
-    /// the window's OtherInputMasks allocation after the last client leaves.
-    pub server_owned_placeholder: bool,
-    /// Per-device recognized XI1 classes; NoExtensionEvent leaves this empty.
-    pub xi1_masks: std::collections::HashMap<u16, std::collections::HashSet<u32>>,
-    /// Per-device XI2 masks; a positive wire length may leave this empty.
-    pub xi2_masks: std::collections::HashMap<u16, u64>,
 }
