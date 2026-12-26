@@ -6,9 +6,9 @@
 with the same XID starts unshaped.
 
 **Architecture:**
-- **Removal.** One removal goes in step 5 of `execute_destroy` (`core_loop/process_request/window_destroy.rs`), the
-  per-window loop that already runs `state.drop_window_subscriptions(&[window])` (`:189`). That step runs after the
-  exposure computation of steps 2–4 (`:127-149`).
+- **Removal.** One loop goes in `execute_destroy` (`core_loop/process_request/window_destroy.rs`) directly after
+  `state.resources.apply_destroy(plan)` (`:202`), over the plan's `windows`. That point is after the exposure
+  computation of steps 2–4 (`:127-149`) and after any grab replay of step 5.
 - **Deleted code.** The Composite-overlay-only removal (`destroy_cow_input_shape`, `server.rs:3470`, called at
   `window_destroy.rs:203-205`) and the disconnect path's `shape_windows` retain (`process_disconnect.rs:293-295`)
   become redundant and are deleted.
@@ -66,8 +66,9 @@ with the same XID starts unshaped.
 ### Task 1: Remove a destroyed window's shape in `execute_destroy`
 
 **Files:**
-- Modify `core_loop/process_request/window_destroy.rs`: add `state.shape_windows.remove(&window);` as its own line
-  directly after `state.drop_window_subscriptions(&[window]);` (`:189`). Delete the overlay call at `:203-205`.
+- Modify `core_loop/process_request/window_destroy.rs`: replace the overlay call at `:203-205` with
+  `for window in &windows { state.shape_windows.remove(window); }`, directly after `apply_destroy` (`:202`). That
+  placement came from the implementation review, which found a grab-replay hit test inside step 5.
 - Modify `server.rs`: delete `destroy_cow_input_shape` (`:3467-3472`). The `COMPOSITE_OVERLAY_WINDOW` import stays,
   because `:2143` uses it.
 - Modify `core_loop/process_disconnect.rs`: delete the `shape_windows` retain at `:293-295`. Keep the

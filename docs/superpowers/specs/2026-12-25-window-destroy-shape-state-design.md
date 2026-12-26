@@ -76,24 +76,29 @@ the next window that gets that XID inherits the shape.
 ## Design
 
 **Approaches considered:**
-1. **Remove the entry in `execute_destroy` step 5** (chosen). This is the one routine every destruction goes
-   through, and step 5 runs once per destroyed window after the unmap's exposures (`window_destroy.rs:127-149`).
-   That matches Xorg's order (goal 3).
+1. **Remove the entries in `execute_destroy`, right after `apply_destroy`** (chosen). This is the one routine every
+   destruction goes through, and this point is after the unmap's exposures (`window_destroy.rs:127-149`), which
+   matches Xorg's order (goal 3). It is also the point where the window records leave the tree, so no reader can
+   see a record without its shape.
 2. **Drop the stale entry when a window is created.** This repairs only the reuse, after the fact, and leaves the
    table answering for a dead window in between. Rejected: it treats the symptom.
 3. **Shape plus the two selection tables.** Considered first, then narrowed to the shape by the user (2026-12-25).
 
 **Decided:**
-- In `execute_destroy` step 5, for every destroyed window, remove its `shape_windows` entry. The removal must not
-  run before the exposure computation of steps 2–4. Moving it earlier, for example beside the passive-grab cleanup
+- In `execute_destroy`, directly after `state.resources.apply_destroy(plan)`, remove the `shape_windows` entry of
+  every window of the plan. The removal must not run before the exposure computation of steps 2–4. Moving it earlier, for example beside the passive-grab cleanup
   at `window_destroy.rs:87-101`, sends spurious Expose events under a window that had an empty bounding shape.
+- Not in the step-5 per-window loop either, though that loop also runs after the exposures. Step 5 can replay a
+  frozen press when an XI1 grab is released, for example in a `DestroySubwindows` after the unmap. That replay
+  hit-tests from the grab window, and could land on an already-processed dead child that has no shape yet but still
+  has a record. The adversarial implementation review (2026-12-25) found this; the placement after
+  `apply_destroy` avoids it.
 - That removal covers the Composite overlay too. Delete `destroy_cow_input_shape` and its call
   (`window_destroy.rs:203-205`) so one place owns the rule.
 - Remove the `shape_windows` cleanup from `process_disconnect.rs:293-295`. It is redundant: `destroy_owned_windows`
   goes through `execute_destroy` before it, in every close-down mode. The other disconnect cleanups are unchanged.
 
-**Left to the builder:** the exact spot inside step 5, and whether the removal is one line there or part of an
-existing step-5 helper.
+**Left to the builder:** nothing beyond the test harness choice.
 
 ## Tests
 
