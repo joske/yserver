@@ -29,14 +29,12 @@ with the same XID starts unshaped.
 - **Order:** the removal must not run before the destroy's exposure computation. Xorg runs `UnmapWindow` before
   `FreeWindowResources` (`dix/window.c:1075, 1086`, Xorg 26.1.0 at `/data/Projects/xorg-26.1.0`).
 - **Reuse first:**
-  - no new helper unless step 5 needs more than one line;
   - no new test harness: reuse the fixtures of `tests/xfixes_shape.rs`, `tests/expose_probe.rs` and
     `tests/window.rs`.
-- **Real paths:** tests destroy through a `DestroyWindow` request or `process_disconnect`, never by calling the
-  removal directly. They read the shape through a `ShapeGetRectangles` request reply, and the hit test through
-  `state.root_pointer_target_at`.
-- **Size:** production ≈ 5–15 lines, net of deletions. Tests at most 3× that, plus the one existing disconnect test
-  extended.
+- **Real paths:** tests destroy through a `DestroyWindow` request, `process_disconnect`, or `ReleaseOverlayWindow`,
+  never by calling the removal directly. The hit test goes through `state.root_pointer_target_at`.
+- **Size:** production +1/−13: one added line, and the deletions of the helper, its call and the retain. Tests
+  ≤ 40 added lines.
 - **Commits:**
   - signed `-S`;
   - end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and `Implemented-By: <model>`;
@@ -53,48 +51,48 @@ with the same XID starts unshaped.
 
 ## Review Focus
 
-1. **A window destroyed while its client stays connected, then reused by a different client.** This is the real
-   Discord case: the base is recycled only after a disconnect. Test 1 must cover a reuse through a second client's
-   base, not only the same client re-creating the ID.
-2. **The Composite overlay.** Once the helper is gone, its shape must still go, and the input shape too, not only
-   the bounding shape. The COW is created with an empty input region later in its life (`dec29c689`). Test 5.
-3. **Exposure under a shaped window.** Moving the removal earlier silently changes Expose output. Test 4.
-4. **Subtree destroy.** Every window of the plan loses its entry, not only the top. Test 2.
-5. **Disconnect with windows still alive.** The deleted retain must not leave entries behind. Test 3.
+1. **Exposure under a shaped window.** Moving the removal earlier silently changes Expose output: the early-removal
+   check in Step 3 is the only evidence that the test can catch it.
+2. **Subtree destroy.** Every window of the plan loses its entry, not only the top.
+3. **The disconnect path.** It bypasses `finish_destroy` (`window_destroy.rs:259-273`, `process_disconnect.rs:646`),
+   so a removal placed there would miss it.
+4. **The Composite overlay, in core state only.** In the step-6 loop the overlay takes a `continue`
+   (`window_destroy.rs:209-215`), so a removal placed after it would skip the overlay.
+   The KMS backend's own `0x103` shape maps are a pre-existing hole outside scope (spec, Non-goals).
+5. **XID reuse.** A window created with the destroyed window's XID is found by the hit test.
 
 ---
 
 ### Task 1: Remove a destroyed window's shape in `execute_destroy`
 
 **Files:**
-- Modify `core_loop/process_request/window_destroy.rs`: add the removal to step 5, next to `:189`, and delete
-  `:203-205`.
-- Modify `server.rs`: delete `destroy_cow_input_shape` (`:3467-3472`).
+- Modify `core_loop/process_request/window_destroy.rs`: add `state.shape_windows.remove(&window);` as its own line
+  directly after `state.drop_window_subscriptions(&[window]);` (`:189`). Delete the overlay call at `:203-205`.
+- Modify `server.rs`: delete `destroy_cow_input_shape` (`:3467-3472`). The `COMPOSITE_OVERLAY_WINDOW` import stays,
+  because `:2143` uses it.
 - Modify `core_loop/process_disconnect.rs`: delete the `shape_windows` retain at `:293-295`. Keep the
   `shape_select_masks` retain that follows it, unchanged.
-- Tests: `tests/xfixes_shape.rs` (tests 1, 2, 5), `tests/expose_probe.rs` or the file that holds the existing
-  destroy-exposure fixtures (test 4), `tests/window.rs:4513` (test 3, extended).
+- Tests:
+  - (a) one new test in `tests/expose_probe.rs`, using `Probe` (`:24`);
+  - (b) an extension of `tests/window.rs:4513`;
+  - (c) an extension of `release_overlay_window_destroys_cow_resource_on_final_release` (`tests/composite.rs:680`).
 
-**Interfaces:** none new. The removal is `state.shape_windows.remove(&window)` for each `window` of step 5.
+**Interfaces:** none new.
 
-| Test | Setup → assertion | Mutation it must catch |
+| Test | Setup → assertions, in this order | Mutation it catches |
 |---|---|---|
-| 1 `shape_of_destroyed_window_is_not_inherited_on_xid_reuse` | Client A creates W, maps it, sets `ShapeRectangles(Bounding, Set, 0 rects)`, and destroys W by a `DestroyWindow` request while staying connected. A disconnects; client B is installed with A's resource-ID base (the allocator's recycled base, or set it in the fixture) and creates and maps a window with W's XID through a `CreateWindow` request. `ShapeGetRectangles(Bounding)` replies with one rectangle, the window's default, and `root_pointer_target_at` at a point inside it returns the new window. | removal deleted |
-| 2 `destroying_parent_drops_shaped_childs_shape` | P with child C. C gets a bounding shape. `DestroyWindow(P)` → `shape_windows` has no entry for C, nor for P. | removal applied only to the top window of the plan |
-| 3 extend `disconnect_destroys_a_survivors_child_and_sends_the_departing_client_nothing` | Before the disconnect, give `ORDER_C` and `OTHER` a bounding shape each. After it, `ORDER_C` has no entry, while `OTHER` (a survivor's live window) keeps its own. | removal skipped on the disconnect path |
-| 4 `destroying_empty_shaped_window_exposes_nothing_beneath` | V is mapped and selects Exposure. W is mapped above V, covers it, and has an empty bounding shape. `DestroyWindow(W)` → V receives no Expose. | removal moved before the exposure computation, e.g. beside the passive-grab cleanup at `window_destroy.rs:87-101` |
-| 5 `recreated_overlay_starts_unshaped` | `GetOverlayWindow`, then set the COW's bounding and input shapes. Release it so the COW is destroyed, then `GetOverlayWindow` again → `shape_windows` has no entry for `COMPOSITE_OVERLAY_WINDOW`. | COW handling lost when the helper was deleted |
+| (a) `destroying_shaped_windows_drops_their_shape_and_exposes_nothing` | **Setup:** V on root; P above it covering it, with child C. Shape P and C with `ShapeRectangles(Bounding, Set, 0 rects)` through `p.request(141, …)` **before mapping**. Map all three and drain with `step()`.<br>**Step 1:** `DestroyWindow(P)`. The next `step()` shows P's unmap and no Expose for V.<br>**Step 2:** `state.shape_windows` is empty.<br>**Step 3:** reset `next_xid` to P's ID, create and map a window, and check that `root_pointer_target_at` inside it returns that window. | removal deleted; removal applied to the top window only; removal moved before the exposure computation |
+| (b) extend `disconnect_destroys_a_survivors_child_and_sends_the_departing_client_nothing` | Give `ORDER_C` and `OTHER` a bounding shape in the setup, beside `:4552`. After the disconnect, beside `:4608`, the keys of `shape_windows` are exactly `[OTHER]`. | removal placed in `finish_destroy`, which disconnect bypasses |
+| (c) extend `release_overlay_window_destroys_cow_resource_on_final_release` | Set a COW bounding shape before the final release (`:761`). After `:799`, `shape_windows` has no `COMPOSITE_OVERLAY_WINDOW` entry. | removal placed after the overlay's `continue` in step 6 |
 
-- [ ] **Step 1 (RED):** write tests 1, 2 and 4, and extend test 3.
-  - Run `cargo test -p yserver-core --lib -- shape_of_destroyed_window destroying_parent_drops destroying_empty_shaped disconnect_destroys_a_survivors_child`.
-  - Expected: tests 1, 2 and 3 FAIL on the stale entry. Test 4 PASSES today, because today's code is correct there.
-  - Then check test 4 against its mutation: put a temporary removal beside `window_destroy.rs:87-101`, see test 4
-    FAIL, and revert. Record the result in the report.
-- [ ] **Step 2:** write test 5. Expected: it PASSES today, because the COW helper exists.
-- [ ] **Step 3 (GREEN):** add the removal in step 5. Delete the helper, its call, and the disconnect retain.
-  - Run the five tests: all PASS.
-  - Then run the mutation of test 5: drop the removal for the COW only, for example by skipping
-    `COMPOSITE_OVERLAY_WINDOW` in step 5. See test 5 FAIL, and revert.
+- [ ] **Step 1:** delete the helper, its call, and the disconnect retain. Write test (a) and the extensions (b) and
+  (c).
+  - Run `cargo test -p yserver-core --lib -- destroying_shaped_windows disconnect_destroys_a_survivors_child release_overlay_window_destroys_cow_resource_on_final_release`.
+  - Expected: all three FAIL on their `shape_windows` assertion. In (a), the Expose assertion passes and the
+    empty-map assertion fails.
+- [ ] **Step 2:** add the one line. Run the same command: all three PASS.
+- [ ] **Step 3:** run the early-removal check. Temporarily move the line beside the passive-grab cleanup
+  (`window_destroy.rs:87-101`), see (a) FAIL on the Expose assertion, and revert. Record both runs in the report.
 - [ ] **Step 4:** the gate in Global Constraints, in that order.
 - [ ] **Step 5:** commit
   `fix(shape): a destroyed window's shape dies with it, so a reused XID starts unshaped`. The body names the Discord

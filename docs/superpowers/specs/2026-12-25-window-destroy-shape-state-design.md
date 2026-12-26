@@ -58,6 +58,14 @@ the next window that gets that XID inherits the shape.
   - Known remaining hole: a request that arrives after the `DestroyWindow` (for example a WM's in-flight
     `ShapeCombine` naming the dead window) can still leave a stale shape for the next window with that XID.
   - Closing it changes client-visible errors and belongs to a separate change (user, 2026-12-25).
+- **The KMS backend's own shape maps** (`core.shape_bounding`, `shape_clip`, `shape_input`) are keyed by host XID.
+  They are cleared only by a SHAPE request with no region.
+  - Ordinary windows are not affected, because host XIDs only increase (`kms/core.rs:2884-2890`).
+  - The Composite overlay always has host XID `0x103`. A compositor that empties the overlay's bounding shape,
+    releases it, and is followed by another compositor leaves that compositor's overlay drawn with the stale shape:
+    `ShapeGetRectangles` says unshaped, while the scene walk prunes it.
+  - This is a pre-existing hole (adversarial review, 2026-12-25), outside this scope; this change fixes the core
+    table only.
 - **Pre-existing, noted only:**
   - `DamageObject.drawable` holds a window ID with the same lifetime pattern.
   - `background_paint_after_backing` is removed only when the window becomes viewable.
@@ -89,16 +97,15 @@ existing step-5 helper.
 
 ## Tests
 
-Each test goes through the real request path (`DestroyWindow`, a parent's destroy, or a disconnect), not a direct
-call. The test-size rule applies: tests are at most 3× the production change.
+Each test goes through the real request path (`DestroyWindow`, a disconnect, or `ReleaseOverlayWindow`), not a
+direct call. The test-size rule applies: production is +1/−13 lines, and tests add at most 40 lines. The
+adversarial complexity review of 2026-12-25 cut the set to one new test and two extensions of existing ones:
 
-| Case | Assertion | Mutation it must catch |
+| Case | Assertion | Mutations it must catch |
 |---|---|---|
-| A window with an empty bounding shape is destroyed by `DestroyWindow` while its client stays connected; a window with the same XID is created | `ShapeGetRectangles(Bounding)` returns the default rectangle; the hit test returns the new window | Removal deleted |
-| A shaped child is destroyed through its parent's `DestroyWindow` | The child has no `shape_windows` entry | Removal applied to the top window only |
-| A client with a shaped window disconnects | The window has no `shape_windows` entry (extend the existing disconnect test, `tests/window.rs:4508-4618`) | Removal skipped for the disconnect path |
-| Window V selects Exposure; W, mapped above it with an empty bounding shape, is destroyed | V receives no Expose for W's area | Removal moved before the exposure computation |
-| The Composite overlay, shaped, is destroyed and created again | The new overlay starts unshaped | COW handling lost when the helper is deleted |
+| A shaped window P with a shaped child C, mapped above V, is destroyed by `DestroyWindow(P)`; then a window is created with P's XID | No Expose for V; `shape_windows` is empty; the hit test finds the new window | removal deleted; removal applied to the top window only; removal moved before the exposure computation |
+| The existing disconnect test, with a shape on the departing client's child and on a survivor's window | Only the survivor's entry remains | removal skipped on the disconnect path |
+| The existing overlay final-release test, with a COW shape | No entry for the overlay after the release | the overlay skipped by the removal |
 
 ## Provenance
 
