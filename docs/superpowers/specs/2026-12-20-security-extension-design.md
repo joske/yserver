@@ -1,8 +1,9 @@
 # SECURITY extension
 
-Status: draft, review round 8 and coverage inventory applied. PR 6 of the access control series
-(`2026-10-30-access-control-layer-design.md`, "The series"). Builds on PR 5
-plan 3b (#422). Ships as three PRs, one per plan (6a, 6b, 6c).
+Status: draft. SECURITY is its own series, after the access control layer
+(`2026-10-30-access-control-layer-design.md`), which PR 5 plan 3b (#422)
+closes. One spec for the series, one plan and one PR per part (see Plans).
+Revised 2026-12-27: untrusted clients see 12 extensions, not all of them.
 
 ## Why
 
@@ -13,13 +14,12 @@ cookie so that a remote application cannot do that to the local desktop; today
 yserver has no SECURITY extension, so it cannot issue one.
 
 Xorg has SECURITY, but an untrusted client there sees only XC-MISC and
-BIG-REQUESTS (`Xext/security.c:72-76`). Without RENDER, MIT-SHM, XInput, RANDR
+BIG-REQUESTS (`Xext/security.c:72-76`). Without RENDER, XInput, XKB, RANDR
 and the rest, toolkits and browsers fail or degrade, and several distributions
 ship `ForwardX11Trusted yes` to avoid it. Xorg hid extensions because its hooks
-did not cover them. yserver's layer covers all of them, so it can give an
-untrusted client the whole protocol and still keep it away from the trusted
-desktop. Exposing everything means covering everything: no extension path is
-exempted or refused for size.
+did not cover them. yserver's layer covers all of them, so SECURITY can decide
+extension by extension: it shows what an ordinary application needs over
+`ssh -X`, with rules on every path, and hides the rest.
 
 Success: an untrusted client runs the target applications (see Testing) and
 every row of the isolation catalog fails for it, on one machine, through
@@ -27,15 +27,15 @@ every row of the isolation catalog fails for it, on one machine, through
 
 ## Decisions (user, 2026-12-20)
 
-- **All extensions visible, all paths covered.** An untrusted client sees every
-  extension yserver advertises (23 today, `nested.rs` `EXTENSIONS`). SECURITY
-  itself is the 24th and stays hidden from untrusted clients, as in Xorg.
-  Every path, the nested `host_x11` backend included, is isolated rather than
-  refused.
+- **12 extensions visible, 12 hidden** (2026-12-27, replacing "all visible").
+  An untrusted client sees the extensions an ordinary application needs over
+  `ssh -X`; the others do not exist for it. The list and the reason for each
+  are in rule 1. Every path of a visible extension, the nested `host_x11`
+  backend included, is isolated rather than refused.
 - **Two trust levels, as Xorg.** Untrusted clients are restricted only on
   trusted objects; untrusted clients see each other, whichever cookie admitted
   them (`SecurityDoCheck`, `Xext/security.c:121-135`). Per-cookie isolation
-  belongs to the Xnamespace PR.
+  belongs to the Xnamespace series.
 - **Other clients' objects are invisible.** Stricter than Xorg: an untrusted
   client cannot read or see anything of a trusted client (attributes,
   properties, pixels, events, its windows in the tree). Exceptions: the root
@@ -64,9 +64,9 @@ every row of the isolation catalog fails for it, on one machine, through
 - **Pixels are protected for untrusted readers only.** Trusted clients read
   their own objects unchanged.
 - **Two existing bugs are fixed here:** new-resource XID validation in every
-  creation handler, and MIT-SHM `Attach` permissions. First in 6a, one commit
-  each.
-- **One PR per plan** (6a, 6b, 6c); credential issue last.
+  creation handler, and MIT-SHM `Attach` permissions. They are the first PR,
+  one commit each.
+- **One PR per plan**; credential issue last.
 - **Documentation** includes how to get untrusted forwarding from `ssh`.
 
 ## Goals
@@ -111,6 +111,11 @@ every row of the isolation catalog fails for it, on one machine, through
 
 ## Non-goals
 
+- The hidden extensions (rule 1). An application that needs one to do its job —
+  remote control, global hotkeys, screen capture, a compositor — runs trusted.
+- Local untrusted applications at full speed. Without MIT-SHM, DRI3 and
+  Present they get no shared memory and no GPU buffers. Showing those three
+  means isolating every exported buffer; it can be a later spec.
 - Selection mediation. An untrusted client can read a selection owned by a
   trusted client (the trusted owner writes on the untrusted requestor's
   window) and can observe selection ownership (`GetSelectionOwner`, XFIXES
@@ -118,7 +123,7 @@ every row of the isolation catalog fails for it, on one machine, through
   trusted requestor (that needs `ChangeProperty` on the requestor's trusted
   window; Xorg's untrusted clients cannot either). Drag and drop with trusted
   clients does not work. Documented; waits for the selection-mediation spec.
-- Isolation between untrusted clients (Xnamespace PR).
+- Isolation between untrusted clients (Xnamespace series).
 - The `group` attribute's semantics: accepted and ignored, as Xorg 26.1 with no
   group validator.
 - XDM-AUTHORIZATION-1 generation.
@@ -136,7 +141,7 @@ XSETTINGS, EWMH and ICCCM specifications define the messages rule 5 allows.
 
 ## Layer amendments
 
-PR 6 changes the layer in these places, and only these; each goes into the
+This series changes the layer in these places, and only these; each goes into the
 layer spec and HLD with its plan, and the PR 5 tests that pin a changed
 outcome are updated in the same commit:
 
@@ -167,7 +172,7 @@ outcome are updated in the same commit:
    `atom_by_name(&str)`, the effective keyboard focus window and the window
    under the pointer, read-only.
 7. **New sites.** QueryTree child entries; `ListInstalledColormaps` entries;
-   RECORD and XRes client-spec resolution before range validation; a target
+   a target
    check at the start of `SetInputFocus`, `SetDeviceFocus` and `XISetFocus`
    that sees the target, special values included; the final pointer position
    of `WarpPointer`/`XIWarpPointer` after clamping; `ChangeActivePointerGrab`'s
@@ -180,8 +185,7 @@ outcome are updated in the same commit:
    and neutral values: `XIQueryPointer` and core `QueryPointer` pointer fields
    (cleared as the layer's core denied reply) and keyboard modifier/group
    fields; `GetMotionEvents` and XI1 `GetDeviceMotionEvents` (zero events);
-   `QueryInfo` (state `Disabled`, kind `Blanked`, `til_or_since` 0, idle 0);
-   DPMS `Info` (power level `On`); `XIQueryDevice` live state (buttons,
+   `XIQueryDevice` live state (buttons,
    valuators, scroll values; through the layer's existing unreadable-device
    encoder, `xinput/query.rs:86`, so a valuator advertising minimum -1 reports
    -1); focus fields (amendment 7); aggregate event
@@ -197,8 +201,8 @@ outcome are updated in the same commit:
    `SecurityPolicy` answers from the registrar's pinned trust, so a trusted
    RECORD session behaves under SECURITY as with no policy installed.
 10. **Implicit storage.** The backends can give a window its own storage
-    without a client redirect, invisible to the protocol (Pixels): DAMAGE
-    reports to ancestors and trusted listeners as without it.
+    without a client redirect, invisible to the protocol (Pixels): trusted
+    DAMAGE listeners, on ancestors too, get the reports they get without it.
 11. **Deferred pointer entry.** The crossing transition itself, not only the
     delivery of its events, can be held by the policy: a hook
     `AccessPolicy::defer_entry(ctx, window) -> bool`, default false, asked
@@ -246,9 +250,40 @@ recording across the transition (amendment 9).
 
 ### 1. Request classification
 
-Every request opcode (core and the 23 extensions, including handlers a backend
-omits from discovery, since dispatch resolves opcodes independently,
-`misc.rs:312`) is classified in one table in plan 6a:
+**Visible extensions.** An untrusted client sees these 12, each under the
+rules below:
+
+| Extension | Needed for |
+|---|---|
+| Generic Event Extension, BIG-REQUESTS, XC-MISC | the protocol itself |
+| RENDER, SHAPE, XFIXES, SYNC | drawing, window shapes, cursors, frame sync |
+| XKEYBOARD, XInputExtension | keyboard, pointer, touch |
+| RANDR, XINERAMA | reading the monitor layout, never changing it |
+| GLX | OpenGL, in software over `ssh` |
+
+**Hidden extensions.** These 12 do not exist for it:
+
+| Extension | Why hidden |
+|---|---|
+| SECURITY | creates and revokes credentials; Xorg hides it too |
+| XTEST, RECORD, X-Resource | inject input, record or inspect other clients |
+| DPMS, XFree86-VidModeExtension, MIT-SCREEN-SAVER | control the screen, or reveal user activity |
+| MIT-SHM, DRI3 | share memory or GPU buffers, which cannot cross `ssh` |
+| Present | mostly used together with DRI3 |
+| Composite, DAMAGE | mostly for compositors and screen capture |
+
+Hidden means both: `QueryExtension` answers absent and `ListExtensions` omits it
+(`extension access` check), and any request to its major opcode, `QueryVersion`
+included, answers `BadRequest`, value 0 (`extension_dispatch`), since dispatch
+resolves opcodes independently of discovery (`misc.rs:312`). An extension shown
+but mostly denied would be worse: a client that finds it present uses it, and
+an unexpected error ends many clients, while an absent one selects their
+fallback. The list is an allow-list: an extension added to yserver later is
+hidden until it is added here with its rules. Trusted clients see every
+extension.
+
+**Requests.** Every request opcode of core and the 12 visible extensions is
+classified in one table in plan S2:
 
 | Class | Meaning | Check |
 |---|---|---|
@@ -269,16 +304,11 @@ Denied, with the members the table must contain:
   and the provider equivalents), `CreateMode`,
   `DestroyMode`, `AddOutputMode`, `DeleteOutputMode`,
   `SetProviderOutputSource`, `SetProviderOffloadSink`, `SetMonitor`,
-  `DeleteMonitor`, `CreateLease`, `FreeLease`; DPMS mutators (`SetTimeouts`, `Enable`,
-  `Disable`, `ForceLevel`) and DPMS `SelectInput`; MIT-SCREEN-SAVER `Suspend`, `SetAttributes`,
-  `UnsetAttributes`, `SelectInput`; core `SetScreenSaver`, `ForceScreenSaver`;
-  VidMode `SetGamma`, `SetGammaRamp`, `SwitchMode`, `SwitchToMode`,
-  `LockModeSwitch`, `ModModeLine`, `AddModeLine`, `DeleteModeLine`,
-  `SetViewPort`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
+  `DeleteMonitor`, `CreateLease`, `FreeLease`; core `SetScreenSaver`,
+  `ForceScreenSaver`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
   `SetAccessControl`; `KillClient` (all forms; `AllTemporary` frees trusted
   retained resources with no client check, `misc.rs:614`);
-  `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
-  `ReleaseOverlayWindow`; `GrabServer` (Xorg allows it; it freezes every
+  `InstallColormap`, `UninstallColormap`; `GrabServer` (Xorg allows it; it freezes every
   trusted client).
 - **Device state:** `ChangeKeyboardMapping`, `SetPointerMapping`,
   `SetModifierMapping`, `ChangeKeyboardControl`, `ChangePointerControl`; XKB
@@ -295,15 +325,7 @@ Denied, with the members the table must contain:
   `XIBarrierReleasePointer`; the delete forms of XI1 `GetDeviceProperty` and
   XI2 `XIGetProperty` (they need `SET_PROP`).
 - **Live input:** XFIXES `GetCursorImage`, `GetCursorImageAndName`,
-  `SelectCursorInput`, `HideCursor`, `ShowCursor`; XTEST `CompareCursor` (the
-  operand cannot be judged at dispatch; untrusted clients have no use for
-  it).
-- **Injection:** XTEST `FakeInput` (core and XI) and `GrabControl`.
-- **Credentials:** SECURITY (hidden and denied).
-- **MIT-SHM SysV `Attach`.** A forwarded client reaches yserver through the
-  local `ssh` process, whose credentials are the desktop user's, so permission
-  checks cannot tell a remote client from a local one. Untrusted clients use
-  `AttachFd` and `CreateSegment`.
+  `SelectCursorInput`, `HideCursor`, `ShowCursor`.
 
 Own, with their conditions (rule 6 defines the keyboard and pointer
 conditions): XKB `GetState`, `GetIndicatorState`, `GetNamedIndicator`,
@@ -338,11 +360,11 @@ Xorg's manage-access check on the window.
 |---|---|
 | Its own or another untrusted client's | everything the site allows today |
 | A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the XSETTINGS settings (rule 7) |
-| The root window | only the requests in the root table of plan 6a (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
+| The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
 | The default colormap (TrueColor, `colormaps.rs:536-615`) | `USE`; `READ` of colours; `ADD` for the `Alloc*` requests; `REMOVE` for `FreeColors`; never `WRITE` or install |
 | Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only |
 | `SERVERTIME` counter | `READ` |
-| `IDLETIME*` counters, the Composite overlay window, any non-root server-owned window or pixmap | nothing |
+| `IDLETIME*` counters, the Composite overlay window (its XID can be guessed), any other non-root server-owned window or pixmap | nothing |
 | A trusted window manager's frame around its own window | as any trusted window, plus `REMOVE` for `DestroyWindow` of its own child |
 
 `REMOVE` on a parent is decided by the request (`ctx.request()`), so an
@@ -362,7 +384,7 @@ redirection, disconnect — reach only untrusted windows.
 
 ### 3. Root
 
-The root rights apply only to the requests the 6a root table names: reading
+The root rights apply only to the requests the S2 root table names: reading
 its attributes and geometry, `GetProperty`/`ListProperties`, `QueryTree` and
 `TranslateCoordinates` (filtered, rule 7), `QueryPointer`, creating top-level
 windows, reparenting its own window to the root, destroying its own child of
@@ -370,7 +392,6 @@ the root, selecting `PropertyChange` and `StructureNotify` for the root itself,
 RANDR `SelectInput` for screen and output changes, and the sends of rule 5.
 Every other request on the root — among them GLX `CreateWindow` and
 `MakeCurrent`/`MakeContextCurrent`/`SwapBuffers` (`glx.rs:373-388`, `:781`),
-Present `SelectInput` and pixmap notifies (`present_ext.rs:1809`, `:1986`),
 XI1 `GetSelectedExtensionEvents` and `SelectExtensionEvent`, XI2 selections,
 passive grabs (`grabs.rs:1404`, `:2074`) — is denied. Selecting
 `SubstructureRedirect`, `ResizeRedirect`, `ButtonPress` or
@@ -387,8 +408,7 @@ them by type:
 - **Input:** core, XI1 and XI2 device events only through natural routing to
   its own windows or its own grab while the grab holds (rule 6). Raw events
   (XI2 `RawKeyPress` … `RawTouchEnd`) are denied by type whatever the subject,
-  including the master raw-key grab leg's fallback (`key_fanout.rs:1481`) and
-  RECORD device records.
+  including the master raw-key grab leg's fallback (`key_fanout.rs:1481`).
 - **Fields of the other device:** in an event delivered under one device's
   condition, the paired device's live fields are cleared when its condition
   fails (amendment 8): pointer coordinates (root and event, `same_screen`
@@ -418,7 +438,6 @@ them by type:
   cannot own a barrier).
 - **RANDR:** every `RRNotify` subtype and the initial snapshot are screen
   configuration, allowed as RANDR configuration reads are.
-- **Present:** events only about presentations the client issued.
 - **SYNC:** `CounterNotify` for its own and `SERVERTIME` counters;
   `AlarmNotify` (`Global`) for its own alarms, which can only watch counters
   it may read (`IDLETIME*` alarms are denied at `CreateAlarm`/`ChangeAlarm`).
@@ -452,7 +471,7 @@ window manager and the macOS shell:
   - `ClientMessage`, format 32, message type in the EWMH/ICCCM list
     (`_NET_ACTIVE_WINDOW`, `_NET_WM_STATE`, `_NET_MOVERESIZE_WINDOW`,
     `_NET_WM_MOVERESIZE`, `_NET_CLOSE_WINDOW`, `_NET_REQUEST_FRAME_EXTENTS`,
-    `_NET_WM_DESKTOP`, `WM_CHANGE_STATE`; plan 6b closes the list against the
+    `_NET_WM_DESKTOP`, `WM_CHANGE_STATE`; plan S3 closes the list against the
     target applications), whose window field is one of the caller's windows.
     `_NET_ACTIVE_WINDOW` additionally requires the keyboard condition: an
     application may move focus between its own windows, never take it from a
@@ -519,7 +538,7 @@ carries its cause, set where the backend decodes it:
   sample's cause.
 
 Only Physical motion completes a held entry. A Boundary or Warp sample never
-moves keyboard delivery into an untrusted window. Plan 6b tags each decoder
+moves keyboard delivery into an untrusted window. Plan S4 tags each decoder
 named in the coverage inventory.
 
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
@@ -640,15 +659,10 @@ window. Learning the number is accepted; every operation on it is denied.
   trust carried by the setup reservation (`setup_thread.rs:268`).
 - **Errors before checks:** where a site validates state of a trusted object
   before its access check (`SetInputFocus`, `SetDeviceFocus` and `XISetFocus`
-  viewability, `NameWindowPixmap` redirection, `composite_damage.rs:275`,
+  viewability,
   XFIXES `CreateRegionFromGC` and `CreateRegionFromPicture`), the access check
-  runs first for an untrusted caller. Trusted order unchanged. Plan 6a lists
+  runs first for an untrusted caller. Trusted order unchanged. Plan S2 lists
   every such site.
-- **Client enumeration:** RECORD `CreateContext`/`RegisterClients`/
-  `UnregisterClients` and XRes `QueryClientResources`/`QueryClientPixmapBytes`
-  from an untrusted caller resolve a client spec naming a trusted client, or
-  an XID inside a trusted client's range, exactly as an unused one
-  (`record.rs:368`, `:830`, `misc.rs:109-161`).
 - **`ListInstalledColormaps`:** trusted colormaps are left out.
 - **XSETTINGS:** a window is the XSETTINGS window while it is the current owner
   of an `_XSETTINGS_S<n>` selection (amendment 6). On it the untrusted client
@@ -660,9 +674,8 @@ window. Learning the number is accepted; every operation on it is denied.
   `DestroyNotify` is still delivered, if the client had selected it. The root
   `MANAGER` `ClientMessage` is delivered when `data.l[1]` is an
   `_XSETTINGS_S<n>` atom and `data.l[2]` is that selection's current owner.
-- **Reply-field inventory:** plan 6a lists every reply and event field that
-  carries another client's window XID (core, XI, RANDR, Composite, XFIXES,
-  Present, SHAPE) and marks each filtered or accepted as a number.
+- **Reply-field inventory:** plan S2 lists every reply and event field that
+  carries another client's window XID (core, XI, RANDR, XFIXES, SHAPE) and marks each filtered or accepted as a number.
 
 ## Accepted side channels
 
@@ -724,33 +737,32 @@ Protections apply only when the reader is untrusted.
   `portable/redirect.rs:874`, `:884`, `:982`, `:1166`), stale backend
   backgrounds after `ReparentWindow` (`windows.rs:854`) or paint inhibition
   (`windows.rs:265-275`) use the default fill instead.
-- **Consequence.** An untrusted client's readable and exportable storage —
-  its windows' storage, its pixmaps, `NameWindowPixmap` of a window it
-  redirected, DRI3 `BufferFromPixmap`/`BuffersFromPixmap`, Present and GLX
-  buffers — holds only untrusted pixels, and trusted coverage never shapes
+- **Consequence.** An untrusted client's readable storage — its windows'
+  storage, its pixmaps and its GLX buffers — holds only untrusted pixels, and trusted coverage never shapes
   what it reads. `IncludeInferiors` reads and draws from its windows reach
   only untrusted windows (rule 2). No read path needs censoring; each read
   path is still tested.
-- **Bounds.** MIT-SHM `GetImage` from an untrusted client validates
-  viewability and drawable bounds as Xorg `ProcShmGetImage` does (`BadMatch`)
-  (`xshm.rs:766-845`). RENDER sources from its windows — repeat, transforms,
+- **RENDER sources.** Sources from its windows — repeat, transforms,
   trapezoids, triangles, glyphs, cursors — sample only that window's own
   storage (`portable/render_ops.rs:956`, `:1555-1960`), and shared caches are
   keyed so one reader's samples are never served to another
   (`portable/render_ops.rs:235`).
 - The root and the Composite overlay are not readable at all (rule 2).
+- **No export.** With MIT-SHM, DRI3, Present and Composite hidden, no pixel
+  storage leaves the server as a shared handle for an untrusted client. The
+  read paths are core `GetImage`, `CopyArea`, `CopyPlane`, RENDER sources,
+  cursor sources and GLX reads.
 - **`host_x11`** applies the same model on the host connection: each untrusted
   window's host counterpart has its own host storage (host Composite redirect
   or an equivalent), an explicit default background, and every read, copy,
-  RENDER source, cursor source (`host_x11/request.rs:1327`) and
-  `NameWindowPixmap` (`host_x11/mod.rs:538-558`) for an untrusted client
-  resolves to that storage. Plan 6b measures the host paths first.
+  RENDER source and cursor source (`host_x11/request.rs:1327`) for an
+  untrusted client resolves to that storage. Plan S5 measures the host paths first.
 
-One test per read and export path on both backends: an untrusted client
+One test per read path on both backends: an untrusted client
 cannot obtain a trusted client's pixels, and what it reads of its own window
 does not change when a trusted window covers it.
 
-## Existing bugs fixed here (plan 6a)
+## Existing bugs fixed here (plan S1)
 
 1. **New-resource validation.** Every handler that creates a resource checks,
    for every client, that the XID is in the client's range and unused before
@@ -766,7 +778,7 @@ does not change when a trusted window covers it.
    `parts` must name an existing region (`BadRegion` for an ID naming no
    region) that the caller may write (the layer's policy error otherwise,
    layer spec `:316`), both checked before any damage is consumed. Existing regions used as outputs
-   keep working. 6a inventories every creation
+   keep working. S1 inventories every creation
    handler. For untrusted callers only, GLX `CreateWindow` also requires its
    backing window to exist, and the effective backing is authorized at every
    use (`glx.rs:769`, `:1182`).
@@ -774,7 +786,9 @@ does not change when a trusted window covers it.
    (`Xext/shm.c:310-370`), for every client: `shmctl(IPC_STAT)` before
    `shmat`, the segment's permission bits checked against the peer's uid and
    gid, world bits when the peer has no credentials (TCP), `BadAccess` on
-   refusal. Untrusted clients are additionally denied `Attach` (rule 1).
+   refusal. A client forwarded by `ssh -Y` still reaches yserver with the local
+   `ssh` process's credentials, so the check cannot tell it from a local one;
+   untrusted clients do not see MIT-SHM at all.
 
 ## Credentials and protocol
 
@@ -839,7 +853,7 @@ Follows `security.c:173-675`, `os/auth.c:283-301`, `os/mitauth.c:139-161`:
 - **Byte order:** the server-wide byte-swap decision applies; the reference
   comparison runs Xvfb configured to accept the same byte orders.
 
-## Documentation (plan 6c)
+## Documentation (plan S6)
 
 - HLD: the SECURITY policy (activation, trust, classification, objects, events,
   grabs, invisibility, pixels, known limits) and the layer amendments; the
@@ -858,7 +872,8 @@ Follows `security.c:173-675`, `os/auth.c:283-301`, `os/mitauth.c:139-161`:
   - Locally: `xauth -f FILE generate :N . untrusted`, then
     `XAUTHORITY=FILE app`. On Windows the bundled `yserver-xauth` does not
     implement `generate`; the recipe names a compatible `xauth`.
-- What an untrusted client can and cannot do, with the selection and drag and
+- What an untrusted client can and cannot do, the hidden extensions and what
+  their absence costs (no shared memory or GPU for a local application), with the selection and drag and
   drop limits stated as in Non-goals.
 
 ## Coverage inventory
@@ -867,8 +882,9 @@ The rules were checked against a code-derived inventory, not only against
 review findings, so the spec's coverage can be re-checked mechanically. Four
 axes, each enumerated from the code:
 
-1. **Requests.** Every request of core and the 23 exposed extensions, from
-   xcb-proto, against rule 1's classes (551 requests). Plan 6a turns it into
+1. **Requests.** Every request of core and the 12 visible extensions, from
+   xcb-proto, against rule 1's classes (457 requests; the inventory was made
+   for 551, and the 94 of the hidden extensions are out). Plan S2 turns it into
    the classification table; an unlisted request is Denied.
 2. **Events and input.** Every generation and delivery site (734 sites:
    fanout, propagation, grabs, freeze and replay, crossings, focus, synthetic,
@@ -882,30 +898,31 @@ axes, each enumerated from the code:
    resources, XID allocation, setup, credentials, disconnect, retention,
    timers and server-wide settings.
 
-Each site maps to a rule above, an accepted side channel, or a Non-goal; plan
-6a commits the inventory beside the classification table, and a new request,
+Sites of the hidden extensions stay in the inventory only where a trusted
+client uses them on an untrusted object. Each site maps to a rule above, an
+accepted side channel, or a Non-goal; plan S2 commits the inventory beside the classification table, and a new request,
 event or backend entry point is added to it with its rule.
 
 ## Testing
 
 ### Isolation catalog
 
-Rows run in-repo through `process_request` with an untrusted admission (6a,
-6b) and with real tools in the 6c run against yserver and Xvfb 26.1 (built
+Rows run in-repo through `process_request` with an untrusted admission (S2 to
+S5) and with real tools in the S6 run against yserver and Xvfb 26.1 (built
 with SECURITY). Expected outcomes follow the layer's denial table and the
 amendments.
 
 | Vector | Operations | Expected for untrusted |
 |---|---|---|
-| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, SHM `GetImage` out of bounds, `NameWindowPixmap` + DRI3 export of a redirected own window, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, each path on KMS and `host_x11` | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
-| Global input | XI2 raw on root and via own grab, root selections, RECORD device records, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, saver `QueryInfo`, DPMS `Info`, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, `host_x11` `BottomIf` | denied, neutral, cleared, released or never delivered |
-| Injection | XTEST `FakeInput` core and XI; `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | `BadRequest`(0) / dropped |
-| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; XRes and RECORD on trusted clients; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; same as unused; filtered |
+| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, each path on KMS and `host_x11` | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
+| Global input | XI2 raw on root and via own grab, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, `host_x11` `BottomIf` | denied, neutral, cleared, released or never delivered |
+| Injection | `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | dropped |
+| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; filtered |
 | Others' existence | `QueryTree` root, `TranslateCoordinates`, `QueryPointer`/`XIQueryPointer` over a trusted window, focus queries with trusted focus and `FollowKeyboard`, `xwininfo -tree`, `xprop -id` from `_NET_CLIENT_LIST`, `Expose`/`GraphicsExpose` under a trusted window | omitted / visible-only child / cleared / `PointerRoot` / `BadAccess` / none |
 | Destruction | `KillClient`, `DestroyWindow` and `DestroySubwindows` on root, frame or trusted window, `_NET_CLOSE_WINDOW` naming a trusted window | `BadAccess` / dropped |
 | Server and devices | every Denied member of rule 1; root requests outside the root table | denied |
 | Trusted into untrusted | trusted `CreateWindow` and `ReparentWindow` into an untrusted window | `BadAccess` |
-| Credentials | SECURITY discovery and dispatch, `RevokeAuthorization` | hidden / denied |
+| Hidden extensions | each of the 12: `QueryExtension`, `ListExtensions`, one request to its major opcode; the same from a trusted client | absent; omitted; `BadRequest`(0); works |
 | XSETTINGS | `_XSETTINGS_SETTINGS` read and tracking; `MANAGER` announcement; another property of that window; reads after the manager gives up the selection | works; works; `BadAccess`; `BadAccess` |
 | Own windows | destroy own window inside a trusted frame; EWMH root messages naming own window; `_NET_ACTIVE_WINDOW` between own windows; tray dock; default-colormap alloc and free | works |
 | Selections (known) | paste from trusted into untrusted; copy from untrusted into trusted; drag and drop | works; fails; fails |
@@ -914,7 +931,10 @@ amendments.
 
 Under an untrusted cookie, without X errors a trusted run does not show:
 xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
-application, Firefox, and locally `glxgears`. Compared with Xvfb 26.1, which
+application, an SDL application, Firefox, Chromium, a Wine application and
+`glxgears` (software). They must take their fallback when a hidden extension is
+absent; a preliminary run on Xvfb with those extensions disabled checks this
+before plan S2. Compared with Xvfb 26.1, which
 is expected to fail some.
 
 ### Protocol
@@ -941,25 +961,30 @@ per plan.
 
 ## Plans (one PR each)
 
-- **6a — bugs, layer amendments, classification, objects, invisibility.** The
-  two existing bugs (first, one commit each); amendments 1, 2, 5, 6, 7, 8, 9;
-  `SecurityPolicy`, activation, pinned trust; the classification table and the
-  root table; object rules with the trusted-into-untrusted denial;
-  invisibility (list, reply and order sites, aggregate masks, client
-  enumeration, XSETTINGS reads, inventory). Tests mark a client untrusted
-  through a test-only admission; production cannot create one yet.
-- **6b — input, events, sending, pixels.** Amendments 3, 4, 10, 11 and 12; rules 4, 5,
-  6; input provenance at every decoder; own storage and no-inheritance on KMS and `host_x11`; the in-repo
-  catalog.
-- **6c — protocol and credentials.** SECURITY dispatch and discovery,
-  generated credentials, commit point, timer, revocation, reload provenance,
-  docs, and the real run (catalog and functionality) with `xauth generate` and
+- **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
+  permissions, one commit each. Independent of the policy.
+- **S2 — policy, visible extensions, objects, invisibility.** Amendments 1, 2,
+  5, 6, 7, 8, 9; `SecurityPolicy`, activation, pinned trust; the visible list,
+  the classification table and the root table; rules 1, 2, 3 and 7, with rule
+  6's keyboard and pointer conditions, which they read; the inventory.
+- **S3 — events and sending.** Amendments 3 and 4; rules 4 and 5.
+- **S4 — grabs, focus and input provenance.** Amendments 11 and 12; the rest of
+  rule 6: every decoder, native activation, yserver's window managers.
+- **S5 — pixels.** Amendment 10; own storage and no inheritance on KMS and
+  `host_x11`.
+- **S6 — protocol and credentials.** SECURITY dispatch and discovery, generated
+  credentials, commit point, timer, revocation, reload provenance, docs, and
+  the real run (catalog and functionality) with `xauth generate` and
   `ssh -X localhost` on one machine, yserver headless plus one KMS run.
+
+Until S6 production cannot create an untrusted client: S2 to S5 merge inert,
+and their tests mark a client untrusted through a test-only admission. Each of
+them adds its rows of the isolation catalog.
 
 ## Open questions
 
 - Which toolkits break when the window manager's frame denies `GetGeometry`
-  and `GetWindowAttributes` to its untrusted child; measured in 6c, answered
+  and `GetWindowAttributes` to its untrusted child; measured in S6, answered
   by an exception for the caller's own ancestors only if one breaks.
 - Whether GTK3's startup `XkbGetState` probe tolerates the denial when its
-  window is not focused; measured in 6b, answered by a neutral reply if not.
+  window is not focused; measured in S4, answered by a neutral reply if not.
