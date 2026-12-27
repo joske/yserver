@@ -701,7 +701,13 @@ fn input_operands_ask_every_site_in_table_order() {
     }
 }
 
-fn assert_policy_error(bytes: &[u8], major: u8, minor: u8, error: DenyError, label: &str) {
+pub(super) fn assert_policy_error(
+    bytes: &[u8],
+    major: u8,
+    minor: u8,
+    error: DenyError,
+    label: &str,
+) {
     assert_eq!(
         bytes.len(),
         32,

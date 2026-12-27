@@ -1,7 +1,9 @@
 # Access control layer
 
-Status: approved by the maintainer on #320. PRs 1, 2 and 3 of the series are
-implemented (see the series table); PRs 4 to 6 are not.
+Status: approved by the maintainer on #320. Complete: PRs 1 to 5 of the series
+are implemented (see the series table), and PR 5 closes it. SECURITY, first
+planned here as PR 6, is now a series of its own (see "SECURITY is its own
+series").
 
 ## Why
 
@@ -51,7 +53,8 @@ SECURITY policy's rules get their own spec; this one fixes what they rest on.
 - Rewriting operations in PRs 1 to 5: property filters, virtual roots, renamed
   selections, image censoring, `forcedBG`. Each needs its own interface later.
   This does not leave untrusted clients unprotected: no untrusted credential
-  exists before PR 6, and PR 6 has a gate on these protections, below.
+  exists before the last PR of the SECURITY series, which has a gate on these
+  protections, below.
 - Who may connect: #321 owns that.
 
 ## Reference model
@@ -855,7 +858,7 @@ yserver's handlers in the plan, with these rules:
   and asks `FREEZE` when either is synchronous. An XI2 passive grab on `XIAllMasterDevices`
   checks the master yserver stores it on; one on `XIAllDevices` is stored as
   selector 0 and can match any device, so it is checked once on
-  `XIAllDevices` itself. A per-device grab policy (PR 6) needs an explicit
+  `XIAllDevices` itself. A per-device grab policy (SECURITY) needs an explicit
   rule for selector 0, since the grab is authorized once on selector 0 and can
   later match any device. A denial fails the whole request with the policy's
   error; Xorg checks per modifier at its lower stage and can fail earlier at
@@ -928,7 +931,9 @@ yserver's handlers in the plan, with these rules:
   `GetDeviceInfo` and `SetDeviceInfo` continue operating on pointer 2 without
   this keyboard-class error.
 
-  Each XKB request's length is checked first: an exact length for Xorg's
+  Inside the XKB handler, each request's length is checked first (the
+  extension-dispatch check and an unknown minor's `BadRequest` come before
+  it): an exact length for Xorg's
   `REQUEST_SIZE_MATCH` requests, with or without a policy, and the existing
   minimum for the others (none for ListComponents, GetKbdByName and
   SetDeviceInfo, a yserver gap left as is). Then initialization, then the
@@ -988,10 +993,11 @@ have no yserver handler, so no site; yserver has no `-ac` switch, so there is
 no counterpart to Xorg's host-management bypass in `AuthorizedClient`
 (`os/access.c:1298`).
 
-Every addition above, including lookups, scans, snapshots, redaction and RECORD
-registration bookkeeping, runs only when a policy is installed; with no policy
-the replies, their order and the error precedence are unchanged, and no device
-or client check reaches input activation or replay. The no-policy wire changes
+Every addition above, including lookups, scans, snapshots, redaction and RECORD's
+admission check, runs only when a policy is installed. RECORD always records the
+FutureClients registrar, with or without a policy. With no policy the replies,
+their order and the error precedence are unchanged, and no device or client
+check reaches input activation or replay. The no-policy wire changes
 are XKB exact-length `BadLength`, the corrected local `PerClientFlags`
 `XkbErr_BadDevice`/`XkbErr_BadClass` reason bytes (`0xff`/`0xfe`), core-pointer
 keyboard/Bell/LED `BadKeyboard` with `XkbErr_BadClass`, and Xorg's
@@ -1029,8 +1035,7 @@ in Xorg (`dix/dispatch.c:546-549`).
 
 ## The series
 
-Each PR lands with its own gate and leaves behaviour unchanged for every client
-until the last one.
+Each PR lands with its own gate and leaves behaviour unchanged for every client.
 
 | PR | Content | Reachable in production |
 |---|---|---|
@@ -1039,14 +1044,26 @@ until the last one.
 | 3 | **Complete:** Resource and property checks, including creation and several-target requests; XRes and RECORD client specifiers deferred to PR 5 | Sites run, list empty |
 | 4 | Send and receive checks, with `EventSubject` | Same |
 | 5 | Device and client checks, remaining server sites | Same |
-| 6 | SECURITY in one step: protocol, generated credentials, rules, protections for untrusted pixels, dispatch and discovery | First denying policy |
 
-Nothing of SECURITY is wired before PR 6: hiding it from discovery alone would not
-be enough, since dispatch selects handlers by opcode. Until then its requests
+PR 5 closes the access-control layer: every site this spec names is checked, and
+no policy is installed. The deny branches run only in tests until the first
+policy lands.
+
+### SECURITY is its own series
+
+This spec first planned SECURITY as PR 6, in one step. It is now a separate
+series with its own spec, because its scope grew: the goal is to apply it to
+every extension yserver can cover. Xorg shows an untrusted client only XC-MISC
+and BIG-REQUESTS (`Xext/security.c:66-71`), and toolkits and browsers degrade
+without the rest. Opening an extension to untrusted clients means isolating
+every path through it, which does not fit in one PR.
+
+What this spec fixed for PR 6 holds for that series. No part of SECURITY is
+reachable in production until its last PR: hiding it from discovery alone would
+not be enough, since dispatch selects handlers by opcode. Until then its requests
 behave as they do today and no generated credential can be issued or admitted, so
 no client can hold an untrusted cookie while only part of its isolation is
-enforced. The deny branches run only in tests until then. PR 6 can split further
-if its size calls for it, as long as dispatch and credential issue land last.
+enforced. Dispatch and credential issue land last.
 
 ### Gate before untrusted credentials
 
@@ -1134,12 +1151,12 @@ Per PR, for the sites that PR adds:
 
 Each new test gets the mutation that makes it fail, and the suites run under CPU
 load. No hardware run is expected beyond one regression pass on AMD and NVIDIA,
-since behaviour must not change before PR 6.
+since behaviour must not change before SECURITY.
 
 ## Known costs
 
-- Until PR 6, no policy is installed in production and the deny branches run only
-  in tests.
+- Until the SECURITY series lands, no policy is installed in production and the
+  deny branches run only in tests.
 - Size is an estimate from a source audit, not a measured patch: 1,500 to 3,000
   production lines across the series, plus tests. SECURITY's rules are additional.
 - Clipboard isolation remains unfinished, as stated in Non-goals.
