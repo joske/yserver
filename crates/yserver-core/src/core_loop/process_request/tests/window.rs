@@ -4511,6 +4511,7 @@ fn disconnect_releasing_a_pointer_grab_with_the_pointer_in_the_grab_window_sends
 /// `dix/dispatch.c:3518`). Y's state on C goes, on its other window stays.
 #[test]
 fn disconnect_destroys_a_survivors_child_and_sends_the_departing_client_nothing() {
+    use yserver_protocol::x11::shape::KIND_BOUNDING;
     const X: u32 = 1;
     const Y: u32 = 2;
     const OTHER: u32 = 0x0020_0003;
@@ -4550,6 +4551,7 @@ fn disconnect_destroys_a_survivors_child_and_sends_the_departing_client_nothing(
     y_masks.insert(ResourceId(OTHER), 0x0002_0000);
     y_masks.insert(ROOT_WINDOW, 0x0008_0000);
     for (damage, window) in [(0x0020_0010, ORDER_C), (0x0020_0011, OTHER)] {
+        crate::nested::set_shape_rects(&mut state, ResourceId(window), KIND_BOUNDING, Vec::new());
         state.damage_objects.insert(
             damage,
             crate::server::DamageObject {
@@ -4609,6 +4611,8 @@ fn disconnect_destroys_a_survivors_child_and_sends_the_departing_client_nothing(
         state.shape_select_masks.keys().copied().collect::<Vec<_>>(),
         [(Y, ResourceId(OTHER))]
     );
+    let shaped: Vec<ResourceId> = state.shape_windows.keys().copied().collect();
+    assert_eq!(shaped, [ResourceId(OTHER)]);
     let present: Vec<ResourceId> = state
         .present_event_selections
         .values()

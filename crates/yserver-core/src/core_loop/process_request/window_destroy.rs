@@ -200,8 +200,10 @@ pub(crate) fn execute_destroy(
     release_redirects_on_destroyed_windows(state, backend, origin, &windows);
     let attr_pixmaps = state.resources.collect_attribute_pixmap_host_xids(top);
     state.resources.apply_destroy(plan);
-    if plan.contains_cow() {
-        state.destroy_cow_input_shape();
+    // `FreeWindowResources` (`dix/window.c:1005-1010`): the shapes die with
+    // the windows, after the unmap's exposures read them.
+    for window in &windows {
+        state.shape_windows.remove(window);
     }
     for entry in &captured {
         // CrushTree order puts the COW's children first, so they are torn

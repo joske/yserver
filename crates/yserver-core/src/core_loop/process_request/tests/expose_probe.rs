@@ -777,3 +777,34 @@ fn a_deferred_background_leaves_the_childrens_area_alone() {
         "all of W but C's border box, the InputOnly child's area included: {rects:?}"
     );
 }
+
+/// Xorg `FreeWindowResources` frees a window's shapes after `UnmapWindow`
+/// exposed beneath it (`dix/window.c:1005-1010, 1075, 1086`): the destroy's
+/// exposures see the shape, and a window reusing the XID starts unshaped.
+#[test]
+fn destroying_shaped_windows_drops_their_shape_and_exposes_nothing() {
+    let mut p = Probe::new();
+    let v = p.create("V", ROOT_WINDOW.0, (0, 0, 100, 100), Bg::Pixel(1));
+    let top = p.create("P", ROOT_WINDOW.0, (0, 0, 100, 100), Bg::Pixel(2));
+    let child = p.create("C", top, (10, 10, 20, 20), Bg::Pixel(3));
+    for window in [top, child] {
+        // ShapeRectangles(Set, Bounding, Unsorted, window, 0, 0, no rects).
+        let mut body = vec![0, 0, 0, 0];
+        body.extend_from_slice(&window.to_le_bytes());
+        body.extend_from_slice(&[0; 4]);
+        p.request(crate::nested::SHAPE_MAJOR_OPCODE, 1, &body);
+    }
+    for window in [child, v, top] {
+        p.map(window);
+    }
+    p.step();
+    p.request(4, 0, &top.to_le_bytes());
+    let destroyed = p.step();
+    assert!(!destroyed.contains("Expose"), "{destroyed}");
+    assert!(p.state.shape_windows.is_empty());
+    p.next_xid = top;
+    let reused = p.create("P2", ROOT_WINDOW.0, (0, 0, 100, 100), Bg::Pixel(4));
+    p.map(reused);
+    let hit = p.state.root_pointer_target_at(50, 50).map(|hit| hit.0);
+    assert_eq!(hit, Some(ResourceId(reused)));
+}

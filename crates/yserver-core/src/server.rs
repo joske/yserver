@@ -3464,13 +3464,6 @@ pub struct EventTarget {
 }
 
 impl ServerState {
-    /// Drop the COW's shapes with the overlay: Xorg frees them in
-    /// DeleteWindow, so the next overlay starts unshaped. Called by the
-    /// destroy executor for a plan holding the COW.
-    pub fn destroy_cow_input_shape(&mut self) {
-        self.shape_windows.remove(&COMPOSITE_OVERLAY_WINDOW);
-    }
-
     fn event_target_for_client(client: &ClientState) -> EventTarget {
         EventTarget {
             writer: client.writer.clone(),
