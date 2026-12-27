@@ -932,10 +932,20 @@ amendments.
 Under an untrusted cookie, without X errors a trusted run does not show:
 xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
 application, an SDL application, Firefox, Chromium, a Wine application and
-`glxgears` (software). They must take their fallback when a hidden extension is
-absent; a preliminary run on Xvfb with those extensions disabled checks this
-before plan S2. Compared with Xvfb 26.1, which
+`glxgears` (software). They take their fallback when a hidden
+extension is absent (below). Compared with Xvfb 26.1, which
 is expected to fail some.
+
+Preliminary run, 2026-12-27: Xvfb 26.1 patched to report the 12 hidden
+extensions (and the ones yserver lacks) as absent, without GPU or network.
+xterm, zenity and gtk4-demo (GTK 4), Nemo (GTK 3), qBittorrent (Qt 6), an SDL 3
+program, `glxgears`, Firefox, Chromium with a local page, and Wine's notepad all
+started and drew, with no X error; where the screenshots were compared with a
+run that had every extension (GTK 4, Wine, both browsers) they matched but for
+a few pixels. It covers startup and first drawing, not video, WebGL, Wine with
+OpenGL, or the rules of this spec. Disabling Composite in the server instead
+blanks GTK 4 windows, because the server then loses its ARGB visual: hiding an
+extension must not change the visuals an untrusted client is offered.
 
 ### Protocol
 
