@@ -140,10 +140,11 @@ impl PlatformInitOutput {
 /// monitors, so we centre on output 0 instead. Falls back to the framebuffer
 /// centre when no outputs are known.
 pub(crate) fn primary_output_center(outputs: &[ActiveOutput], fb_w: u16, fb_h: u16) -> (i32, i32) {
-    outputs.first().map_or_else(
-        || (i32::from(fb_w) / 2, i32::from(fb_h) / 2),
-        |o| (o.x + i32::from(o.width) / 2, o.y + i32::from(o.height) / 2),
-    )
+    outputs
+        .first()
+        .map_or((i32::from(fb_w) / 2, i32::from(fb_h) / 2), |o| {
+            (o.x + i32::from(o.width) / 2, o.y + i32::from(o.height) / 2)
+        })
 }
 
 /// Where the server's input comes from.
