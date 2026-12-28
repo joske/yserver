@@ -22,7 +22,7 @@ drm = "0.15"
 # `drm_mode_modeinfo`, the raw kernel mode a user timing is built as.
 drm-ffi = "0.9"
 env_logger = "0.11"
-freetype-rs = "0.38"
+freetype-rs = "0.39"
 gbm = { version = "0.18", default-features = false }
 input = "0.10"
 libc = "0.2.191"
