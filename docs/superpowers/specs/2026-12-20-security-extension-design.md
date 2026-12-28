@@ -801,14 +801,17 @@ Protections apply only when the reader is untrusted.
   the protocol: Composite state, `NameWindowPixmap` on a window no client
   redirected (`BadMatch`), and trusted compositors' view are unchanged.
 - **Framed windows under a compositor.** When a trusted ancestor is
-  Manual-redirected (a window manager's frame, a panel holding a tray icon), the
+  redirected (a window manager's frame, a panel holding a tray icon), the
   compositor reads the ancestor's storage, so the window's storage must be
   copied into it, clipped as the window is there, before the compositor is told
-  of the damage. Xorg does this for every redirected child
-  (`compPaintWindowToParent`, `composite/compwindow.c:733-756`). yserver has no
-  such pass: today an inner redirect leaves the window black under a compositor
-  (`windows.rs:734-739`). Plan S5 adds it, one way only, never back into the
-  window's storage. The copy also runs when the ancestor's storage is allocated,
+  of the damage. Xorg does this for every Automatic-redirected child
+  (`compPaintWindowToParent`, `composite/compwindow.c:733-756`), and not for a
+  Manual one, whose damage it does not track (`composite/compalloc.c:634-637`).
+  yserver has no such pass: today an inner redirect leaves the window black under
+  a compositor (`windows.rs:734-739`). Plan S5a adds it for Automatic redirects,
+  as in Xorg and for any client; S5b applies it to implicit storage, which counts
+  as Automatic here too. A window a client redirected Manual is not copied. It
+  goes one way only, never back into the window's storage. The copy also runs when the ancestor's storage is allocated,
   so a compositor started later finds the window's content; today that seeding
   skips a child with its own storage (`portable/redirect.rs:407`). And the window
   is then shown only through that ancestor: the scene walk, which still visits
@@ -865,7 +868,7 @@ Protections apply only when the reader is untrusted.
   or an equivalent), an explicit default background, and every read, copy,
   RENDER source, cursor source (`host_x11/request.rs:1327`) and
   `NameWindowPixmap` (`host_x11/mod.rs:538-558`) for an untrusted client
-  resolves to that storage. Plan S5 measures the host paths first.
+  resolves to that storage. Plan S5b measures the host paths first.
 
 One test per read path on both backends: an untrusted client
 cannot obtain a trusted client's pixels, and what it reads of its own window
@@ -1019,7 +1022,7 @@ event or backend entry point is added to it with its rule.
 ### Isolation catalog
 
 Rows run in-repo through `process_request` with an untrusted admission (S2 to
-S5) and with real tools in the S6 run against yserver and Xvfb 26.1 (built
+S5b) and with real tools in the S6 run against yserver and Xvfb 26.1 (built
 with SECURITY). Expected outcomes follow the layer's denial table and the
 amendments.
 
@@ -1086,7 +1089,7 @@ bytes normalized.
 ### Trusted unchanged
 
 The full suite passes unmodified, except tests that pinned the two existing
-bugs' behaviour; with the policy inactive no check runs; a trusted
+bugs' behaviour or the missing copy of S5a; with the policy inactive no check runs; a trusted
 RECORD future-clients session keeps recording across activation.
 `ListExtensions` gains SECURITY.
 
@@ -1113,16 +1116,22 @@ per plan.
   7's error order for the focus setters; the rest
   of rule 6: every decoder, native activation, queued input, yserver's window
   managers, which recheck the messages of rule 5 (S3 tests only the send check).
-- **S5 — pixels.** Amendment 10; own storage and no inheritance on KMS and
-  `host_x11`; the copy into a redirected ancestor; rule 4's Exposure, which is only correct once a window has its own
-  storage.
+- **S5a — the copy into a redirected ancestor.** Xorg parity for Automatic
+  redirects, independent of the policy: the storage of an Automatic-redirected
+  window is copied into its nearest redirected ancestor's, clipped, before the
+  damage is reported and when the ancestor's storage is allocated, and the scene
+  walk does not draw it twice.
+- **S5b — pixels.** Amendment 10; own storage and no inheritance on KMS and
+  `host_x11`, presented through S5a's copy; rule 4's Exposure, which is only
+  correct once a window has its own storage.
 - **S6 — protocol and credentials.** SECURITY dispatch and discovery, generated
   credentials, the `RevokeAuthorization` site of amendment 7, commit point, timer, revocation, reload provenance, docs, and
   the real run (catalog and functionality) with `xauth generate` and
   `ssh -X localhost` on one machine, yserver headless plus one KMS run.
 
-Until S6 production cannot create an untrusted client: S2 to S5 merge inert
-(except the `BadLength` order of amendment 14),
+Until S6 production cannot create an untrusted client: S2 to S5b merge inert
+(except the `BadLength` order of amendment 14 and S5a, which changes Automatic
+redirects for every client),
 and their tests mark a client untrusted through a test-only admission. Each of
 them adds its rows of the isolation catalog.
 
