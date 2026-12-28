@@ -1032,9 +1032,10 @@ amendments.
 ### Functionality
 
 Under an untrusted cookie, without X errors a trusted run does not show:
-each also inside a window manager's frame with a compositor running: xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
+xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
 application, an SDL application, Firefox, Chromium, a Wine application and
-`glxgears` (software). They take their fallback when a hidden
+`glxgears` (software). The run uses a reparenting window manager, with and
+without a compositor. They take their fallback when a hidden
 extension is absent (below). Compared with Xvfb 26.1, which
 is expected to fail some.
 
