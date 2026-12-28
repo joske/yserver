@@ -223,9 +223,8 @@ outcome are updated in the same commit:
     grab whose rule 6 condition does not hold.
 13. **Target of queued input.** An event held by a frozen device
     (`PendingSyncEvent`, `server.rs:542`) and the event a synchronous grab
-    keeps for replay record, when first stored, for each copy the event
-    can produce, whether it was meant for an untrusted window (rule 6, "Queued
-    input keeps its target"). An event stored again by a second grab keeps its
+    keeps for replay record, when first stored, whether it was meant for an
+    untrusted window (rule 6, "Queued input keeps its target"). An event stored again by a second grab keeps its
     first record. `receive` and `may_activate_grab`
     see the record when the event is played back. Routing,
     thaw and rematching stay as they are (layer spec `:456-462`).
@@ -436,6 +435,12 @@ them by type:
   its own windows or its own grab while the grab holds (rule 6). Raw events
   (XI2 `RawKeyPress` … `RawTouchEnd`) are denied by type whatever the subject,
   including the master raw-key grab leg's fallback (`key_fanout.rs:1481`).
+- **Slave keyboards:** key events of a slave device, XI2 and XI1, are denied. A
+  slave has its own focus, `PointerRoot` by default (`server.rs:614`), so its
+  copy of a key typed into a trusted window goes to whatever is under the
+  pointer (`key_fanout.rs:691`), and selecting for `XIAllDevices` needs no
+  device access (`xi/dispatch/events.rs:264`). The client still gets the master
+  keyboard's copy, which follows the core focus.
 - **Fields of the other device:** in an event delivered under one device's
   condition, the paired device's live fields are cleared when its condition
   fails (amendment 8): pointer coordinates (root and event, `same_screen`
@@ -573,20 +578,19 @@ is played back to whatever has the focus or the pointer by then
 (`key_fanout.rs:758`, `pointer_fanout/xi1.rs:755`), which may be an untrusted
 window that did not have it when the user typed. The rule is one invariant: a
 played-back copy reaches an untrusted client, or activates its passive grab,
-only if the same copy, routed when the event was stored, was meant for an
-untrusted window. "Meant for" is judged like this:
+only if the event, routed when it was stored, was meant for an untrusted
+window. "Meant for" is judged like this:
 
 - The passive grab that intercepted the event is ignored, since its owner may
   hand the event on. An explicit grab is not: what the user typed or clicked
   while a trusted client held one was meant for that client.
 - A pointer event is meant for the window under its own position, whichever
   window selects for it.
-- A key is judged per copy, each by its own device's focus: core and master by
-  the core focus, a slave's XI2 and XI1 copies by that slave's
-  (`xi1_focus.rs:139`, which defaults to `PointerRoot`). It is meant for the
-  window its delivery walk starts from (`key_fanout.rs:1914`), unless that walk
-  delivers to a trusted client. While pointer input is queued the server's
-  pointer position is stale, so only the focus window counts.
+- A key is judged by the core focus, since untrusted clients get no slave copies
+  (rule 4). It is meant for the window its delivery walk starts from
+  (`key_fanout.rs:1914`), unless that walk delivers to a trusted client. While
+  pointer input is queued the server's pointer position is stale, so only the
+  focus window counts.
 - The motion of an implicit pointer grab, and the release of the button that
   started it, follow the grab as they do live, if the press itself passed.
 
@@ -804,7 +808,12 @@ Protections apply only when the reader is untrusted.
   (`compPaintWindowToParent`, `composite/compwindow.c:733-756`). yserver has no
   such pass: today an inner redirect leaves the window black under a compositor
   (`windows.rs:734-739`). Plan S5 adds it, one way only, never back into the
-  window's storage.
+  window's storage. The copy also runs when the ancestor's storage is allocated,
+  so a compositor started later finds the window's content; today that seeding
+  skips a child with its own storage (`portable/redirect.rs:407`). And the window
+  is then shown only through that ancestor: the scene walk, which still visits
+  the children of a Manual-redirected window (`scene/walk.rs:961`), must not draw
+  it a second time.
 - **Its lifetime** follows the window, not Composite: a viewable untrusted window
   with a trusted parent has storage, whoever redirects it. A compositor's redirect
   takes over the presentation of that storage, and its unredirect or disconnect
@@ -1017,7 +1026,7 @@ amendments.
 | Vector | Operations | Expected for untrusted |
 |---|---|---|
 | Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, `NameWindowPixmap` of a redirected own window, Present from own pixmaps, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, each path on KMS and `host_x11`; the same after a trusted compositor redirects, unredirects and disconnects, and after reparenting into and out of a frame; a fullscreen untrusted Present, with and without tearing; a window too large to allocate, on map and on resize | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
-| Global input | XI2 raw on root and via own grab, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, with button 0 or 256, or in keyboard mode while another window is being dragged, keys and clicks frozen by a trusted grab and played back after the focus or pointer moved to an untrusted window (also with both devices frozen, through a second sync grab, by a slave keyboard with its own focus, and after `UngrabKeyboard` or `UngrabPointer` of an explicit sync grab), `host_x11` `BottomIf` | denied, neutral, cleared, released or never delivered |
+| Global input | XI2 raw on root and via own grab, `XIAllDevices` key selection on a window under the pointer while a trusted window has focus, live and played back, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, with button 0 or 256, or in keyboard mode while another window is being dragged, keys and clicks frozen by a trusted grab and played back after the focus or pointer moved to an untrusted window (also with both devices frozen, through a second sync grab, and after `UngrabKeyboard` or `UngrabPointer` of an explicit sync grab), `host_x11` `BottomIf` | denied, neutral, cleared, released or never delivered |
 | Injection | `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | dropped |
 | Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; filtered |
 | Others' existence | `QueryTree` root, `TranslateCoordinates`, `QueryPointer`/`XIQueryPointer` over a trusted window, focus queries with trusted focus and `FollowKeyboard`, `xwininfo -tree`, `xprop -id` from `_NET_CLIENT_LIST`, `Expose`/`GraphicsExpose` under a trusted window | omitted / visible-only child / cleared / `PointerRoot` / `BadAccess` / none |
@@ -1034,8 +1043,9 @@ amendments.
 Under an untrusted cookie, without X errors a trusted run does not show:
 xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
 application, an SDL application, Firefox, Chromium, a Wine application and
-`glxgears` (software). The run uses a reparenting window manager, with and
-without a compositor. They take their fallback when a hidden
+`glxgears` (software). The run uses a reparenting window manager, without a
+compositor, and with one that draws translucent windows, running before and
+started after the application. They take their fallback when a hidden
 extension is absent (below). Compared with Xvfb 26.1, which
 is expected to fail some.
 
