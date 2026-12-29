@@ -388,6 +388,7 @@ fn handle_shape_request_ops(
         x11shape::RECTANGLES => {
             if let Some((req, rects)) = x11shape::parse_rectangles_request(body) {
                 let window = ResourceId(req.dest);
+                check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 // `ProcShapeRectangles`: an ordering outside the four is
                 // BadValue, rects not in the claimed order BadMatch.
                 if req.ordering > x11shape::ORDERING_YX_BANDED {
@@ -412,7 +413,6 @@ fn handle_shape_request_ops(
                         header.opcode,
                     );
                 }
-                check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 debug!(
                     "client {} SHAPE::Rectangles dest=0x{:x} kind={} op={} off=({},{}) nrects={}",
                     client_id.0,

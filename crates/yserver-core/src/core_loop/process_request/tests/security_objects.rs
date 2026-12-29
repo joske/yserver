@@ -676,7 +676,8 @@ fn trusted_into_untrusted() {
         ("chg_gc", 56, 0, words(&[U_GC, 0x04, 0x1234]), U_GC),
         ("copy_gc", 57, 0, words(&[T_GC, U_GC, 0x04]), U_GC),
         ("chg_pic", 133, 5, words(&[U_PIC, 0x01, 1]), U_PIC),
-        ("poly_text8", 74, 0, poly, U_GC),
+        ("poly_text8", 74, 0, poly.clone(), U_GC),
+        ("poly_text16", 75, 0, poly, U_GC),
         (
             "chg_alarm",
             142,
@@ -709,6 +710,7 @@ fn trusted_into_untrusted() {
     for (name, major, data, body) in [
         ("cwa_cursor", 2, 0, words(&[U_WIN, 0x4000, U_CUR])),
         ("save_set", 6, 0, words(&[U_WIN])),
+        ("frame", 7, 0, words(&[U_WIN, T_WIN, 0])),
         (
             "picture",
             133,
@@ -738,7 +740,8 @@ fn missing_window() {
     const MISSING: u32 = 0x7fff_0001;
     const EID: u32 = 0x200_0090;
     let present_sel = words(&[EID, MISSING, 1]);
-    let shape_rects = words(&[0, MISSING, 0]);
+    // The window is looked up before the invalid ordering.
+    let shape_rects = words(&[99 << 16, MISSING, 0]);
     let xfixes_shape = words(&[MISSING, 0, 0, 0]);
     let cases = [
         (
@@ -774,6 +777,9 @@ fn missing_window() {
             g.dispatch(TRUSTED, 1, 140, 0, &words(&[5, 0]));
             g.drain(TRUSTED);
             let mut body = body.to_vec();
+            if name == "shape_rects" {
+                body[2] = 0;
+            }
             if name == "present_select" {
                 body[..4].copy_from_slice(&0x0100_0090u32.to_le_bytes());
             }
@@ -805,13 +811,19 @@ fn glx_backing_window() {
         )
     );
     assert!(!f.state.glx_drawables.contains_key(&NEW_GLX));
+    // A new id in use is refused first, whatever the window is.
+    let bad_id = words(&[0, 0x101, MISSING, U_PIX]);
+    f.dispatch(UNTRUSTED, 10, 148, x11glx::CREATE_WINDOW, &bad_id);
+    assert_eq!(f.drain(UNTRUSTED)[1], x11::error::BAD_ID_CHOICE);
 
     let mut tw = fixture(true);
     let mut to = fixture(false);
     let t_create = words(&[0, 0x101, MISSING, 0x100_0095]);
     tw.dispatch(TRUSTED, 9, 148, x11glx::CREATE_WINDOW, &t_create);
     to.dispatch(TRUSTED, 9, 148, x11glx::CREATE_WINDOW, &t_create);
-    assert_eq!(tw.drain(TRUSTED), to.drain(TRUSTED));
+    let got = tw.drain(TRUSTED);
+    assert_eq!(got, to.drain(TRUSTED));
+    assert!(got.is_empty() && tw.state.glx_drawables.contains_key(&0x100_0095));
 
     let bind = words(&[
         x11glx::VENDOR_CODE_BIND_TEX_IMAGE,

@@ -729,6 +729,17 @@ pub(super) fn handle_glx_request(
         x11glx::CREATE_WINDOW | x11glx::CREATE_PIXMAP => {
             let parsed = x11glx::parse_create_glx_window(body);
             if let Some(req) = parsed {
+                if !new_xid_is_legal(state, client_id, req.glx_window) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        req.glx_window,
+                        u16::from(minor),
+                        crate::nested::GLX_MAJOR_OPCODE,
+                    );
+                }
                 if minor == x11glx::CREATE_WINDOW
                     && state.resources.window(ResourceId(req.x_window)).is_none()
                     && super::client_is_untrusted(state, client_id)
@@ -739,17 +750,6 @@ pub(super) fn handle_glx_request(
                         sequence,
                         x11::error::BAD_WINDOW,
                         req.x_window,
-                        u16::from(minor),
-                        crate::nested::GLX_MAJOR_OPCODE,
-                    );
-                }
-                if !new_xid_is_legal(state, client_id, req.glx_window) {
-                    return emit_x11_error_with_minor(
-                        state,
-                        client_id,
-                        sequence,
-                        x11::error::BAD_ID_CHOICE,
-                        req.glx_window,
                         u16::from(minor),
                         crate::nested::GLX_MAJOR_OPCODE,
                     );

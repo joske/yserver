@@ -191,7 +191,7 @@ Requests that store something under a window id without checking that the window
 
 GLX, for an untrusted caller (`Admission::is_untrusted`) only:
 
-- `CreateWindow` whose X window does not exist answers `BadWindow` with that id, before the id check, as Xorg (`glxcmds.c:1567`).
+- `CreateWindow` whose X window does not exist answers `BadWindow` with that id, after the id check, as Xorg (`vnd_dispatch_stubs.c:350`, then `glxcmds.c:1567`).
 - A GLX window or pixmap can outlive its X drawable, whose id a trusted client may then take. The requests that resolve the backing drawable check it first, through one helper that resolves it as `drawable_attributes_for` does (a window, else a pixmap): `GetDrawableAttributes` (`GET_ATTR`) and `BindTexImageEXT` (`READ`). `MakeCurrent` and `SwapBuffers` never resolve it.
 
 The accepted `VendorPrivate` codes and what they ask, as rule 1 requires; only the first changes:
