@@ -255,9 +255,23 @@ Xnamespace tells apart requests that share a mode:
 | Receive | recipient, delivery window if there is one, the event batch |
 | Extension access | client, extension |
 | Extension dispatch | client (the opcodes are the question) |
+| Core dispatch | client, opcode |
+| Fail with status | client, the request's opcodes; answers whether, not a `Decision` |
 | Server | client, mode (`may_manage_access` and `may_read_access` ask this) |
 | Client | client, target client, mode |
 | Device | client, device, mode |
+
+**Activity.** `AccessPolicy::is_active(&self) -> bool`, default true, says
+whether a policy takes part in checks now. Every check asks only active
+policies, and `policies_installed()` means that an active one exists, so an
+inactive policy costs nothing and changes no reply. Lifecycle notifications
+reach every installed policy: that is how an inactive one learns that it must
+become active.
+
+**Core dispatch** runs for the assigned core opcodes, 1–119 and 127, after the
+request's length is validated and before its value mask, so `BadRequest` and
+`BadLength` keep their precedence. Xorg has no such check: its dispatch check
+covers extensions only (`Xext/xace.c:35-48`).
 
 The event hooks have these signatures:
 
@@ -325,6 +339,8 @@ extension and `evtype` to identify GenericEvents (`dix/events.c:183-191,
 | Receive | no delivery and no error |
 | Extension access | the extension is reported as absent |
 | Extension dispatch | `BadRequest` with value 0, whatever the policy's error. Xorg also answers `BadRequest` (`Xext/xace.c:45-46`), but with `client->errorValue` as the value (`dix/dispatch.c:571-573`); that field is not reset between requests and successful handlers set it (`CreateGC`, `dix/dispatch.c:1559`), so Xorg leaks a stale value. Value 0 leaks nothing |
+| Core dispatch | `BadAccess` with value 0, whatever the policy's error |
+| A request whose policy answers true to `fail_with_status` | the request's own failed status, or for `GrabServer`, which has no reply, success without a grab |
 | `QueryKeymap` device check | when the policy's error is `BadAccess`, the reply with a zeroed bitmap, as Xorg and XLibre give (XLibre `dix/devices.c:2448`); any other error is returned |
 | Core `QueryPointer` device check | when the policy's error is `BadAccess`, the reply with child, coordinates and mask cleared, keeping root and same-screen (`dix/events.c:5422`); any other error is returned |
 | `GetModifierMapping` device check | an empty map (`dix/devices.c:1793`) |
@@ -346,6 +362,12 @@ extension and `evtype` to identify GenericEvents (`dix/events.c:183-191,
 Where a site returns the policy's `DenyError`, it returns both its code and its
 value; yserver does not rewrite the value as Xorg's sites do with
 `client->errorValue`, and never reads a denial code as a grab or mapping status.
+A policy that wants a failed status says so through
+`fail_with_status(ctx, client, opcodes) -> bool`, default false. Only the
+requests that have such an answer ask it, right after their length check and
+before any operand or access check: `GrabServer`; RANDR `SetScreenConfig`,
+`SetCrtcConfig` and `SetPanning`; and the eight XI1 requests that answer a grab
+or mapping status.
 A check authorizes either a whole request or one entry of a list, and the plan
 records which for each site. Rewriting is out of scope, but because sites own
 their denial, adding a filter or censor beside a check later does not change
@@ -1029,9 +1051,10 @@ they drop what they hold per client.
 
 `reject_non_local_extension_request` is not a permission policy. Its rules come
 from the transport, it must apply with no policy installed, and it answers with
-a specific error per extension and minor. It stays where it is, unchanged. The
-dispatch check runs after the gate and after the maximum-length `BadLength`, as
-in Xorg (`dix/dispatch.c:546-549`).
+a specific error per extension and minor. It runs after the maximum-length
+`BadLength` and after the dispatch check, as in Xorg, whose locality tests are
+inside the handlers (`dix/dispatch.c:546-552`), so an extension hidden from a
+client answers the same `BadRequest` over any transport.
 
 ## The series
 
@@ -1156,7 +1179,7 @@ since behaviour must not change before SECURITY.
 
 ## Known costs
 
-- Until the SECURITY series lands, no policy is installed in production and the
+- Until the SECURITY series lands, no policy is active in production and the
   deny branches run only in tests.
 - Size is an estimate from a source audit, not a measured patch: 1,500 to 3,000
   production lines across the series, plus tests. SECURITY's rules are additional.
