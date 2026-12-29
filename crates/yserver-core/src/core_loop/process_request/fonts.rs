@@ -1,7 +1,9 @@
 use crate::{
     access::{AccessMode, Decision, RequestOpcodes, ResourceKind, ResourceTarget},
     backend::{Backend, OriginContext},
-    core_loop::process_request::{RequestOutcome, emit_x11_error, write_to_client},
+    core_loop::process_request::{
+        RequestOutcome, emit_x11_error, new_xid_is_legal, write_to_client,
+    },
     server::ServerState,
 };
 use log::debug;
@@ -292,15 +294,7 @@ pub(super) fn handle_open_font(
         client_id.0, sequence.0, request.name
     );
     let new_id = request.font.0;
-    let validation_failed = {
-        let handle = state.clients.get(&client_id.0).expect("client registered");
-        !crate::server::IdAllocator::validate_owned(
-            new_id,
-            handle.resource_id_base,
-            handle.resource_id_mask,
-        ) || state.xid_occupied(request.font.0)
-    };
-    if validation_failed {
+    if !new_xid_is_legal(state, client_id, new_id) {
         return emit_x11_error(
             state,
             client_id,

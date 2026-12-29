@@ -3,7 +3,7 @@ use crate::{
         AccessMode, Creation, Decision, DenyError, RequestOpcodes, ResourceKind, ResourceTarget,
     },
     core_loop::process_request::{
-        RequestOutcome, emit_x11_error, write_to_client, xid_out_of_client_range,
+        RequestOutcome, emit_x11_error, new_xid_is_legal, write_to_client,
     },
     server::ServerState,
 };
@@ -141,7 +141,7 @@ pub(super) fn handle_create_colormap(
         return Ok(RequestOutcome::Handled);
     }
     let mid = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-    if state.resources.xid_in_use(mid) || xid_out_of_client_range(state, client_id, mid.0) {
+    if !new_xid_is_legal(state, client_id, mid.0) {
         return emit_x11_error(
             state,
             client_id,
@@ -204,7 +204,7 @@ pub(super) fn handle_copy_colormap_and_free(
         return Ok(RequestOutcome::Handled);
     }
     let mid = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-    if state.resources.xid_in_use(mid) || xid_out_of_client_range(state, client_id, mid.0) {
+    if !new_xid_is_legal(state, client_id, mid.0) {
         return emit_x11_error(
             state,
             client_id,

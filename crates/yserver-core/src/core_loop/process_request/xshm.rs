@@ -6,7 +6,7 @@ use crate::{
         fanout::fanout_event_to_clients,
         process_request::{
             RequestOutcome, check_creation, drawing::zpixmap_row_stride, emit_x11_error_with_minor,
-            send_reply_with_fd, supported_pixmap_depth, validate_drawable_and_gc,
+            new_xid_is_legal, send_reply_with_fd, supported_pixmap_depth, validate_drawable_and_gc,
             validate_resource_access, validate_resource_if_present, write_to_client,
             zpixmap_expected_len,
         },
@@ -377,19 +377,7 @@ fn handle_mit_shm_create_pixmap(
         "client {} #{} MIT-SHM::CreatePixmap pid=0x{:x} drawable=0x{:x} {}x{} d{}",
         client_id.0, sequence.0, req.pid, req.drawable, req.width, req.height, req.depth,
     );
-    let validation_failed = {
-        let handle = state.clients.get(&client_id.0).expect("client registered");
-        let owned = crate::server::IdAllocator::validate_owned(
-            req.pid,
-            handle.resource_id_base,
-            handle.resource_id_mask,
-        );
-        let in_use = state.xid_occupied(req.pid);
-        !owned || in_use
-    };
-    let drawable_exists = state.resources.window(ResourceId(req.drawable)).is_some()
-        || state.resources.pixmap(ResourceId(req.drawable)).is_some();
-    if validation_failed {
+    if !new_xid_is_legal(state, client_id, req.pid) {
         return emit_x11_error_with_minor(
             state,
             client_id,
@@ -400,6 +388,8 @@ fn handle_mit_shm_create_pixmap(
             MIT_SHM_MAJOR_OPCODE,
         );
     }
+    let drawable_exists = state.resources.window(ResourceId(req.drawable)).is_some()
+        || state.resources.pixmap(ResourceId(req.drawable)).is_some();
     if !drawable_exists {
         return emit_x11_error_with_minor(
             state,

@@ -6,7 +6,7 @@ use crate::{
         process_request::{
             RequestOutcome, XFIXES_MAJOR_OPCODE, XI2_FIRST_ERROR, emit_x11_error,
             emit_x11_error_with_minor, gc_pixmap_cursor::release_displaced_gc_pixmaps,
-            windows::send_exposures, write_to_client, xid_out_of_client_range,
+            new_xid_is_legal, windows::send_exposures, write_to_client,
         },
     },
     region::Region,
@@ -1169,15 +1169,14 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::CREATE_REGION => {
             if let Some((region, rects)) = x11xfixes::parse_create_region(body) {
-                if xfixes_region_xid_already_taken(state, region)
-                    || xid_out_of_client_range(state, client_id, region)
-                {
-                    return emit_x11_error(
+                if !new_xid_is_legal(state, client_id, region) {
+                    return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
                         x11::error::BAD_ID_CHOICE,
                         region,
+                        u16::from(minor),
                         XFIXES_MAJOR_OPCODE,
                     );
                 }
@@ -1193,8 +1192,20 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::CREATE_POINTER_BARRIER => {
             if let Some(req) = x11xfixes::parse_create_pointer_barrier(body) {
-                // Xorg XICreatePointerBarrier validation order:
-                // geometry -> negative-on-own-axis -> window -> devices -> xid.
+                // Xorg ProcXFixesCreatePointerBarrier / XICreatePointerBarrier
+                // validation order: xid -> geometry -> negative-on-own-axis ->
+                // window -> devices.
+                if !new_xid_is_legal(state, client_id, req.barrier) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        req.barrier,
+                        u16::from(minor),
+                        XFIXES_MAJOR_OPCODE,
+                    );
+                }
                 let horizontal = req.y1 == req.y2;
                 let vertical = req.x1 == req.x2;
                 if horizontal == vertical {
@@ -1266,26 +1277,6 @@ pub(super) fn handle_xfixes_request(
                             );
                         }
                     }
-                }
-                if state.xid_occupied(req.barrier) {
-                    return emit_x11_error(
-                        state,
-                        client_id,
-                        sequence,
-                        x11::error::BAD_ALLOC,
-                        req.barrier,
-                        XFIXES_MAJOR_OPCODE,
-                    );
-                }
-                if xid_out_of_client_range(state, client_id, req.barrier) {
-                    return emit_x11_error(
-                        state,
-                        client_id,
-                        sequence,
-                        x11::error::BAD_ID_CHOICE,
-                        req.barrier,
-                        XFIXES_MAJOR_OPCODE,
-                    );
                 }
                 super::return_on_access_denial!(
                     super::validate_resource_access(
@@ -1412,15 +1403,14 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::CREATE_REGION_FROM_BITMAP | x11xfixes::CREATE_REGION_FROM_GC => {
             if let Some((region, source)) = x11xfixes::parse_u32_pair(body) {
-                if xfixes_region_xid_already_taken(state, region)
-                    || xid_out_of_client_range(state, client_id, region)
-                {
-                    return emit_x11_error(
+                if !new_xid_is_legal(state, client_id, region) {
+                    return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
                         x11::error::BAD_ID_CHOICE,
                         region,
+                        u16::from(minor),
                         XFIXES_MAJOR_OPCODE,
                     );
                 }
@@ -1481,15 +1471,14 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::CREATE_REGION_FROM_WINDOW => {
             if let Some((region, window, kind)) = x11xfixes::parse_create_region_from_window(body) {
-                if xfixes_region_xid_already_taken(state, region)
-                    || xid_out_of_client_range(state, client_id, region)
-                {
-                    return emit_x11_error(
+                if !new_xid_is_legal(state, client_id, region) {
+                    return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
                         x11::error::BAD_ID_CHOICE,
                         region,
+                        u16::from(minor),
                         XFIXES_MAJOR_OPCODE,
                     );
                 }
@@ -1543,15 +1532,14 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::CREATE_REGION_FROM_PICTURE => {
             if let Some((region, picture)) = x11xfixes::parse_create_region_from_picture(body) {
-                if xfixes_region_xid_already_taken(state, region)
-                    || xid_out_of_client_range(state, client_id, region)
-                {
-                    return emit_x11_error(
+                if !new_xid_is_legal(state, client_id, region) {
+                    return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
                         x11::error::BAD_ID_CHOICE,
                         region,
+                        u16::from(minor),
                         XFIXES_MAJOR_OPCODE,
                     );
                 }
@@ -2201,20 +2189,4 @@ pub(super) fn handle_xfixes_request(
         }
     }
     Ok(RequestOutcome::Handled)
-}
-
-/// CreateColormap (78): allocate colormap, BadIDChoice on duplicate.
-/// `BadIDChoice` fires when a CreateXxx request's resource ID is
-/// either already allocated OR outside the client's resource-id range
-/// declared in the setup reply.
-/// `LEGAL_NEW_RESOURCE` equivalent for XFIXES `CreateRegion*`: the
-/// candidate region xid must NOT already name a resource (in the
-/// core `resources` table OR in the dedicated `xfixes_regions`
-/// map). Xorg's `xfixes/region.c:78,114,157,213` all guard their
-/// CreateRegion variants with `LEGAL_NEW_RESOURCE(stuff->region,
-/// client)` before doing any work — duplicates surface as
-/// BadIDChoice (X error code 14). Returns true if the xid clashes
-/// (the caller should emit BadIDChoice).
-fn xfixes_region_xid_already_taken(state: &ServerState, rid: u32) -> bool {
-    state.xfixes_regions.contains_key(&rid) || state.resources.xid_in_use(ResourceId(rid))
 }

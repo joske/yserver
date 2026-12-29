@@ -18,6 +18,7 @@ use crate::{
             focus_pointer::revert_core_focus_if_unviewable,
             glx::glx_fbconfig_depth,
             grabs::{confine_pointer_now, release_core_grabs_for_unviewable},
+            new_xid_is_legal,
             present_ext::{discard_stale_present_event, fire_present_configure_notify_for_window},
             redirect::{
                 BackingDamage, apply_viewability_delta_to_redirects,
@@ -972,17 +973,7 @@ pub(super) fn handle_create_window(
     }
     // BadIdChoice / BadMatch validation. The server creates its own
     // windows (the screensaver's) under `SERVER_OWNER`, with no client.
-    let validation_failed = client_id != crate::resources::SERVER_OWNER && {
-        let handle = state.clients.get(&client_id.0).expect("client registered");
-        let owned = crate::server::IdAllocator::validate_owned(
-            new_id,
-            handle.resource_id_base,
-            handle.resource_id_mask,
-        );
-        let in_use = state.xid_occupied(request.window.0);
-        !owned || in_use
-    };
-    if validation_failed {
+    if client_id != crate::resources::SERVER_OWNER && !new_xid_is_legal(state, client_id, new_id) {
         return emit_x11_error(
             state,
             client_id,

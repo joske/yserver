@@ -1611,9 +1611,17 @@ fn xid_out_of_client_range(state: &ServerState, client_id: ClientId, xid: u32) -
     let Some(client) = state.clients.get(&client_id.0) else {
         return false;
     };
-    let base = client.resource_id_base;
-    let mask = client.resource_id_mask;
-    (xid & !mask) != base
+    !crate::server::IdAllocator::validate_owned(
+        xid,
+        client.resource_id_base,
+        client.resource_id_mask,
+    )
+}
+
+/// Xorg `LegalNewID`: true when `xid` is inside `client_id`'s resource-ID
+/// range and not occupied in any server namespace.
+pub(crate) fn new_xid_is_legal(state: &ServerState, client_id: ClientId, xid: u32) -> bool {
+    !xid_out_of_client_range(state, client_id, xid) && !state.xid_occupied(xid)
 }
 
 /// Compute the expected ZPixmap data length for `width × height` at

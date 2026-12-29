@@ -3,7 +3,7 @@ use crate::{
     backend::{Backend, OriginContext},
     core_loop::process_request::{
         RequestOutcome, check_creation, check_resource, emit_x11_error_with_minor,
-        redirect::retarget_glx_pixmap_export, write_to_client,
+        new_xid_is_legal, redirect::retarget_glx_pixmap_export, write_to_client,
     },
     resources::ROOT_WINDOW,
     server::ServerState,
@@ -14,17 +14,6 @@ use yserver_protocol::{
     x11,
     x11::{ClientId, RequestHeader, ResourceId, SequenceNumber},
 };
-
-fn glx_new_resource_id_is_available(state: &ServerState, client_id: ClientId, id: u32) -> bool {
-    let owned = state.clients.get(&client_id.0).is_some_and(|client| {
-        crate::server::IdAllocator::validate_owned(
-            id,
-            client.resource_id_base,
-            client.resource_id_mask,
-        )
-    });
-    owned && !state.xid_occupied(id)
-}
 
 /// Build the FBConfig list returned by `GetFBConfigs`. We synthesise
 /// from each X visual (depth-24 RGB and depth-32 ARGB), double buffered,
@@ -825,7 +814,7 @@ pub(super) fn handle_glx_request(
             // from GetDrawableAttributes so Mesa can size the buffer; key
             // the record by the pbuffer XID itself (it is its own drawable).
             if let Some(req) = x11glx::parse_create_pbuffer(body) {
-                if !glx_new_resource_id_is_available(state, client_id, req.pbuffer) {
+                if !new_xid_is_legal(state, client_id, req.pbuffer) {
                     return emit_x11_error_with_minor(
                         state,
                         client_id,
@@ -934,7 +923,7 @@ pub(super) fn handle_glx_request(
             let Some(req) = x11glx::parse_create_glx_pixmap(body) else {
                 return glx_error(state, x11::error::BAD_LENGTH, 0);
             };
-            if !glx_new_resource_id_is_available(state, client_id, req.glx_pixmap) {
+            if !new_xid_is_legal(state, client_id, req.glx_pixmap) {
                 return glx_error(state, x11::error::BAD_ID_CHOICE, req.glx_pixmap);
             }
             // yserver has exactly one screen (screenInfo.numScreens == 1).

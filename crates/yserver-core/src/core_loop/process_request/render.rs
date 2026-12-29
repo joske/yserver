@@ -6,7 +6,7 @@ use crate::{
             accumulate_damage_to_state,
         },
         process_request::{
-            RENDER_LAST_REQUEST, RequestOutcome, emit_x11_error_with_minor,
+            RENDER_LAST_REQUEST, RequestOutcome, emit_x11_error_with_minor, new_xid_is_legal,
             validate_resource_access, validate_resource_if_present, window_unviewable,
             write_to_client,
         },
@@ -1057,16 +1057,7 @@ pub(super) fn handle_render_request(
                 return Ok(RequestOutcome::Handled);
             }
             let cursor_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-            let validation_failed = {
-                let handle = state.clients.get(&client_id.0).expect("client registered");
-                let owned = crate::server::IdAllocator::validate_owned(
-                    cursor_id.0,
-                    handle.resource_id_base,
-                    handle.resource_id_mask,
-                );
-                !owned || state.resources.xid_in_use(cursor_id)
-            };
-            if validation_failed {
+            if !new_xid_is_legal(state, client_id, cursor_id.0) {
                 return emit_x11_error_with_minor(
                     state,
                     client_id,
