@@ -2893,3 +2893,28 @@ fn randr_fixed_crtc_refuses_rotation_transform_and_overhang_as_xorg() {
         Some(BAD_VALUE)
     );
 }
+
+#[test]
+fn short_set_crtc_config_is_bad_length() {
+    let mut state = ServerState::new();
+    let output = state.randr.outputs[0].clone();
+    let (crtc, mode) = (output.crtc_id, output.mode_id);
+    let mut peer = install_client(&mut state, 1);
+    let mut backend = RecordingBackend::new();
+    let body = randr_crtc_config_body(crtc, 0, 0, 0, &[])[..20].to_vec();
+    randr_set_crtc_config(&mut state, &mut backend, &body).unwrap();
+    let reply = read_all_available(&mut peer);
+    assert_eq!(reply.len(), 32);
+    assert_eq!(
+        (reply[0], reply[1], &reply[4..8], &reply[8..10], reply[10],),
+        (
+            0,
+            x11::error::BAD_LENGTH,
+            &[0; 4][..],
+            &21u16.to_le_bytes()[..],
+            128
+        )
+    );
+    assert_eq!(state.randr.outputs[0].mode_id, mode, "CRTC still lit");
+    assert!(backend.calls().is_empty(), "no backend call");
+}

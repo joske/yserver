@@ -627,6 +627,17 @@ pub(super) fn handle_randr_set_crtc_config(
     // config_timestamp is parsed but NOT validated — rrcrtc.c
     // does not gate SetCrtcConfig on it (only the 1.0
     // SetScreenConfig uses InvalidConfigTime/InvalidTime).
+    if body.len() < 24 {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_LENGTH,
+            0,
+            u16::from(header.data),
+            RANDR_MAJOR_OPCODE,
+        );
+    }
     let Some(crtc_bytes) = body.get(0..4) else {
         return Ok(RequestOutcome::Handled);
     };
