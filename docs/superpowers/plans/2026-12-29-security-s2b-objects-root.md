@@ -69,7 +69,7 @@ Real programs ran as untrusted clients under a trusted marco with a draft of the
 3. Owner `SERVER_OWNER`: allowed when `server_mode` contains the mode.
 4. Owner untrusted: allow.
 5. A trusted client's window, `REMOVE`, and the request is `DestroyWindow`: allow. The window itself passed `DESTROY` before.
-6. A trusted client's window, `RECEIVE` alone, and the request is one of Task 3's five: allow.
+6. A trusted client's window, `RECEIVE` alone: allow. Only Task 3's five requests ask it.
 7. Anything else, an unresolved owner included: deny.
 
 `SecurityPolicy::client`: an untrusted client may name itself and other untrusted clients. `resource` denies `XISetClientPointer` (137/44) on an object of any other client, so the error carries its id.

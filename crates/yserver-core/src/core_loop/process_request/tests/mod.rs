@@ -61,6 +61,7 @@ mod randr_user_modes;
 mod region_probe;
 mod render;
 mod saver_dpms;
+mod security_objects;
 mod selection;
 mod sync;
 mod vidmode;

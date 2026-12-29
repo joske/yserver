@@ -2772,7 +2772,7 @@ pub(super) fn handle_map_window(
         );
     };
 
-    if super::validate_resource_access(
+    if let Err((code, value)) = super::validate_resource_access(
         state,
         client_id,
         ResourceTarget {
@@ -2783,10 +2783,8 @@ pub(super) fn handle_map_window(
         },
         AccessMode::SHOW,
         request,
-    )
-    .is_err()
-    {
-        return Ok(RequestOutcome::Handled);
+    ) {
+        return emit_x11_error(state, client_id, sequence, code, value, 8);
     }
 
     // Per X11 protocol (Xorg `dix/window.c:2661`): "If the window is

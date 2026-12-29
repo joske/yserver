@@ -8,12 +8,24 @@ use std::{
 
 use yserver_protocol::x11::{self, ClientId};
 
+mod objects;
+use objects::{root_mode, server_mode};
 mod requests;
 pub(crate) use requests::{Class, VISIBLE_EXTENSIONS, classify};
 
 use crate::{
-    access::{AccessContext, AccessPolicy, Admission, Decision, DenyError, RequestOpcodes},
+    access::{
+        ACCESS, AccessContext, AccessMode, AccessPolicy, Admission, Decision, DenyError,
+        RequestOpcodes, ResourceKind, ResourceTarget,
+    },
     peer::PeerIdentity,
+    resources::SERVER_OWNER,
+};
+
+const DESTROY_WINDOW: RequestOpcodes = RequestOpcodes { major: 4, minor: 0 };
+const XI_SET_CLIENT_POINTER: RequestOpcodes = RequestOpcodes {
+    major: 137,
+    minor: 44,
 };
 
 /// Access policy enforcing isolation for untrusted clients.
@@ -108,6 +120,77 @@ impl AccessPolicy for SecurityPolicy {
                 code: x11::error::BAD_REQUEST,
                 value: 0,
             })
+        } else {
+            Decision::Allow
+        }
+    }
+
+    fn resource(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        target: &ResourceTarget,
+        mode: AccessMode,
+    ) -> Decision {
+        if !self.is_untrusted(client) || target.creation.is_some() {
+            return Decision::Allow;
+        }
+        let deny = Decision::Deny(DenyError {
+            code: x11::error::BAD_ACCESS,
+            value: target.id.0,
+        });
+        if target.kind == ResourceKind::Window && ctx.is_root(target.id) {
+            return if ctx
+                .request()
+                .and_then(root_mode)
+                .is_some_and(|allowed| allowed.contains(mode))
+            {
+                Decision::Allow
+            } else {
+                deny
+            };
+        }
+        let Some(owner) = ctx.target_owner(target) else {
+            return deny;
+        };
+        if owner == SERVER_OWNER {
+            let allowed = if target.kind == ResourceKind::SyncCounter {
+                (target.id.0 == x11::sync::SERVERTIME_COUNTER).then_some(AccessMode::READ)
+            } else {
+                server_mode(target.kind)
+            };
+            return if allowed.is_some_and(|allowed| allowed.contains(mode)) {
+                Decision::Allow
+            } else {
+                deny
+            };
+        }
+        let req = ctx.request();
+        if self.is_untrusted(owner) {
+            return if req == Some(XI_SET_CLIENT_POINTER) && owner != client {
+                deny
+            } else {
+                Decision::Allow
+            };
+        }
+        if target.kind == ResourceKind::Window
+            && (mode == AccessMode::RECEIVE
+                || (mode == AccessMode::REMOVE && req == Some(DESTROY_WINDOW)))
+        {
+            return Decision::Allow;
+        }
+        deny
+    }
+
+    fn client(
+        &self,
+        _ctx: &AccessContext<'_>,
+        client: ClientId,
+        target: ClientId,
+        _mode: AccessMode,
+    ) -> Decision {
+        if self.is_untrusted(client) && !self.is_untrusted(target) {
+            Decision::Deny(ACCESS)
         } else {
             Decision::Allow
         }

@@ -1,0 +1,213 @@
+use crate::access::{AccessMode, RequestOpcodes, ResourceKind};
+
+pub(super) fn root_mode(request: RequestOpcodes) -> Option<AccessMode> {
+    match (request.major, request.minor) {
+        (1 | 7, 0) => Some(AccessMode::ADD),
+        (4, 0) => Some(AccessMode::REMOVE),
+        (2, 0) | (128, 4) | (137, 6 | 46) | (141, 6) => Some(AccessMode::RECEIVE),
+        (3 | 14 | 38 | 40 | 53 | 55 | 78 | 83 | 97, 0)
+        | (128, 5 | 6 | 8 | 25 | 31 | 32 | 42)
+        | (133, 29)
+        | (137, 40 | 47)
+        | (140, 2)
+        | (142, 14)
+        | (151, 1..=3) => Some(AccessMode::GET_ATTR),
+        (15, 0) => Some(AccessMode::LIST),
+        (20, 0) => Some(AccessMode::GET_PROP),
+        (21, 0) => Some(AccessMode::LIST_PROP),
+        _ => None,
+    }
+}
+
+pub(super) fn server_mode(kind: ResourceKind) -> Option<AccessMode> {
+    match kind {
+        ResourceKind::Colormap => {
+            Some(AccessMode::USE | AccessMode::READ | AccessMode::ADD | AccessMode::REMOVE)
+        }
+        ResourceKind::RandrOutput
+        | ResourceKind::RandrCrtc
+        | ResourceKind::RandrMode
+        | ResourceKind::RandrProvider => Some(AccessMode::READ | AccessMode::GET_ATTR),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        access::{
+            AccessContext, AccessPolicy, Admission, CredentialId, CredentialSource, Decision,
+            DenyError, ResourceTarget, Trust,
+        },
+        core_loop::auth::AuthTransport,
+        nested::EXTENSIONS,
+        peer::PeerIdentity,
+        security::{SecurityPolicy, VISIBLE_EXTENSIONS},
+        server::ServerState,
+    };
+    use yserver_protocol::x11::{self, ClientId, ResourceId};
+
+    #[test]
+    fn root_modes_match_the_table() {
+        let expected: &[(u8, u8, AccessMode)] = &[
+            (1, 0, AccessMode::ADD),
+            (2, 0, AccessMode::RECEIVE),
+            (3, 0, AccessMode::GET_ATTR),
+            (4, 0, AccessMode::REMOVE),
+            (7, 0, AccessMode::ADD),
+            (14, 0, AccessMode::GET_ATTR),
+            (15, 0, AccessMode::LIST),
+            (20, 0, AccessMode::GET_PROP),
+            (21, 0, AccessMode::LIST_PROP),
+            (38, 0, AccessMode::GET_ATTR),
+            (40, 0, AccessMode::GET_ATTR),
+            (53, 0, AccessMode::GET_ATTR),
+            (55, 0, AccessMode::GET_ATTR),
+            (78, 0, AccessMode::GET_ATTR),
+            (83, 0, AccessMode::GET_ATTR),
+            (97, 0, AccessMode::GET_ATTR),
+            // RANDR
+            (128, 4, AccessMode::RECEIVE),
+            (128, 5, AccessMode::GET_ATTR),
+            (128, 6, AccessMode::GET_ATTR),
+            (128, 8, AccessMode::GET_ATTR),
+            (128, 25, AccessMode::GET_ATTR),
+            (128, 31, AccessMode::GET_ATTR),
+            (128, 32, AccessMode::GET_ATTR),
+            (128, 42, AccessMode::GET_ATTR),
+            // RENDER
+            (133, 29, AccessMode::GET_ATTR),
+            // XInputExtension
+            (137, 6, AccessMode::RECEIVE),
+            (137, 40, AccessMode::GET_ATTR),
+            (137, 46, AccessMode::RECEIVE),
+            (137, 47, AccessMode::GET_ATTR),
+            // XFIXES
+            (140, 2, AccessMode::GET_ATTR),
+            // SHAPE
+            (141, 6, AccessMode::RECEIVE),
+            // SYNC
+            (142, 14, AccessMode::GET_ATTR),
+            // XINERAMA
+            (151, 1, AccessMode::GET_ATTR),
+            (151, 2, AccessMode::GET_ATTR),
+            (151, 3, AccessMode::GET_ATTR),
+        ];
+        let mut actual = Vec::new();
+        for major in (1u8..=119).chain(std::iter::once(127)) {
+            if let Some(mode) = root_mode(RequestOpcodes { major, minor: 0 }) {
+                actual.push((major, 0, mode));
+            }
+        }
+        let mut visible_majors: Vec<u8> = EXTENSIONS
+            .iter()
+            .filter(|e| VISIBLE_EXTENSIONS.contains(&e.name))
+            .map(|e| e.major_opcode)
+            .collect();
+        visible_majors.sort_unstable();
+        for major in visible_majors {
+            for minor in 0u8..=61 {
+                if let Some(mode) = root_mode(RequestOpcodes { major, minor }) {
+                    actual.push((major, minor, mode));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn server_objects_match_the_table() {
+        use ResourceKind as K;
+        let cmap = Some(AccessMode::USE | AccessMode::READ | AccessMode::ADD | AccessMode::REMOVE);
+        let rr = Some(AccessMode::READ | AccessMode::GET_ATTR);
+        for (kind, want) in [
+            (K::Window, None),
+            (K::Pixmap, None),
+            (K::Gc, None),
+            (K::Font, None),
+            (K::Cursor, None),
+            (K::Colormap, cmap),
+            (K::Picture, None),
+            (K::GlyphSet, None),
+            (K::Region, None),
+            (K::PointerBarrier, None),
+            (K::SyncCounter, None),
+            (K::SyncAlarm, None),
+            (K::SyncFence, None),
+            (K::Damage, None),
+            (K::PresentEventSelection, None),
+            (K::ShmSegment, None),
+            (K::GlxContext, None),
+            (K::GlxDrawable, None),
+            (K::Dri3Syncobj, None),
+            (K::RecordContext, None),
+            (K::RandrOutput, rr),
+            (K::RandrCrtc, rr),
+            (K::RandrMode, rr),
+            (K::RandrProvider, rr),
+        ] {
+            assert_eq!(server_mode(kind), want, "{kind:?}");
+        }
+
+        let state = ServerState::new();
+        let ctx = AccessContext::new(&state, None);
+        let policy = SecurityPolicy::new();
+        let u = ClientId(2);
+        let peer = PeerIdentity {
+            transport: AuthTransport::Unix,
+            addr: None,
+            cred: None,
+        };
+        let adm = Admission::Cookie {
+            credential: CredentialId::from_counter(1),
+            source: CredentialSource::Generated {
+                trust: Trust::Untrusted,
+            },
+        };
+        policy.client_connected(&ctx, u, &peer, &adm);
+        let unowned = ResourceTarget {
+            id: ResourceId(0x500_0001),
+            kind: K::Pixmap,
+            creation: None,
+            owner: None,
+        };
+        assert!(matches!(
+            policy.resource(&ctx, u, &unowned, AccessMode::READ),
+            Decision::Deny(_)
+        ));
+        // Today's requests check an object of the client first, so no handler shows this.
+        for (target, ok) in [(u, true), (ClientId(1), false)] {
+            let got = policy.client(&ctx, u, target, AccessMode::GET_ATTR);
+            assert_eq!(got == Decision::Allow, ok, "{target:?}");
+        }
+        for (id, ok) in [
+            (x11::sync::SERVERTIME_COUNTER, true),
+            (x11::sync::IDLETIME_COUNTER, false),
+            (x11::sync::IDLETIME_DEVICE_VCP, false),
+            (x11::sync::IDLETIME_DEVICE_VCK, false),
+        ] {
+            let t = ResourceTarget {
+                id: ResourceId(id),
+                kind: K::SyncCounter,
+                creation: None,
+                owner: None,
+            };
+            let deny = Decision::Deny(DenyError {
+                code: x11::error::BAD_ACCESS,
+                value: id,
+            });
+            let want = if ok { Decision::Allow } else { deny };
+            assert_eq!(
+                policy.resource(&ctx, u, &t, AccessMode::READ),
+                want,
+                "0x{id:x} R"
+            );
+            assert_eq!(
+                policy.resource(&ctx, u, &t, AccessMode::WRITE),
+                deny,
+                "0x{id:x} W"
+            );
+        }
+    }
+}
