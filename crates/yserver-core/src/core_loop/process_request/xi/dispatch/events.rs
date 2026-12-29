@@ -1,5 +1,5 @@
 use crate::{
-    access::{AccessMode, EventBatch, EventSubject, RequestOpcodes, ResourceKind},
+    access::{AccessMode, EventBatch, EventSubject, RequestOpcodes, ResourceKind, SelectionKind},
     backend::{Backend, OriginContext},
     core_loop::{
         fanout::fanout_event_to_clients,
@@ -350,6 +350,34 @@ pub(super) fn handle_xi_select_events(
             sequence,
             access_request,
         );
+        for (_, mask, mask_len) in masks.iter_mut().filter(|(_, mask, _)| *mask != 0) {
+            match state.filter_selection(
+                client_id,
+                window,
+                SelectionKind::Xi2,
+                *mask,
+                Some(access_request),
+            ) {
+                Some(filtered) => {
+                    *mask = filtered;
+                    if filtered == 0 {
+                        // Deselect, as an empty mask does: no entry is created.
+                        *mask_len = 0;
+                    }
+                }
+                None => {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ACCESS,
+                        window.0,
+                        46,
+                        header.opcode,
+                    );
+                }
+            }
+        }
         for (deviceid, mask, mask_len) in masks {
             debug!(
                 "client {} XISelectEvents window=0x{:x} deviceid={} mask=0x{:x}",
@@ -618,25 +646,38 @@ pub(super) fn handle_xi1_select_extension_event(
             }
         }
     }
+    let mut selection_refused = false;
     if presence_selected && state.clients.contains_key(&client_id.0) {
-        // HandleDevicePresenceMask always prepends, even if this client
-        // already has an entry. Preserve its early application if a later
-        // ordinary class in the same request reports BadClass.
         let window = ResourceId(sel_window);
-        state.prepend_xi_input_client(window, client_id);
-        let entry = &mut state.xi_input_clients.get_mut(&window).unwrap()[0];
-        entry
-            .xi1_masks
-            .entry(256)
-            .or_default()
-            .insert(crate::xinput::XI1_DEVICE_PRESENCE_CLASS);
-        *state
-            .xi1_window_input_events
-            .entry(window)
-            .or_default()
-            .entry(0)
-            .or_default() |= 1 << 18;
-        state.refresh_xi_client_selection_projection(client_id);
+        match state.filter_selection(
+            client_id,
+            window,
+            SelectionKind::Xi1Class(crate::xinput::XI1_DEVICE_PRESENCE_CLASS),
+            1,
+            Some(access_request),
+        ) {
+            Some(0) => {}
+            Some(_) => {
+                // HandleDevicePresenceMask always prepends, even if this client
+                // already has an entry. Preserve its early application if a later
+                // ordinary class in the same request reports BadClass.
+                state.prepend_xi_input_client(window, client_id);
+                let entry = &mut state.xi_input_clients.get_mut(&window).unwrap()[0];
+                entry
+                    .xi1_masks
+                    .entry(256)
+                    .or_default()
+                    .insert(crate::xinput::XI1_DEVICE_PRESENCE_CLASS);
+                *state
+                    .xi1_window_input_events
+                    .entry(window)
+                    .or_default()
+                    .entry(0)
+                    .or_default() |= 1 << 18;
+                state.refresh_xi_client_selection_projection(client_id);
+            }
+            None => selection_refused = true,
+        }
     }
     for class in &ordinary_classes {
         if !xi1_device_valid(&state.xi_devices, xi1_event_class_device(*class)) {
@@ -650,6 +691,28 @@ pub(super) fn handle_xi1_select_extension_event(
                 XI2_MAJOR_OPCODE,
             );
         }
+    }
+    ordinary_classes.retain(|class| {
+        let kept = state.filter_selection(
+            client_id,
+            ResourceId(sel_window),
+            SelectionKind::Xi1Class(*class),
+            1,
+            Some(access_request),
+        );
+        selection_refused |= kept.is_none();
+        kept.is_some_and(|mask| mask != 0)
+    });
+    if selection_refused {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_ACCESS,
+            sel_window,
+            u16::from(minor),
+            XI2_MAJOR_OPCODE,
+        );
     }
     // Decode only classes CreateMaskFromList recognizes. In particular,
     // NoExtensionEvent touches its device with a zero mask, while an

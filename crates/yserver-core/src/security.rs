@@ -16,7 +16,7 @@ pub(crate) use requests::{Class, VISIBLE_EXTENSIONS, classify};
 use crate::{
     access::{
         ACCESS, AccessContext, AccessMode, AccessPolicy, Admission, Decision, DenyError,
-        RequestOpcodes, ResourceKind, ResourceTarget,
+        RequestOpcodes, ResourceKind, ResourceTarget, SelectionKind,
     },
     peer::PeerIdentity,
     resources::SERVER_OWNER,
@@ -226,6 +226,28 @@ impl AccessPolicy for SecurityPolicy {
         } else {
             Decision::Allow
         }
+    }
+
+    fn filter_selection(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        window: ResourceId,
+        kind: SelectionKind,
+        mask: u64,
+    ) -> Option<u64> {
+        if !self.is_untrusted(client) {
+            return Some(mask);
+        }
+        let is_root = ctx.is_root(window);
+        if !is_root
+            && ctx
+                .owner(window, ResourceKind::Window)
+                .is_some_and(|owner| self.is_untrusted(owner))
+        {
+            return Some(mask);
+        }
+        objects::filter_selection(is_root, kind, mask)
     }
 
     fn client_connected(

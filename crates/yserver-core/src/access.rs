@@ -125,6 +125,16 @@ pub struct ResourceTarget {
     pub owner: Option<ClientId>,
 }
 
+/// The event-selection mechanism asking a policy to filter a window mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionKind {
+    Core,
+    Xi1Class(u32),
+    Xi2,
+    Randr,
+    Shape,
+}
+
 /// The window or other target that gives an event its access-control context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventSubject {
@@ -459,6 +469,18 @@ pub trait AccessPolicy: Send + Sync {
         _events: &EventBatch<'_>,
     ) -> Decision {
         Decision::Allow
+    }
+
+    /// Filter an event selection on `window`; `None` refuses it.
+    fn filter_selection(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _window: ResourceId,
+        _kind: SelectionKind,
+        mask: u64,
+    ) -> Option<u64> {
+        Some(mask)
     }
 
     fn client_connected(

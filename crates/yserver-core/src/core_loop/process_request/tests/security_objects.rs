@@ -1,6 +1,11 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
-use yserver_protocol::x11::{self, AtomId, ClientId, CreateWindowRequest, ResourceId};
+use yserver_protocol::x11::{
+    self, AtomId, ClientId, CreateWindowRequest, ResourceId, randr as rr, shape as x11shape,
+};
 
 use super::{
     access_notify_support::{
@@ -8,9 +13,16 @@ use super::{
     },
     access_resources::words,
     free_pixmap_body, make_untrusted, xi_hotplug_create_window_body,
+    xi1_select_extension_event_body,
+    xi2::xi_select_body,
 };
 use crate::{
-    core_loop::process_disconnect::process_disconnect,
+    access::{AccessContext, AccessPolicy, SelectionKind},
+    core_loop::{
+        message::InputOrigin, pointer_fanout::pointer_event_fanout_to_state,
+        process_disconnect::process_disconnect,
+    },
+    host_x11::{HostPointerEvent, HostXidMap, PointerEventKind},
     resources::{ROOT_VISUAL, ROOT_WINDOW},
     security::SecurityPolicy,
 };
@@ -241,4 +253,355 @@ fn root_property_writes() {
     assert_eq!((e.len(), e[0], e[1], &e[4..8], e[10]), want_e);
     f.dispatch(UNTRUSTED, 7, 18, 0, &pc(ResourceId(T_WIN), WM_NAME, b"x"));
     assert_eq!(f.drain(UNTRUSTED), bad_access(T_WIN, 18, 0, 7));
+}
+
+/// Refuses every selection after the first `.0`.
+struct RefuseAfter(usize, AtomicUsize);
+
+impl AccessPolicy for RefuseAfter {
+    fn filter_selection(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _window: ResourceId,
+        _kind: SelectionKind,
+        mask: u64,
+    ) -> Option<u64> {
+        (self.1.fetch_add(1, Ordering::Relaxed) < self.0).then_some(mask)
+    }
+}
+
+fn xi_entry_masks(f: &NotifyFixture, c: ClientId, w: ResourceId) -> (Vec<u32>, Vec<(u16, u64)>) {
+    let (mut xi1, mut xi2) = (Vec::new(), Vec::new());
+    for entry in f
+        .state
+        .xi_input_clients
+        .get(&w)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.client == c)
+    {
+        xi1.extend(entry.xi1_masks.values().flatten().copied());
+        xi2.extend(entry.xi2_masks.iter().map(|(&d, &m)| (d, m)));
+    }
+    xi1.sort_unstable();
+    xi2.sort_unstable();
+    (xi1, xi2)
+}
+
+fn has_xi_entry(f: &NotifyFixture, c: ClientId, w: ResourceId) -> bool {
+    f.state
+        .xi_input_clients
+        .get(&w)
+        .is_some_and(|es| es.iter().any(|e| e.client == c))
+}
+
+fn select_all_five(f: &mut NotifyFixture, c: ClientId, w: ResourceId, core: u32) {
+    let xi2_all = xi_select_body(w.0, &[(0, &[u32::MAX, 1])]);
+    let xi1_all = xi1_select_extension_event_body(w.0, &[256 << 8, (2 << 8) | 68]);
+    let shape = [w.0.to_le_bytes(), [1, 0, 0, 0]].concat();
+    for (i, (maj, min, body)) in [
+        (2u8, 0u8, words(&[w.0, 0x0800, core])),
+        (137, 6, xi1_all),
+        (137, 46, xi2_all),
+        (128, rr::RR_SELECT_INPUT, words(&[w.0, u32::from(u16::MAX)])),
+        (141, x11shape::SELECT_INPUT, shape),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.dispatch(c, i as u16 + 1, maj, min, &body);
+        assert!(
+            f.drain(c).is_empty(),
+            "c={} w=0x{:x} ({maj},{min})",
+            c.0,
+            w.0
+        );
+    }
+}
+
+#[test]
+fn selections_are_filtered() {
+    const CORE_NO_REDIR: u32 = 0x01ff_ffff & !(0x0010_0000 | 0x0004_0000);
+    const CORE_ROOT: u32 = PROPERTY_CHANGE_MASK | 0x0002_0000;
+    const XI2_ALL: u64 = u64::MAX >> 31;
+    const XI2_ROOT: u64 = (1 << 1) | (1 << 11) | (1 << 17);
+    const PRESENCE: u32 = 256 << 8;
+    const XI1_ORD: u32 = (2 << 8) | 68;
+    let (r, tw, uw, ow) = (
+        ROOT_WINDOW,
+        ResourceId(T_WIN),
+        ResourceId(U_WIN),
+        ResourceId(O_WIN),
+    );
+    let missing = ResourceId(0x7fff_0001);
+
+    let mut f = fixture(true);
+    for (c, w, req_core, want_core, want_xi1, want_xi2, want_rr, want_sh) in [
+        (
+            UNTRUSTED,
+            r,
+            CORE_NO_REDIR,
+            Some(CORE_ROOT),
+            vec![PRESENCE],
+            vec![(0, XI2_ROOT)],
+            Some(u16::MAX),
+            None,
+        ),
+        (
+            UNTRUSTED,
+            tw,
+            CORE_NO_REDIR,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        ),
+        (
+            UNTRUSTED,
+            uw,
+            0x01ff_ffff,
+            Some(0x01ff_ffff),
+            vec![XI1_ORD, PRESENCE],
+            vec![(0, XI2_ALL)],
+            Some(u16::MAX),
+            Some(true),
+        ),
+        (
+            TRUSTED,
+            r,
+            0x01ff_ffff,
+            Some(0x01ff_ffff),
+            vec![XI1_ORD, PRESENCE],
+            vec![(0, XI2_ALL)],
+            Some(u16::MAX),
+            Some(true),
+        ),
+    ] {
+        let mut g = fixture(true);
+        select_all_five(&mut g, c, w, req_core);
+        assert_eq!(
+            g.state.clients[&c.0].event_masks.get(&w).copied(),
+            want_core,
+            "core"
+        );
+        assert_eq!(xi_entry_masks(&g, c, w), (want_xi1, want_xi2), "xi");
+        assert_eq!(
+            g.state.randr_select_masks.get(&(c.0, w)).copied(),
+            want_rr,
+            "rr"
+        );
+        assert_eq!(
+            g.state.shape_select_masks.get(&(c.0, w)).copied(),
+            want_sh,
+            "shape"
+        );
+        if c == UNTRUSTED && w == tw {
+            assert!(!has_xi_entry(&g, c, w), "no empty xi entry on trusted win");
+        }
+    }
+
+    for (w, bit) in [
+        (r, 0x0010_0000),
+        (r, 0x0004_0000),
+        (tw, 0x0010_0000),
+        (tw, 0x0004_0000),
+    ] {
+        f.dispatch(UNTRUSTED, 10, 2, 0, &words(&[w.0, 0x0800, bit]));
+        assert_eq!(f.drain(UNTRUSTED), bad_access(w.0, 2, 0, 10));
+        assert_eq!(f.state.clients[&UNTRUSTED.0].event_masks.get(&w), None);
+    }
+    let old_bg = f.state.resources.window(r).unwrap().background_pixel;
+    f.dispatch(
+        UNTRUSTED,
+        11,
+        2,
+        0,
+        &words(&[r.0, 0x0802, 0x00ab_cdef, PROPERTY_CHANGE_MASK]),
+    );
+    assert_eq!(f.drain(UNTRUSTED), bad_access(r.0, 2, 0, 11));
+    assert_eq!(
+        f.state.resources.window(r).unwrap().background_pixel,
+        old_bg
+    );
+    assert_eq!(f.state.clients[&UNTRUSTED.0].event_masks.get(&r), None);
+
+    f.dispatch(
+        UNTRUSTED,
+        12,
+        137,
+        46,
+        &xi_select_body(r.0, &[(0, &[0, 1 << 1])]),
+    );
+    let e = f.drain(UNTRUSTED);
+    assert_eq!(
+        (e[0], e[1], &e[4..8]),
+        (0, x11::error::BAD_VALUE, &33u32.to_le_bytes()[..])
+    );
+
+    f.dispatch(
+        UNTRUSTED,
+        13,
+        141,
+        x11shape::SELECT_INPUT,
+        &[missing.0.to_le_bytes(), [1, 0, 0, 0]].concat(),
+    );
+    assert!(f.drain(UNTRUSTED).is_empty());
+    assert!(
+        !f.state
+            .shape_select_masks
+            .contains_key(&(UNTRUSTED.0, missing))
+    );
+
+    select_all_five(&mut f, UNTRUSTED, ow, CORE_NO_REDIR);
+    let shape_off = [ow.0.to_le_bytes(), [0, 0, 0, 0]].concat();
+    for (maj, min, body) in [
+        (2u8, 0u8, words(&[ow.0, 0x0800, 0])),
+        (137, 46, xi_select_body(ow.0, &[(0, &[0])])),
+        (
+            137,
+            6,
+            xi1_select_extension_event_body(ow.0, &[(2 << 8) | 9]),
+        ),
+        (128, rr::RR_SELECT_INPUT, words(&[ow.0, 0])),
+        (141, x11shape::SELECT_INPUT, shape_off),
+    ] {
+        f.dispatch(UNTRUSTED, 14, maj, min, &body);
+        assert!(f.drain(UNTRUSTED).is_empty());
+    }
+    assert!(!f.state.clients[&UNTRUSTED.0].event_masks.contains_key(&ow));
+    assert!(
+        !f.state.clients[&UNTRUSTED.0]
+            .xi2_masks
+            .contains_key(&(ow, 0))
+    );
+    assert!(!f.state.randr_select_masks.contains_key(&(UNTRUSTED.0, ow)));
+    assert!(!f.state.shape_select_masks.contains_key(&(UNTRUSTED.0, ow)));
+    for (c, stored) in [(TRUSTED, true), (UNTRUSTED, false)] {
+        let mut g = fixture(true);
+        let body = xi1_select_extension_event_body(tw.0, &[PRESENCE, (99 << 8) | 66]);
+        g.dispatch(c, 15, 137, 6, &body);
+        let err = g.drain(c);
+        assert_eq!((err[0], err[1]), (0, crate::nested::XI2_FIRST_ERROR + 4));
+        assert_eq!(xi_entry_masks(&g, c, tw).0.contains(&PRESENCE), stored);
+    }
+
+    let mut p = fixture(false);
+    p.state
+        .install_access_policy(Arc::new(RefuseAfter(0, AtomicUsize::new(0))));
+    p.dispatch(
+        UNTRUSTED,
+        16,
+        2,
+        0,
+        &words(&[r.0, 0x0802, 0x0012_3456, PROPERTY_CHANGE_MASK]),
+    );
+    assert_eq!(p.drain(UNTRUSTED), bad_access(r.0, 2, 0, 16));
+    assert_eq!(
+        p.state.resources.window(r).unwrap().background_pixel,
+        0x0012_3456
+    );
+    assert!(!p.state.clients[&UNTRUSTED.0].event_masks.contains_key(&r));
+
+    let mut q = fixture(false);
+    q.state
+        .install_access_policy(Arc::new(RefuseAfter(1, AtomicUsize::new(0))));
+    let two = xi_select_body(tw.0, &[(2, &[1 << 2]), (3, &[1 << 2])]);
+    q.dispatch(UNTRUSTED, 17, 137, 46, &two);
+    assert_eq!(q.drain(UNTRUSTED), bad_access(tw.0, 137, 46, 17));
+    assert!(!q.state.xi_input_clients.contains_key(&tw));
+}
+
+#[test]
+fn dropped_selection_leaves_no_trace() {
+    const BP: u32 = 1 << 2;
+    const XI1_GRAB: u32 = (2 << 8) | 7;
+    let tw = ResourceId(T_WIN);
+    let run_case = |with_untrusted: bool| {
+        let mut f = fixture(true);
+        if with_untrusted {
+            for (seq, maj, min, body) in [
+                (1, 2u8, 0u8, words(&[T_WIN, 0x0800, BP])),
+                (
+                    2,
+                    137,
+                    6,
+                    xi1_select_extension_event_body(T_WIN, &[XI1_GRAB]),
+                ),
+                (3, 137, 46, xi_select_body(T_WIN, &[(2, &[1 << 4])])),
+            ] {
+                f.dispatch(UNTRUSTED, seq, maj, min, &body);
+                assert!(f.drain(UNTRUSTED).is_empty());
+            }
+            assert!(!has_xi_entry(&f, UNTRUSTED, tw));
+        }
+        f.dispatch(TRUSTED, 1, 8, 0, &words(&[T_WIN]));
+        for (seq, maj, min, body) in [
+            (2, 2u8, 0u8, words(&[T_WIN, 0x0800, BP])),
+            (
+                3,
+                137,
+                6,
+                xi1_select_extension_event_body(T_WIN, &[XI1_GRAB]),
+            ),
+            (4, 137, 46, xi_select_body(T_WIN, &[(2, &[1 << 4])])),
+        ] {
+            f.dispatch(TRUSTED, seq, maj, min, &body);
+            assert!(f.drain(TRUSTED).is_empty());
+        }
+        f.dispatch(TRUSTED, 5, 3, 0, &words(&[T_WIN]));
+        let attrs = f.drain(TRUSTED);
+        let all_masks = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+        let press = HostPointerEvent {
+            origin: InputOrigin::NestedHost,
+            kind: PointerEventKind::ButtonPress,
+            detail: 1,
+            host_xid: 0,
+            time: 1,
+            root_x: 4,
+            root_y: 4,
+            event_x: 4,
+            event_y: 4,
+            state: 0,
+            crossing_mode: 0,
+            child: 0,
+            raw_motion: Default::default(),
+            tree_change: false,
+            device_axes: None,
+        };
+        let _ = pointer_event_fanout_to_state(
+            &mut f.state,
+            &mut f.backend,
+            &HostXidMap::new(),
+            press,
+            true,
+            false,
+        );
+        (all_masks, f.drain(TRUSTED), f.drain(UNTRUSTED))
+    };
+    let without = run_case(false);
+    assert!(!without.1.is_empty(), "button press reached trusted client");
+    assert_eq!(run_case(true), without);
+
+    let mut rev = fixture(true);
+    rev.dispatch(TRUSTED, 1, 2, 0, &words(&[T_WIN, 0x0800, BP]));
+    rev.dispatch(
+        TRUSTED,
+        2,
+        137,
+        6,
+        &xi1_select_extension_event_body(T_WIN, &[XI1_GRAB]),
+    );
+    assert!(rev.drain(TRUSTED).is_empty());
+    rev.dispatch(UNTRUSTED, 1, 2, 0, &words(&[T_WIN, 0x0800, BP]));
+    rev.dispatch(
+        UNTRUSTED,
+        2,
+        137,
+        6,
+        &xi1_select_extension_event_body(T_WIN, &[XI1_GRAB]),
+    );
+    assert!(rev.drain(UNTRUSTED).is_empty());
+    assert!(!has_xi_entry(&rev, UNTRUSTED, tw));
 }

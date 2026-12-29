@@ -234,14 +234,31 @@ pub(super) fn handle_randr_select_input(
                 ResourceKind::Window,
                 AccessMode::RECEIVE
             );
-            if req.enable == 0 {
-                state
-                    .randr_select_masks
-                    .remove(&(client_id.0, ResourceId(req.window)));
+            let window = ResourceId(req.window);
+            let Some(filtered) = state.filter_selection(
+                client_id,
+                window,
+                crate::access::SelectionKind::Randr,
+                u64::from(req.enable),
+                Some(request),
+            ) else {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ACCESS,
+                    req.window,
+                    u16::from(minor),
+                    RANDR_MAJOR_OPCODE,
+                );
+            };
+            let enable = filtered as u16;
+            if enable == 0 {
+                state.randr_select_masks.remove(&(client_id.0, window));
             } else {
                 state
                     .randr_select_masks
-                    .insert((client_id.0, ResourceId(req.window)), req.enable);
+                    .insert((client_id.0, window), enable);
             }
         }
     }

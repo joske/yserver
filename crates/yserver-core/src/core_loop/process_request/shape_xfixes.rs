@@ -591,8 +591,25 @@ fn handle_shape_request_ops(
             if let Some(req) = x11shape::parse_select_input_request(body) {
                 let window = ResourceId(req.window);
                 check_resource!(window, ResourceKind::Window, AccessMode::RECEIVE);
+                let Some(filtered) = state.filter_selection(
+                    client_id,
+                    window,
+                    crate::access::SelectionKind::Shape,
+                    u64::from(req.enable),
+                    Some(access_request),
+                ) else {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ACCESS,
+                        req.window,
+                        u16::from(minor),
+                        header.opcode,
+                    );
+                };
                 let key = (client_id.0, window);
-                if req.enable {
+                if filtered != 0 {
                     state.shape_select_masks.insert(key, true);
                 } else {
                     state.shape_select_masks.remove(&key);

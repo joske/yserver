@@ -1990,6 +1990,28 @@ impl ServerState {
         })
     }
 
+    /// Fold active policies' event-selection filters; `None` refuses the selection.
+    pub(crate) fn filter_selection(
+        &self,
+        client: ClientId,
+        window: ResourceId,
+        kind: crate::access::SelectionKind,
+        mut mask: u64,
+        request: Option<crate::access::RequestOpcodes>,
+    ) -> Option<u64> {
+        if !self.policies_installed() {
+            return Some(mask);
+        }
+        let context = crate::access::AccessContext::new(self, request);
+        for policy in &self.host_access.policies {
+            if !policy.is_active() {
+                continue;
+            }
+            mask = policy.filter_selection(&context, client, window, kind, mask)?;
+        }
+        Some(mask)
+    }
+
     /// Ask installed policies about a server operation, stopping at the first denial.
     pub(crate) fn check_server(
         &self,

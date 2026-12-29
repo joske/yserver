@@ -1,4 +1,28 @@
-use crate::access::{AccessMode, RequestOpcodes, ResourceKind};
+use crate::access::{AccessMode, RequestOpcodes, ResourceKind, SelectionKind};
+
+pub(super) fn filter_selection(is_root: bool, kind: SelectionKind, mask: u64) -> Option<u64> {
+    use crate::xinput::{
+        XI1_DEVICE_PRESENCE_CLASS, XI2_DEVICE_CHANGED_MASK, XI2_HIERARCHY_CHANGED_MASK,
+    };
+    const CORE_REDIRECT: u64 = 0x0010_0000 | 0x0004_0000;
+    const CORE_ROOT: u64 = 0x0040_0000 | 0x0002_0000;
+    const XI2_ROOT: u64 =
+        XI2_DEVICE_CHANGED_MASK as u64 | XI2_HIERARCHY_CHANGED_MASK as u64 | (1 << 17);
+    match kind {
+        SelectionKind::Core if mask & CORE_REDIRECT != 0 => None,
+        SelectionKind::Core if is_root => Some(mask & CORE_ROOT),
+        SelectionKind::Xi2 if is_root => Some(mask & XI2_ROOT),
+        SelectionKind::Xi1Class(class) if is_root && class == XI1_DEVICE_PRESENCE_CLASS => {
+            Some(mask)
+        }
+        SelectionKind::Randr if is_root => Some(mask),
+        SelectionKind::Core
+        | SelectionKind::Xi2
+        | SelectionKind::Xi1Class(_)
+        | SelectionKind::Randr
+        | SelectionKind::Shape => Some(0),
+    }
+}
 
 pub(super) fn root_mode(request: RequestOpcodes) -> Option<AccessMode> {
     match (request.major, request.minor) {
