@@ -1024,10 +1024,11 @@ trusted window covers it.
    also requires its backing window to exist, and the effective backing is authorized at every
    use (`glx.rs:769`, `:1182`).
 2. **MIT-SHM `Attach` permissions.** As Xorg's `shm_access`
-   (`Xext/shm.c:310-370`), for every client: `shmctl(IPC_STAT)` before
-   `shmat`, the segment's permission bits checked against the peer's uid and
+   (`Xext/shm.c:310-370`), for every client: `shmat`, then
+   `shmctl(IPC_STAT)` on the segment now attached, its permission bits checked against the peer's uid and
    gid, world bits when the peer has no credentials (TCP), `BadAccess` on
-   refusal. A client forwarded by `ssh -Y` still reaches yserver with the local
+   refusal, after detaching. Every attach is checked; Xorg skips the check for a
+   segment some client already attached. A client forwarded by `ssh -Y` still reaches yserver with the local
    `ssh` process's credentials, so the check cannot tell it from a local one;
    untrusted clients do not see MIT-SHM at all.
 
