@@ -193,7 +193,16 @@ pub(super) fn handle_mit_shm_request(
                 ResourceKind::ShmSegment,
                 None
             );
-            match crate::server::MitShmSegment::from_shmid(client_id, req.shmid, req.read_only) {
+            let cred = state
+                .clients
+                .get(&client_id.0)
+                .and_then(|client| client.peer.cred);
+            match crate::server::MitShmSegment::from_shmid(
+                client_id,
+                req.shmid,
+                req.read_only,
+                cred,
+            ) {
                 Ok(segment) => {
                     state.mit_shm_segments.insert(req.shmseg, segment);
                     debug!(
@@ -201,13 +210,19 @@ pub(super) fn handle_mit_shm_request(
                         client_id.0, sequence.0, req.shmseg, req.shmid
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    let (code, value) = match err {
+                        crate::server::ShmAttachError::Access => (x11::error::BAD_ACCESS, 0),
+                        crate::server::ShmAttachError::ZeroSize => {
+                            (x11::error::BAD_VALUE, req.shmseg)
+                        }
+                    };
                     return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
-                        x11::error::BAD_VALUE,
-                        req.shmseg,
+                        code,
+                        value,
                         u16::from(minor),
                         MIT_SHM_MAJOR_OPCODE,
                     );

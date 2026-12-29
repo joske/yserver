@@ -362,8 +362,8 @@ fn mit_shm_access_ask_table_records_each_target_and_opcode() {
     );
     assert_eq!(
         bytes[1],
-        x11::error::BAD_VALUE,
-        "invalid SysV shmid remains invalid"
+        x11::error::BAD_ACCESS,
+        "invalid SysV shmid is BadAccess"
     );
     assert_resource_calls(
         &calls.lock().unwrap(),
@@ -1290,4 +1290,70 @@ fn shm_range_errors_match_xorg() {
             None => assert!(bytes.is_empty(), "{}: Success, got {bytes:?}", case.label),
         }
     }
+}
+
+struct OwnedShmid(libc::c_int);
+
+impl Drop for OwnedShmid {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by this test with `IPC_PRIVATE`.
+        unsafe {
+            libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut());
+        }
+    }
+}
+
+fn shm_nattch(shmid: libc::c_int) -> u64 {
+    // SAFETY: `shmid_ds` is a plain C struct; `IPC_STAT` fills it when rc == 0.
+    let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::shmctl(shmid, libc::IPC_STAT, &raw mut info) },
+        0
+    );
+    #[allow(clippy::useless_conversion)]
+    u64::from(info.shm_nattch)
+}
+
+#[test]
+fn attach_refuses_a_segment_the_peer_cannot_read() {
+    // SAFETY: creates a private 4 KiB SysV segment removed on drop.
+    let raw = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, 0o600) };
+    assert!(raw >= 0, "shmget failed: {}", io::Error::last_os_error());
+    let guard = OwnedShmid(raw);
+    let body = words(&[ATTACH_SEGMENT.0, u32::try_from(guard.0).unwrap(), 0]);
+
+    let mut refused = shm_fixture();
+    refused.state.clients.get_mut(&CLIENT.0).unwrap().peer.cred = None;
+    let bytes = dispatch(&mut refused, shm::ATTACH, &body, None, 1);
+    assert_x_error(&bytes, x11::error::BAD_ACCESS, 0, shm::ATTACH);
+    assert!(
+        !refused
+            .state
+            .mit_shm_segments
+            .contains_key(&ATTACH_SEGMENT.0)
+    );
+    assert_eq!(shm_nattch(guard.0), 0);
+
+    let mut allowed = shm_fixture();
+    let bytes = dispatch(&mut allowed, shm::ATTACH, &body, None, 1);
+    assert!(bytes.is_empty(), "default client attach failed: {bytes:?}");
+    assert!(
+        allowed
+            .state
+            .mit_shm_segments
+            .contains_key(&ATTACH_SEGMENT.0)
+    );
+}
+
+#[test]
+fn attach_unknown_shmid_is_bad_access() {
+    let mut fixture = shm_fixture();
+    let bytes = dispatch(
+        &mut fixture,
+        shm::ATTACH,
+        &attach_body(ATTACH_SEGMENT),
+        None,
+        1,
+    );
+    assert_x_error(&bytes, x11::error::BAD_ACCESS, 0, shm::ATTACH);
 }

@@ -23,7 +23,7 @@ use crate::{
     transport::Transport,
 };
 
-pub use mit_shm::MitShmSegment;
+pub use mit_shm::{MitShmSegment, ShmAttachError};
 
 pub const FIRST_CLIENT_BASE: u32 = 0x0010_0000;
 pub const PER_CLIENT_MASK: u32 = 0x000F_FFFF;
