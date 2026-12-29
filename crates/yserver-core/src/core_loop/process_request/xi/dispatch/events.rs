@@ -350,16 +350,19 @@ pub(super) fn handle_xi_select_events(
             sequence,
             access_request,
         );
-        for (_, mask, mask_len) in masks.iter_mut().filter(|(_, mask, _)| *mask != 0) {
+        for (_, mask, mask_len) in masks.iter_mut().filter(|(_, _, len)| *len != 0) {
+            // An all-zero mask creates an entry too, so it needs a window where
+            // the client may select something.
+            let asked = if *mask == 0 { u64::MAX } else { *mask };
             match state.filter_selection(
                 client_id,
                 window,
                 SelectionKind::Xi2,
-                *mask,
+                asked,
                 Some(access_request),
             ) {
                 Some(filtered) => {
-                    *mask = filtered;
+                    *mask &= filtered;
                     if filtered == 0 {
                         // Deselect, as an empty mask does: no entry is created.
                         *mask_len = 0;

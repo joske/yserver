@@ -487,6 +487,7 @@ fn selections_are_filtered() {
         f.dispatch(UNTRUSTED, 14, maj, min, &body);
         assert!(f.drain(UNTRUSTED).is_empty());
     }
+    assert_eq!(xi_entry_masks(&f, UNTRUSTED, ow), (vec![PRESENCE], vec![]));
     assert!(!f.state.clients[&UNTRUSTED.0].event_masks.contains_key(&ow));
     assert!(
         !f.state.clients[&UNTRUSTED.0]
@@ -521,6 +522,11 @@ fn selections_are_filtered() {
     );
     assert!(!p.state.clients[&UNTRUSTED.0].event_masks.contains_key(&r));
 
+    // A bad class wins over the refusal.
+    let body = xi1_select_extension_event_body(tw.0, &[PRESENCE, (99 << 8) | 66]);
+    p.dispatch(UNTRUSTED, 17, 137, 6, &body);
+    assert_eq!(p.drain(UNTRUSTED)[1], crate::nested::XI2_FIRST_ERROR + 4);
+
     let mut q = fixture(false);
     q.state
         .install_access_policy(Arc::new(RefuseAfter(1, AtomicUsize::new(0))));
@@ -547,6 +553,7 @@ fn dropped_selection_leaves_no_trace() {
                     xi1_select_extension_event_body(T_WIN, &[XI1_GRAB]),
                 ),
                 (3, 137, 46, xi_select_body(T_WIN, &[(2, &[1 << 4])])),
+                (4, 137, 46, xi_select_body(T_WIN, &[(2, &[0])])),
             ] {
                 f.dispatch(UNTRUSTED, seq, maj, min, &body);
                 assert!(f.drain(UNTRUSTED).is_empty());
