@@ -1805,6 +1805,19 @@ pub(super) fn handle_present_request(
                     client_id.0, sequence.0, req.eid, req.window, req.event_mask
                 );
                 let window = ResourceId(req.window);
+                if state.resources.window(window).is_none()
+                    && super::client_is_untrusted(state, client_id)
+                {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_WINDOW,
+                        req.window,
+                        u16::from(minor),
+                        PRESENT_MAJOR_OPCODE,
+                    );
+                }
                 check_resource!(
                     state,
                     client_id,

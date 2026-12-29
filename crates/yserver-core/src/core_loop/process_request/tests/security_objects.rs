@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use yserver_protocol::x11::{
-    self, AtomId, ClientId, CreateWindowRequest, ResourceId, randr as rr, shape as x11shape,
+    self, AtomId, ClientId, CreateWindowRequest, ResourceId, composite as x11composite,
+    glx as x11glx, present as x11present, randr as rr, shape as x11shape, sync as x11sync,
+    xfixes as x11xfixes,
 };
 
 use super::{
@@ -91,7 +93,11 @@ fn fixture(with_policy: bool) -> NotifyFixture {
 }
 
 fn bad_access(value: u32, major: u8, minor: u8, seq: u16) -> Vec<u8> {
-    let mut pkt = vec![0, x11::error::BAD_ACCESS];
+    bad_error(x11::error::BAD_ACCESS, value, major, minor, seq)
+}
+
+fn bad_error(code: u8, value: u32, major: u8, minor: u8, seq: u16) -> Vec<u8> {
+    let mut pkt = vec![0, code];
     pkt.extend_from_slice(&seq.to_le_bytes());
     pkt.extend_from_slice(&value.to_le_bytes());
     pkt.extend_from_slice(&u16::from(minor).to_le_bytes());
@@ -615,4 +621,240 @@ fn dropped_selection_leaves_no_trace() {
     );
     assert!(rev.drain(UNTRUSTED).is_empty());
     assert!(!has_xi_entry(&rev, UNTRUSTED, tw));
+}
+
+#[test]
+fn trusted_into_untrusted() {
+    const U_PIC: u32 = 0x200_0005;
+    const U_ALARM: u32 = 0x200_0006;
+    const U_FONT: u32 = 0x200_0007;
+    const U_CUR: u32 = 0x200_0008;
+    const NEW_WIN: u32 = 0x100_0091;
+
+    let setup = |with_policy: bool| {
+        let mut f = fixture(with_policy);
+        f.dispatch(TRUSTED, 1, 56, 0, &words(&[T_GC, 0x04, 0x1234]));
+        f.dispatch(UNTRUSTED, 1, 133, 33, &words(&[U_PIC, 0, 0]));
+        f.dispatch(
+            UNTRUSTED,
+            2,
+            142,
+            x11sync::CREATE_ALARM,
+            &words(&[U_ALARM, 0]),
+        );
+        let mut font = words(&[U_FONT, 5]);
+        font.extend_from_slice(b"fixed\0\0\0");
+        f.dispatch(UNTRUSTED, 3, 45, 0, &font);
+        f.state
+            .resources
+            .create_cursor(UNTRUSTED, ResourceId(U_CUR));
+        for c in [TRUSTED, UNTRUSTED] {
+            f.drain(c);
+        }
+        f
+    };
+
+    let mut poly = words(&[U_WIN, U_GC, 0]);
+    poly.push(255);
+    poly.extend_from_slice(&U_FONT.to_be_bytes());
+    let denied = [
+        (
+            "create_win",
+            1,
+            24,
+            xi_hotplug_create_window_body(NEW_WIN, U_WIN),
+            U_WIN,
+        ),
+        ("reparent", 7, 0, words(&[T_WIN, U_WIN, 0]), U_WIN),
+        ("chg_gc", 56, 0, words(&[U_GC, 0x04, 0x1234]), U_GC),
+        ("copy_gc", 57, 0, words(&[T_GC, U_GC, 0x04]), U_GC),
+        ("chg_pic", 133, 5, words(&[U_PIC, 0x01, 1]), U_PIC),
+        ("poly_text8", 74, 0, poly, U_GC),
+        (
+            "chg_alarm",
+            142,
+            x11sync::CHANGE_ALARM,
+            words(&[U_ALARM, x11sync::CA_COUNTER, x11sync::IDLETIME_COUNTER]),
+            U_ALARM,
+        ),
+    ];
+    for (name, major, data, body, target) in denied {
+        let minor = if major < 128 { 0 } else { data };
+        let mut f = setup(true);
+        let before = f.backend.calls().len();
+        f.dispatch(TRUSTED, 9, major, data, &body);
+        assert_eq!(
+            f.drain(TRUSTED),
+            bad_access(target, major, minor, 9),
+            "{name}"
+        );
+        assert_eq!(f.backend.calls().len() - before, 0, "{name}: backend");
+        assert!(f.state.resources.window(ResourceId(NEW_WIN)).is_none());
+        assert_eq!(
+            f.state.resources.window(ResourceId(T_WIN)).unwrap().parent,
+            ROOT_WINDOW
+        );
+        let gc = f.state.resources.gc(ResourceId(U_GC)).unwrap();
+        assert_eq!((gc.foreground, gc.font), (0, None), "{name}: gc");
+        assert_eq!(f.state.sync_alarms[&U_ALARM].counter, 0, "{name}: alarm");
+    }
+
+    for (name, major, data, body) in [
+        ("cwa_cursor", 2, 0, words(&[U_WIN, 0x4000, U_CUR])),
+        ("save_set", 6, 0, words(&[U_WIN])),
+        (
+            "picture",
+            133,
+            4,
+            words(&[0x0100_0092, U_WIN, x11::RENDER_FMT_XRGB32, 0]),
+        ),
+        (
+            "redirect",
+            144,
+            x11composite::REDIRECT_WINDOW,
+            words(&[U_WIN, 0]),
+        ),
+        ("configure", 12, 0, words(&[U_WIN, 0x04, 24])),
+    ] {
+        let mut with = setup(true);
+        let mut without = setup(false);
+        with.dispatch(TRUSTED, 9, major, data, &body);
+        without.dispatch(TRUSTED, 9, major, data, &body);
+        let got = with.drain(TRUSTED);
+        assert_eq!(got, without.drain(TRUSTED), "{name}");
+        assert!(got.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn missing_window() {
+    const MISSING: u32 = 0x7fff_0001;
+    const EID: u32 = 0x200_0090;
+    let present_sel = words(&[EID, MISSING, 1]);
+    let shape_rects = words(&[0, MISSING, 0]);
+    let xfixes_shape = words(&[MISSING, 0, 0, 0]);
+    let cases = [
+        (
+            "present_select",
+            145,
+            x11present::SELECT_INPUT,
+            present_sel.as_slice(),
+        ),
+        ("shape_rects", 141, x11shape::RECTANGLES, &shape_rects),
+        (
+            "xfixes_shape",
+            140,
+            x11xfixes::SET_WINDOW_SHAPE_REGION,
+            &xfixes_shape,
+        ),
+    ];
+    for (name, major, minor, body) in cases {
+        let mut f = fixture(true);
+        f.dispatch(UNTRUSTED, 1, 140, 0, &words(&[5, 0]));
+        f.drain(UNTRUSTED);
+        f.dispatch(UNTRUSTED, 9, major, minor, body);
+        assert_eq!(
+            f.drain(UNTRUSTED),
+            bad_error(x11::error::BAD_WINDOW, MISSING, major, minor, 9),
+            "{name}"
+        );
+        assert!(!f.state.present_event_selections.contains_key(&EID));
+        assert!(crate::nested::shape_region(&f.state, ResourceId(MISSING), 0).is_none());
+
+        let mut tw = fixture(true);
+        let mut to = fixture(false);
+        for g in [&mut tw, &mut to] {
+            g.dispatch(TRUSTED, 1, 140, 0, &words(&[5, 0]));
+            g.drain(TRUSTED);
+            let mut body = body.to_vec();
+            if name == "present_select" {
+                body[..4].copy_from_slice(&0x0100_0090u32.to_le_bytes());
+            }
+            g.dispatch(TRUSTED, 9, major, minor, &body);
+        }
+        let got = tw.drain(TRUSTED);
+        assert_eq!(got, to.drain(TRUSTED), "t {name}");
+        assert!(got.is_empty(), "t {name}");
+    }
+}
+
+#[test]
+fn glx_backing_window() {
+    const MISSING: u32 = 0x7fff_0001;
+    const NEW_GLX: u32 = 0x200_0095;
+    const U_GLX: u32 = 0x200_0096;
+
+    let mut f = fixture(true);
+    let missing_create = words(&[0, 0x101, MISSING, NEW_GLX]);
+    f.dispatch(UNTRUSTED, 9, 148, x11glx::CREATE_WINDOW, &missing_create);
+    assert_eq!(
+        f.drain(UNTRUSTED),
+        bad_error(
+            x11::error::BAD_WINDOW,
+            MISSING,
+            148,
+            x11glx::CREATE_WINDOW,
+            9
+        )
+    );
+    assert!(!f.state.glx_drawables.contains_key(&NEW_GLX));
+
+    let mut tw = fixture(true);
+    let mut to = fixture(false);
+    let t_create = words(&[0, 0x101, MISSING, 0x100_0095]);
+    tw.dispatch(TRUSTED, 9, 148, x11glx::CREATE_WINDOW, &t_create);
+    to.dispatch(TRUSTED, 9, 148, x11glx::CREATE_WINDOW, &t_create);
+    assert_eq!(tw.drain(TRUSTED), to.drain(TRUSTED));
+
+    let bind = words(&[
+        x11glx::VENDOR_CODE_BIND_TEX_IMAGE,
+        0,
+        U_GLX,
+        x11glx::GLX_FRONT_LEFT_EXT,
+    ]);
+    let mut g = fixture(true);
+    g.dispatch(
+        UNTRUSTED,
+        1,
+        148,
+        x11glx::CREATE_WINDOW,
+        &words(&[0, 0x101, U_WIN, U_GLX]),
+    );
+    g.dispatch(UNTRUSTED, 2, 4, 0, &words(&[U_WIN]));
+    create_notify_window(&mut g, TRUSTED, ResourceId(U_WIN), 8, 8);
+    g.drain(UNTRUSTED);
+    for is_pix in [false, true] {
+        if is_pix {
+            g.dispatch(TRUSTED, 1, 4, 0, &words(&[U_WIN]));
+            g.dispatch(
+                TRUSTED,
+                2,
+                53,
+                24,
+                &words(&[U_WIN, ROOT_WINDOW.0, 0x0008_0008]),
+            );
+            g.drain(TRUSTED);
+        }
+        let label = if is_pix { "pixmap" } else { "window" };
+        g.dispatch(
+            UNTRUSTED,
+            9,
+            148,
+            x11glx::GET_DRAWABLE_ATTRIBUTES,
+            &words(&[U_GLX]),
+        );
+        assert_eq!(
+            g.drain(UNTRUSTED),
+            bad_access(U_WIN, 148, x11glx::GET_DRAWABLE_ATTRIBUTES, 9),
+            "attrs {label}"
+        );
+        let before = g.backend.calls().len();
+        g.dispatch(UNTRUSTED, 10, 148, x11glx::VENDOR_PRIVATE, &bind);
+        assert_eq!(
+            g.drain(UNTRUSTED),
+            bad_access(U_WIN, 148, x11glx::VENDOR_PRIVATE, 10),
+            "bind {label}"
+        );
+        assert_eq!(g.backend.calls().len() - before, 0, "bind {label}: backend");
+    }
 }

@@ -338,6 +338,21 @@ fn handle_shape_request_ops(
     let access_request = RequestOpcodes::for_request(header);
     macro_rules! check_resource {
         ($id:expr, $kind:expr, $mode:expr) => {
+            if $kind == ResourceKind::Window
+                && $mode == AccessMode::SET_ATTR
+                && state.resources.window($id).is_none()
+                && super::client_is_untrusted(state, client_id)
+            {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_WINDOW,
+                    $id.0,
+                    u16::from(minor),
+                    header.opcode,
+                );
+            }
             super::return_on_access_denial!(
                 super::validate_resource_if_present(
                     state,
@@ -1831,6 +1846,19 @@ pub(super) fn handle_xfixes_request(
         x11xfixes::SET_WINDOW_SHAPE_REGION => {
             if let Some(req) = x11xfixes::parse_set_window_shape_region(body) {
                 let window = ResourceId(req.dest);
+                if state.resources.window(window).is_none()
+                    && super::client_is_untrusted(state, client_id)
+                {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_WINDOW,
+                        req.dest,
+                        u16::from(minor),
+                        header.opcode,
+                    );
+                }
                 check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 check_resource!(
                     ResourceId(req.region),

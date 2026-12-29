@@ -1521,6 +1521,15 @@ pub(super) fn validate_arbitrary_client_if_present(
     }
 }
 
+/// Whether a client connected as untrusted, for a check the policy cannot make
+/// because the object does not exist.
+pub(super) fn client_is_untrusted(state: &ServerState, client: ClientId) -> bool {
+    state
+        .clients
+        .get(&client.0)
+        .is_some_and(|c| c.admission.is_untrusted())
+}
+
 /// Check an operand whose historical validation is missing, without
 /// introducing a new error when its id does not resolve to this type.
 pub(super) fn validate_resource_if_present(

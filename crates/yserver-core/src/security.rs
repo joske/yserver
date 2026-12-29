@@ -22,13 +22,23 @@ use crate::{
     resources::SERVER_OWNER,
 };
 
+const CREATE_WINDOW: RequestOpcodes = RequestOpcodes { major: 1, minor: 0 };
 const DESTROY_WINDOW: RequestOpcodes = RequestOpcodes { major: 4, minor: 0 };
+const REPARENT_WINDOW: RequestOpcodes = RequestOpcodes { major: 7, minor: 0 };
 const CHANGE_PROPERTY: RequestOpcodes = RequestOpcodes {
     major: 18,
     minor: 0,
 };
 const DELETE_PROPERTY: RequestOpcodes = RequestOpcodes {
     major: 19,
+    minor: 0,
+};
+const POLY_TEXT_8: RequestOpcodes = RequestOpcodes {
+    major: 74,
+    minor: 0,
+};
+const POLY_TEXT_16: RequestOpcodes = RequestOpcodes {
+    major: 75,
     minor: 0,
 };
 const XI_SET_CLIENT_POINTER: RequestOpcodes = RequestOpcodes {
@@ -140,13 +150,37 @@ impl AccessPolicy for SecurityPolicy {
         target: &ResourceTarget,
         mode: AccessMode,
     ) -> Decision {
-        if !self.is_untrusted(client) || target.creation.is_some() {
+        if target.creation.is_some() {
             return Decision::Allow;
         }
         let deny = Decision::Deny(DenyError {
             code: x11::error::BAD_ACCESS,
             value: target.id.0,
         });
+        if !self.is_untrusted(client) {
+            // A trusted client may not leave its own objects inside these.
+            if !ctx
+                .target_owner(target)
+                .is_some_and(|owner| self.is_untrusted(owner))
+            {
+                return Decision::Allow;
+            }
+            let req = ctx.request();
+            let denied = match target.kind {
+                ResourceKind::Window => {
+                    mode.contains(AccessMode::ADD)
+                        && matches!(req, Some(CREATE_WINDOW | REPARENT_WINDOW))
+                }
+                ResourceKind::Gc => {
+                    mode.contains(AccessMode::SET_ATTR)
+                        || matches!(req, Some(POLY_TEXT_8 | POLY_TEXT_16))
+                }
+                ResourceKind::Picture => mode.contains(AccessMode::SET_ATTR),
+                ResourceKind::SyncAlarm => mode.contains(AccessMode::WRITE),
+                _ => false,
+            };
+            return if denied { deny } else { Decision::Allow };
+        }
         if target.kind == ResourceKind::Window && ctx.is_root(target.id) {
             return if ctx
                 .request()
