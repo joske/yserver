@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, `yserver-core`.
 
-**Spec:** `docs/superpowers/specs/2026-12-20-security-extension-design.md`, section "Existing bugs fixed here (plan S1)", in PR #426 (not on master). The maintainer approved S1 as its own PR on 2026-12-29.
+**Spec:** `docs/superpowers/specs/2026-12-20-security-extension-design.md`, section "Existing bugs fixed here (plan S1)", discussed in PR #426. The maintainer approved S1 as its own PR on 2026-12-29.
 
 **Base:** master 34f7f07d3; line numbers are to it. `PR/` = `crates/yserver-core/src/core_loop/process_request/`.
 
