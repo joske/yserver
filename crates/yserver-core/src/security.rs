@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use yserver_protocol::x11::{self, ClientId};
+use yserver_protocol::x11::{self, AtomId, ClientId, ResourceId};
 
 mod objects;
 use objects::{root_mode, server_mode};
@@ -23,6 +23,14 @@ use crate::{
 };
 
 const DESTROY_WINDOW: RequestOpcodes = RequestOpcodes { major: 4, minor: 0 };
+const CHANGE_PROPERTY: RequestOpcodes = RequestOpcodes {
+    major: 18,
+    minor: 0,
+};
+const DELETE_PROPERTY: RequestOpcodes = RequestOpcodes {
+    major: 19,
+    minor: 0,
+};
 const XI_SET_CLIENT_POINTER: RequestOpcodes = RequestOpcodes {
     major: 137,
     minor: 44,
@@ -80,10 +88,10 @@ impl AccessPolicy for SecurityPolicy {
         opcodes: RequestOpcodes,
     ) -> bool {
         self.is_untrusted(client)
-            && matches!(
+            && (matches!(
                 classify(opcodes.major, opcodes.minor),
                 Class::DeniedWithStatus
-            )
+            ) || matches!(opcodes, CHANGE_PROPERTY | DELETE_PROPERTY))
     }
 
     fn extension_access(
@@ -180,6 +188,30 @@ impl AccessPolicy for SecurityPolicy {
             return Decision::Allow;
         }
         deny
+    }
+
+    /// `root_mode` lets only these two requests write on the root. They
+    /// succeed without effect, except for the atom Qt writes and waits for.
+    fn property(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        window: ResourceId,
+        property: AtomId,
+        _mode: AccessMode,
+    ) -> Decision {
+        if self.is_untrusted(client)
+            && ctx.is_root(window)
+            && matches!(ctx.request(), Some(CHANGE_PROPERTY | DELETE_PROPERTY))
+            && ctx.atom_name(property) != Some("_QT_GET_TIMESTAMP")
+        {
+            Decision::Deny(DenyError {
+                code: x11::error::BAD_ACCESS,
+                value: property.0,
+            })
+        } else {
+            Decision::Allow
+        }
     }
 
     fn client(

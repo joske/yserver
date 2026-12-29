@@ -3,7 +3,9 @@ use std::sync::Arc;
 use yserver_protocol::x11::{self, AtomId, ClientId, CreateWindowRequest, ResourceId};
 
 use super::{
-    access_notify_support::{NotifyFixture, create_notify_window, property_change_body},
+    access_notify_support::{
+        NotifyFixture, PROPERTY_CHANGE_MASK, create_notify_window, property_change_body,
+    },
     access_resources::words,
     free_pixmap_body, make_untrusted, xi_hotplug_create_window_body,
 };
@@ -185,4 +187,58 @@ fn untrusted_objects() {
             assert_eq!((got, calls), retained(false), "retained untrusted");
         }
     }
+}
+
+#[test]
+fn root_property_writes() {
+    let mut f = fixture(true);
+    let r = ROOT_WINDOW;
+    let cut = f.state.atoms.intern("SDL_CUTBUFFER", false);
+    let qt = f.state.atoms.intern("_QT_GET_TIMESTAMP", false);
+    let tc = f.state.clients.get_mut(&TRUSTED.0).unwrap();
+    tc.event_masks.insert(r, PROPERTY_CHANGE_MASK);
+    let pc = property_change_body;
+    f.dispatch(TRUSTED, 1, 18, 0, &pc(r, cut, b"ok"));
+    f.drain(TRUSTED);
+
+    fn prop(f: &NotifyFixture, w: ResourceId, a: AtomId) -> Option<&[u8]> {
+        f.state
+            .resources
+            .window_property(w, a)
+            .map(|p| p.data.as_slice())
+    }
+    let uwin = ResourceId(U_WIN);
+    let cases = [
+        ("root chg", 18, pc(r, cut, b"no"), r, cut, b"ok".as_slice()),
+        ("root del", 19, words(&[r.0, cut.0]), r, cut, b"ok"),
+        ("qt", 18, pc(r, qt, b"ts"), r, qt, b"ts"),
+        ("own", 18, pc(uwin, WM_NAME, b"me"), uwin, WM_NAME, b"me"),
+    ];
+    for (i, (name, op, body, w, a, want)) in cases.into_iter().enumerate() {
+        f.dispatch(UNTRUSTED, i as u16 + 2, op, 0, &body);
+        assert!(f.drain(UNTRUSTED).is_empty(), "{name}");
+        assert_eq!(prop(&f, w, a), Some(want), "{name}");
+        let ev = f.drain(TRUSTED);
+        if name == "qt" {
+            let want_ev = (28, &r.0.to_le_bytes()[..], &qt.0.to_le_bytes()[..], 0);
+            assert_eq!(ev.len(), 32, "{name} notify");
+            assert_eq!((ev[0], &ev[4..8], &ev[8..12], ev[16]), want_ev);
+        } else {
+            assert!(ev.is_empty(), "{name} no notify");
+        }
+    }
+    let mut bad = pc(r, cut, b"x");
+    bad[8..12].copy_from_slice(&0x7fff_0001u32.to_le_bytes());
+    f.dispatch(UNTRUSTED, 6, 18, 0, &bad);
+    let e = f.drain(UNTRUSTED);
+    let want_e = (
+        32,
+        0,
+        x11::error::BAD_ATOM,
+        &0x7fff_0001u32.to_le_bytes()[..],
+        18,
+    );
+    assert_eq!((e.len(), e[0], e[1], &e[4..8], e[10]), want_e);
+    f.dispatch(UNTRUSTED, 7, 18, 0, &pc(ResourceId(T_WIN), WM_NAME, b"x"));
+    assert_eq!(f.drain(UNTRUSTED), bad_access(T_WIN, 18, 0, 7));
 }

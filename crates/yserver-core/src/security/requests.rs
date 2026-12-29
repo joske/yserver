@@ -33,10 +33,8 @@ pub(crate) const fn classify(major: u8, minor: u8) -> Class {
             16 | 17 | 49 | 50 | 52 | 97 | 98 | 99 | 101 | 106 | 108 | 117 | 119 | 127 => {
                 Class::Static
             }
-            36 => Class::DeniedWithStatus,
-            51 | 81 | 82 | 100 | 102 | 105 | 107 | 109 | 110 | 111 | 113 | 115 | 116 | 118 => {
-                Class::Denied
-            }
+            36 | 107 | 115 => Class::DeniedWithStatus,
+            51 | 81 | 82 | 100 | 102 | 105 | 109 | 110 | 111 | 113 | 116 | 118 => Class::Denied,
             _ => Class::Own,
         },
         // Generic Event Extension
@@ -207,12 +205,12 @@ mod tests {
             ("ChangeKeyboardMapping", 100, 0, Class::Denied),
             ("ChangeKeyboardControl", 102, 0, Class::Denied),
             ("ChangePointerControl", 105, 0, Class::Denied),
-            ("SetScreenSaver", 107, 0, Class::Denied),
+            ("SetScreenSaver", 107, 0, Class::DeniedWithStatus),
             ("ChangeHosts", 109, 0, Class::Denied),
             ("ListHosts", 110, 0, Class::Denied),
             ("SetAccessControl", 111, 0, Class::Denied),
             ("KillClient", 113, 0, Class::Denied),
-            ("ForceScreenSaver", 115, 0, Class::Denied),
+            ("ForceScreenSaver", 115, 0, Class::DeniedWithStatus),
             ("SetPointerMapping", 116, 0, Class::Denied),
             ("SetModifierMapping", 118, 0, Class::Denied),
             // RANDR (128)

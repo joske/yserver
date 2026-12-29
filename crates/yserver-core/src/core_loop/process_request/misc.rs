@@ -345,13 +345,6 @@ pub(super) fn handle_grab_server(
         major: 36,
         minor: 0,
     };
-    if state.denied_with_status(client_id, request) {
-        debug!(
-            "client {} #{} GrabServer denied without a grab",
-            client_id.0, sequence.0
-        );
-        return Ok(RequestOutcome::Handled);
-    }
     if let Decision::Deny(error) = state.check_server(client_id, AccessMode::GRAB, Some(request)) {
         return emit_x11_error(state, client_id, sequence, error.code, error.value, 36);
     }

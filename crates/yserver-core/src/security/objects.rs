@@ -13,6 +13,7 @@ pub(super) fn root_mode(request: RequestOpcodes) -> Option<AccessMode> {
         | (142, 14)
         | (151, 1..=3) => Some(AccessMode::GET_ATTR),
         (15, 0) => Some(AccessMode::LIST),
+        (18 | 19, 0) => Some(AccessMode::SET_PROP),
         (20, 0) => Some(AccessMode::GET_PROP),
         (21, 0) => Some(AccessMode::LIST_PROP),
         _ => None,
@@ -58,6 +59,8 @@ mod tests {
             (7, 0, AccessMode::ADD),
             (14, 0, AccessMode::GET_ATTR),
             (15, 0, AccessMode::LIST),
+            (18, 0, AccessMode::SET_PROP),
+            (19, 0, AccessMode::SET_PROP),
             (20, 0, AccessMode::GET_PROP),
             (21, 0, AccessMode::LIST_PROP),
             (38, 0, AccessMode::GET_ATTR),

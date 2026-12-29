@@ -546,11 +546,14 @@ fn untrusted_requests_follow_the_table() {
         b
     };
     let screen_size_body = words(&[ROOT_WINDOW.0, 0x0300_0400, 300, 200]);
+    let saver_body = words(&[0x0384_012c, 0x0100]);
     let mit_shm_body = query_extension_body("MIT-SHM");
     let dri3_body = vec![0u8; 8];
 
-    let rows: [(&str, u8, u8, &[u8]); 7] = [
+    let rows: [(&str, u8, u8, &[u8]); 9] = [
         ("GrabServer", 36, 0, &[]),
+        ("SetScreenSaver", 107, 0, &saver_body),
+        ("ForceScreenSaver", 115, 1, &[]),
         ("KillClient AllTemporary", 113, 0, &[0; 4]),
         ("RANDR SetScreenSize", 128, 7, &screen_size_body),
         ("DRI3 QueryVersion", 147, 0, &dri3_body),
@@ -574,6 +577,28 @@ fn untrusted_requests_follow_the_table() {
                 assert_eq!(guarded.state.server_grab_owner, None, "{name}: no owner");
                 guarded.dispatch(trusted, seq, 16, 0, &intern_body);
                 assert_eq!(guarded.drain(trusted)[0], 1, "{name}: other client goes on");
+            }
+            "SetScreenSaver" => {
+                assert!(u_reply.is_empty(), "{name}: no error");
+                let s = &guarded.state.screensaver;
+                assert_eq!(
+                    (
+                        s.timeout_ms,
+                        s.interval_ms,
+                        s.prefer_blanking,
+                        s.allow_exposures
+                    ),
+                    (600_000, 600_000, true, true),
+                    "{name}: unchanged"
+                );
+            }
+            "ForceScreenSaver" => {
+                assert!(u_reply.is_empty(), "{name}: no error");
+                assert_eq!(
+                    guarded.state.screensaver.active,
+                    crate::server::ScreenSaverActive::Off,
+                    "{name}: unchanged"
+                );
             }
             "KillClient AllTemporary" => {
                 assert_core_error(&u_reply, x11::error::BAD_ACCESS, 113, 0);
@@ -613,6 +638,24 @@ fn untrusted_requests_follow_the_table() {
             assert_eq!(guarded.state.server_grab_owner, Some(trusted), "{name}");
             plain.dispatch(trusted, seq + 100, 37, 0, &[]);
             guarded.dispatch(trusted, seq + 100, 37, 0, &[]);
+        } else if name == "SetScreenSaver" {
+            let s = &guarded.state.screensaver;
+            assert_eq!(
+                (
+                    s.timeout_ms,
+                    s.interval_ms,
+                    s.prefer_blanking,
+                    s.allow_exposures
+                ),
+                (300_000, 900_000, false, true),
+                "trusted {name}"
+            );
+        } else if name == "ForceScreenSaver" {
+            assert_eq!(
+                guarded.state.screensaver.active,
+                crate::server::ScreenSaverActive::On,
+                "trusted {name}"
+            );
         }
     }
 }

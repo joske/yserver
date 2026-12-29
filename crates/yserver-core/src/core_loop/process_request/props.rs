@@ -1228,6 +1228,9 @@ pub(super) fn handle_change_property(
         property_mode,
         Some(access_request),
     ) {
+        if state.denied_with_status(client_id, access_request) {
+            return Ok(RequestOutcome::Handled);
+        }
         return emit_x11_error(state, client_id, sequence, error.code, error.value, 18);
     }
     // Diagnostic: log WM_CLASS (and _NET_WM_PID) so we can map
@@ -1596,6 +1599,9 @@ pub(super) fn handle_delete_property(
             Some(access_request),
         )
     {
+        if state.denied_with_status(client_id, access_request) {
+            return Ok(RequestOutcome::Handled);
+        }
         return emit_x11_error(state, client_id, sequence, error.code, error.value, 19);
     }
     delete_window_property(state, backend, req.window, req.property);

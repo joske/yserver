@@ -456,6 +456,11 @@ fn process_request_inner(
             header.opcode,
         );
     }
+    if matches!(header.opcode, 36 | 107 | 115)
+        && state.denied_with_status(client_id, access_request)
+    {
+        return Ok(RequestOutcome::Handled);
+    }
     // ChangeKeyboardControl asks MANAGE once on yserver's shared master
     // keyboard after exact sizing and once the mask is present; Xorg checks
     // each eligible keyboard in its loop (`dix/devices.c:2225`). Keeping this
