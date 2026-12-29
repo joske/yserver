@@ -188,12 +188,11 @@ outcome are updated in the same commit:
 4. **Event facts.** `PropertyNotify` descriptions carry the property atom;
    XI2 `DeviceChanged` and raw events carry their device id, and raw events their
    cause (rule 6, "Input provenance").
-5. **Subscription mask.** The `RECEIVE` checks made while registering a
-   selection in core `CreateWindow`/`ChangeWindowAttributes`, XI1
-   `SelectExtensionEvent`, XI2 `XISelectEvents` and RANDR `SelectInput` carry
-   the requested mask bits in `AccessContext`. A second hook,
-   `AccessPolicy::filter_selection(ctx, client, window, events) -> events`, default
-   identity, runs after the request's own validation (`BadValue`, `BadMatch`,
+5. **Subscription mask.** A hook,
+   `AccessPolicy::filter_selection(ctx, client, window, kind, mask) -> Option<mask>`,
+   default identity, narrows the selections of core `ChangeWindowAttributes`, XI1
+   `SelectExtensionEvent`, XI2 `XISelectEvents`, RANDR `SelectInput` and SHAPE
+   `SelectInput`; `None` refuses one. It runs after the request's own validation (`BadValue`, `BadMatch`,
    `BadDevice`, `BadClass`) and before the exclusive-selection check and storage
    (rule 4). `RECEIVE` stays where it is and allows.
 6. **Lookups on `AccessContext`.** `selection_owner(atom)`,
@@ -272,7 +271,8 @@ outcome are updated in the same commit:
     `AccessPolicy::fail_with_status(ctx, client, opcodes) -> bool`, default false,
     asked by the requests of rule 1's "Denied with a status" right after their
     length validation, before any operand or access check. True answers the failed
-    reply, or, for `GrabServer`, which has none, does nothing. The rest of the layer keeps its rule that a denial code is never turned
+    reply, or, for a request without one (`GrabServer`, `SetScreenSaver`,
+    `ForceScreenSaver`, a property write on the root), does nothing. The rest of the layer keeps its rule that a denial code is never turned
     into a status (layer spec `:321-351`).
 16. **Property check before the lookup.** `GetProperty` calls `check_property`
     after the atoms are validated and before it looks for the property
@@ -367,7 +367,8 @@ validation, and changes nothing (amendment 15): RANDR `SetScreenConfig`,
 (`AlreadyGrabbed`); plan S2 lists the rest. Core requests keep `BadAccess`, as
 Xorg answers for them.
 
-`GrabServer` succeeds without a grab. Xorg grants it, which freezes every trusted
+`SetScreenSaver` and `ForceScreenSaver` succeed without effect: Xorg grants them, and SDL 2
+exits on an error. `GrabServer` succeeds without a grab. Xorg grants it, which freezes every trusted
 client; refusing it with an error ends Tk programs, whose `focus -force` grabs the
 server outside any error handler (Tk 8.6.17, `unix/tkUnixFocus.c:73`, measured
 2026-12-29).
@@ -381,8 +382,7 @@ Denied, with the members the table must contain:
   and the provider equivalents), `CreateMode`,
   `DestroyMode`, `AddOutputMode`, `DeleteOutputMode`,
   `SetProviderOutputSource`, `SetProviderOffloadSink`, `SetMonitor`,
-  `DeleteMonitor`, `CreateLease`, `FreeLease`; core `SetScreenSaver`,
-  `ForceScreenSaver`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
+  `DeleteMonitor`, `CreateLease`, `FreeLease`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
   `SetAccessControl`; `KillClient` (all forms; `AllTemporary` frees trusted
   retained resources with no client check, `misc.rs:614`);
   `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
@@ -440,7 +440,7 @@ Xorg's manage-access check on the window.
 |---|---|
 | Its own or another untrusted client's | everything the site allows today |
 | A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the ancestors, window-manager check and XSETTINGS exceptions (rule 7) and event selections, accepted without the events it may not have (rule 4) |
-| The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
+| The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ChangeProperty` and `DeleteProperty` succeed without effect, since SDL 2 exits on an error when it copies text, except for `_QT_GET_TIMESTAMP`, which Qt writes and waits for; `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
 | The default colormap (TrueColor, `colormaps.rs:536-615`) | `USE`; `READ` of colours; `ADD` for the `Alloc*` requests; `REMOVE` for `FreeColors`; never `WRITE` or install |
 | Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only, without EDID (amendment 8). This covers a Present `target_crtc`, a `READ` as in Xorg (`present_request.c:130`) |
 | `SERVERTIME` counter | `READ` |
@@ -476,9 +476,12 @@ path, so it has its own rule:
   instead, as for inheritance (Pixels).
 - An untrusted GC or Picture keeps its tile, stipple, alpha map and clip mask for
   that client's later drawing. A trusted client cannot change one at all
-  (`SET_ATTR`: `ChangeGC`, `CopyGC`, `ChangePicture` and the like): `BadAccess`,
+  (`SET_ATTR`: `ChangeGC`, `CopyGC`, `ChangePicture` and the like, and the text
+  requests whose font items change the GC): `BadAccess`,
   an exception to the fast path like `ADD`. No application changes another
   client's GC or Picture.
+- An untrusted SYNC alarm keeps its counter, and its owner reads the value: a
+  trusted client cannot change one (`WRITE`), as with a GC.
 - A trusted cursor or colormap on an untrusted window is accepted: its contents
   cannot be read through the window.
 
@@ -488,10 +491,12 @@ maps each to one of these.
 ### 3. Root
 
 The root rights apply only to the requests the S2 root table names: reading
-its attributes and geometry, `GetProperty`/`ListProperties`, `QueryTree` and
+its attributes and geometry, naming it as the drawable of `CreateGC`, `CreatePixmap`,
+`CreateColormap` and `QueryBestSize` (every program does), configuration reads of RANDR
+and XINERAMA, XFIXES `SelectSelectionInput`, `GetProperty`/`ListProperties`, `QueryTree` and
 `TranslateCoordinates` (filtered, rule 7), `QueryPointer`, creating top-level
 windows, reparenting its own window to the root, destroying its own child of
-the root, selecting `PropertyChange` and `StructureNotify` for the root itself,
+the root, `ChangeProperty`/`DeleteProperty` (without effect but for one atom, rule 2), `XIGetSelectedEvents`, selecting `PropertyChange` and `StructureNotify` for the root itself,
 RANDR `SelectInput` for screen and output changes, and the sends of rule 5.
 Every other request on the root — among them GLX `CreateWindow` and
 `MakeCurrent`/`MakeContextCurrent`/`SwapBuffers` (`glx.rs:373-388`, `:781`),
@@ -834,8 +839,10 @@ the three below.
 - **Its own ancestors.** On a trusted window that is an ancestor of one of its
   windows (its own, not another untrusted client's), the client may use `GetGeometry`, `GetWindowAttributes` (aggregate
   masks filtered) and `QueryTree` (children filtered), and name it in
-  `TranslateCoordinates`. Java AWT and Tk walk this chain to find the frame's
-  size. It learns the frame's geometry and attributes, never its properties,
+  `TranslateCoordinates`, `QueryPointer` and `XIQueryPointer` (reply filtered as
+  below). Java AWT and Tk walk this chain to find the frame's size; GTK 3 walks it
+  down from the root to find the window under the pointer, and LibreOffice exits on
+  an error there. It learns the frame's geometry and attributes, never its properties,
   pixels or events. The right follows the tree: a reparent ends it.
 - **The window manager's check window.** On the window named by the root's
   `_NET_SUPPORTING_WM_CHECK`, provided its own `_NET_SUPPORTING_WM_CHECK` names
@@ -851,7 +858,7 @@ the three below.
   `windows.rs:3830-3832`). `XIQueryPointer`
   ignores the request's device id today, for every client
   (`xi/dispatch/focus.rs:153`), and keeps doing so; its device check does not
-  deny an untrusted caller, so a trusted window answers `BadAccess`;
+  deny an untrusted caller, so a trusted window that is not an ancestor answers `BadAccess`;
   then, when the pointer condition fails,
   the reply is filtered (amendment 8), as core `QueryPointer`'s is. Both use
   the filtered hit test.
@@ -1340,8 +1347,8 @@ per plan.
 - **Pixel prototypes.** Done 2026-12-29 (Pixels): separate storage.
 - **S2 — policy, visible extensions, objects, invisibility.** Three plans, one PR while it changes fewer than 50 files and at most 30,000 lines, otherwise divided between plans: S2a, the policy and
   request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
-  references across trust (amendments 5 and 16, rules 2 and 3); S2c, invisibility and reply
-  filters (amendments 6 to 9, rule 7). Together: Amendments 1, 2,
+  references across trust (amendment 5, rules 2 and 3); S2c, invisibility and reply
+  filters (amendments 6 to 9 and 16, rule 7). Together: Amendments 1, 2,
   5, 6, 7, 8, 9, 14, 15 and 16, without the parts named under S3, S4 and S6;
   `SecurityPolicy`, activation, pinned trust; the visible list, the
   classification table and the root table, with no `SendEvent` right yet; rules
@@ -1377,8 +1384,8 @@ per plan.
   when its own isolation tests pass.
 
 Until S6 production cannot create an untrusted client: S2 to S5b merge inert
-(except the `BadLength` order of amendment 14 and S5a, which changes Automatic
-redirects for every client),
+(except the `BadLength` order of amendment 14, the length check of RANDR
+`SetCrtcConfig`, and S5a, which changes Automatic redirects for every client),
 and their tests mark a client untrusted through a test-only admission. Each of
 them adds its rows of the isolation catalog.
 
@@ -1386,7 +1393,7 @@ them adds its rows of the isolation catalog.
 
 Points for the plans, from review:
 
-- S2: `ShapeSelectInput` selects events outside amendment 5; the PR 5 tests that
+- S2: the PR 5 tests that
   pin an absent property's answer change with amendment 16; the failed status of
   each remaining XI1 request.
 - S3: what toolkits get when they select on a concrete slave device; the active
