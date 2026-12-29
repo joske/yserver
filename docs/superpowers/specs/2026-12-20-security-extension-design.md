@@ -496,8 +496,9 @@ maps each to one of these.
 The root rights apply only to the requests the S2 root table names: reading
 its attributes and geometry, naming it as the drawable of `CreateGC`, `CreatePixmap`,
 `CreateColormap` and `QueryBestSize` (every program does), configuration reads of RANDR
-and XINERAMA, XFIXES `SelectSelectionInput`, `GetProperty`/`ListProperties`, `QueryTree` and
-`TranslateCoordinates` (filtered, rule 7), `QueryPointer`, creating top-level
+and XINERAMA, XFIXES `SelectSelectionInput`, SYNC `CreateFence`, RENDER `QueryFilters`,
+`ListInstalledColormaps`, `GetProperty`/`ListProperties`, `QueryTree` and
+`TranslateCoordinates` (filtered, rule 7), `QueryPointer`, `XIQueryPointer`, creating top-level
 windows, reparenting its own window to the root, destroying its own child of
 the root, `ChangeProperty`/`DeleteProperty` (without effect but for one atom, rule 2), `XIGetSelectedEvents`, selecting `PropertyChange` and `StructureNotify` for the root itself,
 RANDR `SelectInput` for screen and output changes, and the sends of rule 5.
@@ -1352,7 +1353,7 @@ per plan.
   request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
   references across trust (amendment 5, rules 2 and 3); S2c, invisibility and reply
   filters (amendments 6 to 9 and 16, rule 7). Together: Amendments 1, 2,
-  5, 6, 7, 8, 9, 14, 15 and 16, without the parts named under S3, S4 and S6;
+  5, 6, 7, 8, 9, 14, 15, 16 and 17, without the parts named under S3, S4 and S6;
   `SecurityPolicy`, activation, pinned trust; the visible list, the
   classification table and the root table, with no `SendEvent` right yet; rules
   1, 2, 3 and 7, with rule 6's
