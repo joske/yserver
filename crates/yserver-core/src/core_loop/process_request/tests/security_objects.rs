@@ -877,3 +877,26 @@ fn glx_backing_window() {
         assert_eq!(g.backend.calls().len() - before, 0, "bind {label}: backend");
     }
 }
+
+#[test]
+fn untrusted_redirect_does_not_stop_a_compositor() {
+    const MOVED: u32 = 0x200_0005;
+    let manual = |w: u32| words(&[w, 1]);
+    let mut f = fixture(true);
+    let child = xi_hotplug_create_window_body(MOVED, U_WIN);
+    f.dispatch(UNTRUSTED, 1, 1, 24, &child);
+    for w in [U_WIN, MOVED] {
+        f.dispatch(UNTRUSTED, 2, 144, x11composite::REDIRECT_WINDOW, &manual(w));
+    }
+    let screen = manual(ROOT_WINDOW.0);
+    f.dispatch(TRUSTED, 1, 144, x11composite::REDIRECT_SUBWINDOWS, &screen);
+    f.dispatch(UNTRUSTED, 3, 7, 0, &words(&[MOVED, ROOT_WINDOW.0, 0]));
+    assert!(f.drain(TRUSTED).is_empty() && f.drain(UNTRUSTED).is_empty());
+    for w in [T_WIN, U_WIN, MOVED] {
+        let records = f.state.composite_redirects.window_records(ResourceId(w));
+        assert!(records.iter().any(|r| r.owner == TRUSTED), "0x{w:x}");
+    }
+    f.dispatch(OTHER, 4, 144, x11composite::REDIRECT_WINDOW, &manual(O_WIN));
+    let refused = bad_access(O_WIN, 144, x11composite::REDIRECT_WINDOW, 4);
+    assert_eq!(f.drain(OTHER), refused);
+}

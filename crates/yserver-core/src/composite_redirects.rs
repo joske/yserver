@@ -16,7 +16,7 @@
 //! [`CompositeRedirects::window_mode`] before and after a change to drive
 //! the window's backing (Xorg `compCheckRedirect`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use yserver_protocol::x11::{ClientId, ResourceId};
 
@@ -33,6 +33,23 @@ pub struct CompositeRedirects {
     windows: HashMap<ResourceId, Vec<RedirectRecord>>,
     /// `csw->clients`, newest first.
     subwindows: HashMap<ResourceId, Vec<RedirectRecord>>,
+    /// Untrusted clients that asked for a redirect.
+    untrusted: HashSet<ClientId>,
+}
+
+/// Whether `list` already has a Manual redirect that refuses `record`. An
+/// untrusted client's does not refuse a trusted one, or it could keep a
+/// compositor from redirecting the screen.
+fn manual_taken(
+    untrusted: &HashSet<ClientId>,
+    list: &[RedirectRecord],
+    record: RedirectRecord,
+) -> bool {
+    record.mode == CompositeRedirectMode::Manual
+        && list.iter().any(|r| {
+            r.mode == CompositeRedirectMode::Manual
+                && (!untrusted.contains(&r.owner) || untrusted.contains(&record.owner))
+        })
 }
 
 fn update_of(records: &[RedirectRecord]) -> Option<CompositeRedirectMode> {
@@ -109,25 +126,25 @@ impl CompositeRedirects {
         self.windows.is_empty() && self.subwindows.is_empty()
     }
 
+    /// Remember that `client` is untrusted, before its first redirect.
+    pub fn mark_untrusted(&mut self, client: ClientId) {
+        self.untrusted.insert(client);
+    }
+
     /// Xorg `compRedirectWindow` (`compalloc.c:133-230`), minus the
     /// overlay and root checks the caller makes.
     ///
     /// # Errors
     ///
     /// [`ManualTaken`] for a Manual redirect on a window that already has
-    /// one, from any client.
+    /// one, from any client but an untrusted one asked by a trusted one.
     pub fn redirect_window(
         &mut self,
         window: ResourceId,
         record: RedirectRecord,
     ) -> Result<(), ManualTaken> {
         let list = self.windows.entry(window).or_default();
-        if record.mode == CompositeRedirectMode::Manual
-            && list.iter().any(|r| r.mode == CompositeRedirectMode::Manual)
-        {
-            if list.is_empty() {
-                self.windows.remove(&window);
-            }
+        if manual_taken(&self.untrusted, list, record) {
             return Err(ManualTaken);
         }
         list.insert(0, record);
@@ -161,12 +178,7 @@ impl CompositeRedirects {
         children: &[ResourceId],
         record: RedirectRecord,
     ) -> Result<(), ManualTaken> {
-        if record.mode == CompositeRedirectMode::Manual
-            && self
-                .subwindows_records(parent)
-                .iter()
-                .any(|r| r.mode == CompositeRedirectMode::Manual)
-        {
+        if manual_taken(&self.untrusted, self.subwindows_records(parent), record) {
             return Err(ManualTaken);
         }
         for (done, child) in children.iter().enumerate() {
@@ -247,6 +259,7 @@ impl CompositeRedirects {
         &mut self,
         owner: ClientId,
     ) -> Vec<(ResourceId, Option<CompositeRedirectMode>)> {
+        self.untrusted.remove(&owner);
         let mut changed = Vec::new();
         self.windows.retain(|window, list| {
             let before = update_of(list.as_slice());
@@ -334,6 +347,27 @@ mod tests {
             Err(ManualTaken)
         );
         assert_eq!(r.window_records(W), &[rec(WM, MANUAL)]);
+    }
+
+    #[test]
+    fn untrusted_manual_refuses_only_untrusted_clients() {
+        const THIRD: ClientId = ClientId(3);
+        let mut r = CompositeRedirects::default();
+        for client in [OTHER, THIRD] {
+            r.mark_untrusted(client);
+        }
+        r.redirect_window(W, rec(OTHER, MANUAL)).unwrap();
+        r.redirect_subwindows(FRAME, &[], rec(OTHER, MANUAL))
+            .unwrap();
+        assert_eq!(r.redirect_window(W, rec(THIRD, MANUAL)), Err(ManualTaken));
+        assert_eq!(r.redirect_subwindows(ROOT, &[W], rec(WM, MANUAL)), Ok(()));
+        assert_eq!(r.redirect_subwindows(FRAME, &[], rec(WM, MANUAL)), Ok(()));
+        assert_eq!(r.redirect_window(W, rec(THIRD, MANUAL)), Err(ManualTaken));
+
+        // The mark goes with the client.
+        r.forget_client(OTHER);
+        r.redirect_window(V, rec(OTHER, MANUAL)).unwrap();
+        assert_eq!(r.redirect_window(V, rec(WM, MANUAL)), Err(ManualTaken));
     }
 
     #[test]

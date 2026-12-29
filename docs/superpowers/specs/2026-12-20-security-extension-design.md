@@ -487,6 +487,10 @@ path, so it has its own rule:
   trusted client cannot change one (`WRITE`), as with a GC.
 - A trusted cursor or colormap on an untrusted window is accepted: its contents
   cannot be read through the window.
+- Composite accepts one Manual redirect per window. An untrusted client's, on its
+  own window, never makes a trusted client's fail: both stay, or that client could
+  keep a compositor from redirecting the screen. Every other pair answers
+  `BadAccess`, as in Xorg, which hides Composite from untrusted clients.
 
 Plan S2 lists every request that stores a reference to one object in another and
 maps each to one of these.
