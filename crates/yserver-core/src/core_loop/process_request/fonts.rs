@@ -86,54 +86,14 @@ pub(super) fn handle_set_font_path(
     header: RequestHeader,
     body: &[u8],
 ) -> io::Result<RequestOutcome> {
-    if body.len() < 4 {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            x11::error::BAD_LENGTH,
-            0,
-            header.opcode,
-        );
-    }
     let npaths = u16::from_le_bytes([body[0], body[1]]);
     let mut paths: Vec<String> = Vec::with_capacity(usize::from(npaths));
     let mut off = 4usize;
     for _ in 0..npaths {
-        let Some(&len) = body.get(off) else {
-            return emit_x11_error(
-                state,
-                client_id,
-                sequence,
-                x11::error::BAD_LENGTH,
-                0,
-                header.opcode,
-            );
-        };
+        let len = usize::from(body[off]);
         off += 1;
-        let end = off + usize::from(len);
-        let Some(bytes) = body.get(off..end) else {
-            return emit_x11_error(
-                state,
-                client_id,
-                sequence,
-                x11::error::BAD_LENGTH,
-                0,
-                header.opcode,
-            );
-        };
-        paths.push(String::from_utf8_lossy(bytes).into_owned());
-        off = end;
-    }
-    if body.len() - off >= 4 {
-        return emit_x11_error(
-            state,
-            client_id,
-            sequence,
-            x11::error::BAD_LENGTH,
-            0,
-            header.opcode,
-        );
+        paths.push(String::from_utf8_lossy(&body[off..off + len]).into_owned());
+        off += len;
     }
     debug!(
         "client {} #{} SetFontPath {:?}",

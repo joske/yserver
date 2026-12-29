@@ -447,3 +447,66 @@ fn remaining_server_requests_use_server_policy() {
         surplus,
     ]);
 }
+
+#[test]
+fn core_dispatch_order() {
+    use super::extensions::RecordingExtensionPolicy;
+    use crate::access::Decision;
+    use std::sync::Arc;
+    use x11::error::{BAD_ACCESS, BAD_LENGTH, BAD_REQUEST, BAD_VALUE};
+
+    let render = crate::nested::EXTENSIONS
+        .iter()
+        .find(|e| e.name == "RENDER")
+        .unwrap()
+        .major_opcode;
+    let mut bad_mask = vec![0u8; 32];
+    bad_mask[24..28].copy_from_slice(&(1u32 << 15).to_le_bytes());
+
+    let mut f = NotifyFixture::new();
+    let calls = Arc::default();
+    let mut policy = RecordingExtensionPolicy::new(Decision::Allow, Arc::clone(&calls));
+    policy.deny_core_dispatch = Some(DenyError {
+        code: BAD_VALUE,
+        value: 0x55,
+    });
+    f.state.install_access_policy(Arc::new(policy));
+
+    let rows = [
+        ("short", 1, vec![0; 24], Some(BAD_LENGTH), false),
+        ("mask", 1, bad_mask, Some(BAD_ACCESS), true),
+        (
+            "font",
+            51,
+            malformed_set_font_path_body(&mut f),
+            Some(BAD_LENGTH),
+            false,
+        ),
+        ("120", 120, Vec::new(), Some(BAD_REQUEST), false),
+        ("RENDER", render, vec![0, 11, 0, 0, 0, 0, 0, 0], None, false),
+        ("NoOp", 127, Vec::new(), Some(BAD_ACCESS), true),
+    ];
+    for (i, (name, op, body, err, called)) in rows.into_iter().enumerate() {
+        calls.lock().unwrap().clear();
+        f.dispatch(ClientId(REQUESTER), i as u16 + 1, op, 0, &body);
+        let reply = f.drain(ClientId(REQUESTER));
+        if let Some(code) = err {
+            assert_eq!(
+                (reply[0], reply[1], &reply[4..8], reply[10]),
+                (0, code, &[0; 4][..], op),
+                "{name}"
+            );
+        } else {
+            assert_eq!(reply[0], 1, "{name}");
+        }
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.hook == Hook::CoreDispatch),
+            called,
+            "{name}"
+        );
+    }
+}

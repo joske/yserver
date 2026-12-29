@@ -320,6 +320,28 @@ impl<'a> AccessContext<'a> {
 /// An ordered, synchronous access policy. Methods run inline on the core loop
 /// and must do no I/O or blocking wait.
 pub trait AccessPolicy: Send + Sync {
+    /// Whether this policy currently participates in access checks.
+    /// Inactive policies still receive lifecycle notifications.
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    /// Decide whether a core request may be dispatched.
+    fn core_dispatch(&self, _ctx: &AccessContext<'_>, _client: ClientId, _opcode: u8) -> Decision {
+        Decision::Allow
+    }
+
+    /// Whether a denial of `opcodes` should be reported as a status reply
+    /// rather than an X error.
+    fn fail_with_status(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _opcodes: RequestOpcodes,
+    ) -> bool {
+        false
+    }
+
     fn server(&self, _ctx: &AccessContext<'_>, _client: ClientId, _mode: AccessMode) -> Decision {
         Decision::Allow
     }

@@ -404,6 +404,30 @@ pub fn exact_required_length(opcode: u8, header_data: u8, body: &[u8]) -> Option
             let nlen = read_u16_le(&body[2..4]);
             Some(2 + pad_units(nlen))
         }
+        // 51 SetFontPath: nFonts (u16 at body[0..2]), strings from body[4..].
+        // A string running past the end or 4+ trailing bytes is BadLength
+        // (Xorg dix/dispatch.c:3363-3386).
+        51 => {
+            if body.len() < 4 {
+                return Some(u32::MAX);
+            }
+            let npaths = read_u16_le(&body[0..2]);
+            let mut off = 4usize;
+            for _ in 0..npaths {
+                let Some(&len) = body.get(off) else {
+                    return Some(u32::MAX);
+                };
+                off += 1 + usize::from(len);
+                if off > body.len() {
+                    return Some(u32::MAX);
+                }
+            }
+            if body.len() - off >= 4 {
+                Some(u32::MAX)
+            } else {
+                None
+            }
+        }
         // 55 CreateGC: 4 + popcount(mask u32 at body[8..12])
         55 if body.len() >= 12 => {
             let mask = read_u32_le(&body[8..12]);
@@ -569,7 +593,11 @@ pub fn validate_exact_request_length(
     // _NET_WM_ICON-style ChangeProperty gets rejected as BadLength.
     let total_bytes = (length_units as usize).saturating_mul(4);
     let big_requests = total_bytes.checked_sub(body.len()) == Some(8);
-    let adjusted = if big_requests { required + 1 } else { required };
+    let adjusted = if big_requests {
+        required.saturating_add(1)
+    } else {
+        required
+    };
     length_units == adjusted
 }
 
@@ -905,6 +933,13 @@ pub fn invalid_value(opcode: u8, header_data: u8, body: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod exact_tests {
     use super::*;
+
+    #[test]
+    fn malformed_big_request_is_refused() {
+        // One font name of 200 bytes in an 8-byte body; the wire is header, extended length, body.
+        let body = [1, 0, 0, 0, 200, 0, 0, 0];
+        assert!(!validate_exact_request_length(51, 0, 4, &body));
+    }
 
     #[test]
     fn alloc_color_is_not_modeled() {
