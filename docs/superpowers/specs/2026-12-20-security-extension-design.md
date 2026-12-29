@@ -120,7 +120,7 @@ every row of the isolation catalog fails for it, on one machine, through
   the placement the window manager uses without that parent;
   `BadAuthorizationProtocol` carries error value 0 where Xorg
   may carry a stale value; a trusted client's background or border pixmap set on
-  an untrusted window shows the default fill, and one put into an untrusted GC or
+  an untrusted window shows the default fill, and changing an untrusted GC or
   Picture fails with `BadAccess` (rule 2); a request over the
   maximum length to DRI3, MIT-SHM or VidMode from a client without descriptor
   passing or from another machine answers `BadLength` before the locality
@@ -189,7 +189,11 @@ outcome are updated in the same commit:
 5. **Subscription mask.** The `RECEIVE` checks made while registering a
    selection in core `CreateWindow`/`ChangeWindowAttributes`, XI1
    `SelectExtensionEvent`, XI2 `XISelectEvents` and RANDR `SelectInput` carry
-   the requested mask bits in `AccessContext`.
+   the requested mask bits in `AccessContext`. A second hook,
+   `AccessPolicy::filter_selection(ctx, client, window, events) -> events`, default
+   identity, runs after the request's own validation (`BadValue`, `BadMatch`,
+   `BadDevice`, `BadClass`) and before the exclusive-selection check and storage
+   (rule 4). `RECEIVE` stays where it is and allows.
 6. **Lookups on `AccessContext`.** `selection_owner(atom)`,
    `atom_by_name(&str)`, the effective keyboard focus window and the window
    under the pointer, whether a window is an ancestor of a client's window, the window
@@ -220,8 +224,9 @@ outcome are updated in the same commit:
    keeps the trust of the client that made it); the paired-device fields
    of delivered input events (rule 4); the RANDR `EDID` and `EDID_DATA` output
    properties, which carry the monitor's serial number and are answered as absent
-   (`ListOutputProperties`, `QueryOutputProperty`, `GetOutputProperty`, whose
-   `delete` then does nothing); the syncobj bit of Present
+   (`ListOutputProperties`, `QueryOutputProperty`, `GetOutputProperty`; with
+   `delete` it already answers `BadAccess`, which needs `WRITE`); the effect of
+   `SetCloseDownMode`, asked after its `BadValue` (`misc.rs:583`); the syncobj bit of Present
    `QueryCapabilities`, which offers a feature that needs the hidden DRI3.
 9. **RECORD future clients.** `AccessPolicy::gone_registrar(ctx, registrar,
    client) -> Decision`, default `Deny`, asked when a `FutureClients`
@@ -295,8 +300,8 @@ recording across the transition (amendment 9).
   `owner_gone`, for revocation.
 - The policy's first step on every check is the trusted-subject fast path,
   with three exceptions: synthetic events (amendment 3), a trusted actor's
-  `ADD` on an untrusted window, and its trusted pixmap or picture put into an
-  untrusted GC or Picture (rule 2).
+  `ADD` on an untrusted window, and its `SET_ATTR` on an untrusted GC or Picture
+  (rule 2).
 - Owner of a target: `target.owner`, else `target.creation.owner`, else the
   live owner lookup. A target that resolves to no owner after the site's own
   lookup succeeded is denied (Xorg `security.c:772-782`); a target whose XID
@@ -465,9 +470,11 @@ path, so it has its own rule:
   owned by a trusted client and set on an untrusted window
   (`ChangeWindowAttributes`) is accepted, and the window uses the default fill
   instead, as for inheritance (Pixels).
-- A trusted pixmap or picture put by a trusted client into an untrusted GC (tile,
-  stipple, clip mask) or untrusted Picture (alpha map, clip mask) would feed that
-  client's later drawing: `BadAccess`, an exception to the fast path like `ADD`.
+- An untrusted GC or Picture keeps its tile, stipple, alpha map and clip mask for
+  that client's later drawing. A trusted client cannot change one at all
+  (`SET_ATTR`: `ChangeGC`, `CopyGC`, `ChangePicture` and the like): `BadAccess`,
+  an exception to the fast path like `ADD`. No application changes another
+  client's GC or Picture.
 - A trusted cursor or colormap on an untrusted window is accepted: its contents
   cannot be read through the window.
 
@@ -500,7 +507,7 @@ them by type:
 - **Selecting on trusted windows, the root included:** accepted, as Xorg accepts
   it (`Receive` is in `SecurityResourceMask`, `security.c:81-83`). The events this
   list and rule 7 allow there are stored; the rest are dropped from the mask or
-  class list before it is stored (amendment 5), so they deliver nothing, never
+  class list before the exclusive check and storage (amendment 5), so they deliver nothing, never
   stop an event's propagation, take no exclusive class and appear in no mask a
   trusted client reads. The request's own validation errors are unchanged.
   Only core `SubstructureRedirect` and `ResizeRedirect` answer `BadAccess`, as in
@@ -696,7 +703,7 @@ of KMS and headless named in the coverage inventory; S7 tags the rest.
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
   and activation of its passive grabs, amendment 12): master devices only, granted only
   while the device's condition holds. A refused grab answers `AlreadyGrabbed`
-  in its reply, never an error; the request's own validation errors and statuses
+  in its reply, not an error, except on a slave device, which answers `BadAccess`; the request's own validation errors and statuses
   come first. Synchronous
   modes are treated as asynchronous, so an untrusted grab never freezes a
   device. `confine_to` naming a trusted window answers `BadAccess`, as Xorg.
@@ -704,8 +711,10 @@ of KMS and headless named in the coverage inventory; S7 tags the rest.
   already inside it and the keyboard condition holds too; otherwise the grab is
   granted unconfined. The same is decided when a passive button grab activates
   (`pointer_fanout.rs:1919`). Confinement never moves the pointer: if the window
-  moves, shrinks or closes away from it, confinement ends instead
-  (`windows.rs:2456`). It also ends with the grab, and as soon as the focus leaves
+  is moved, shrunk, reparented or closed away from it, confinement ends instead.
+  Where motion is clamped (`pointer_fanout.rs:875`), an untrusted confinement whose
+  window no longer holds the pointer's previous position is ended, which covers
+  every such path. It also ends with the grab, and as soon as the focus leaves
   the caller, so a window manager shortcut always frees the pointer. A grab is released, through the normal ungrab path with its events,
   whenever the server is about to consult it and its device's condition
   fails: before routing an input event of that device, before arbitrating
@@ -1201,7 +1210,7 @@ amendments.
 | Hidden extensions | each of the 10: `QueryExtension`, `ListExtensions`, one request to its major opcode, over a local socket, loopback TCP and remote TCP (DRI3, MIT-SHM `AttachFd` and `CreateSegment`, VidMode mutators); the same from a trusted client | absent; omitted; `BadRequest`(0); works |
 | XSETTINGS | `_XSETTINGS_SETTINGS` read and tracking; `MANAGER` announcement; another property of that window; reads after the manager gives up the selection | works; works; `BadAccess`; `BadAccess` |
 | Own windows | click, passive button grab and drag out of its own window through a window manager's sync grab and `ReplayPointer`; a key through a sync key grab and `ReplayKeyboard`, with the pointer over a trusted window too; a click, without motion, on its own menu opened under the pointer; destroy own window inside a trusted frame; geometry, attributes and tree of its own frame; the window manager's check window; EWMH root messages naming own window; `_NET_ACTIVE_WINDOW` between own windows; tray dock; default-colormap alloc and free | works |
-| Compatible replies | an event selection on a trusted window, then the same event for its trusted owner and parent, and an exclusive class selected there by a trusted client; RANDR `SetScreenConfig` on own window, `SetCrtcConfig`, `SetPanning`, XI1 `GrabDevice`; a grab refused by its condition; `SetCloseDownMode(RetainPermanent)` and disconnect; `confine_to` with the pointer outside, and its window then moved; slave and injected `RawMotion` during its own grab; an absent and an existing property of the check window; a trusted tile in an untrusted GC | accepted, trusted delivery unchanged; failed status, nothing changed; `AlreadyGrabbed`; resources freed; pointer never moved; not delivered; same `BadAccess`; `BadAccess` |
+| Compatible replies | an event selection on a trusted window, then the same event for its trusted owner and parent, and an exclusive class selected there by a trusted client; RANDR `SetScreenConfig` on own window, `SetCrtcConfig`, `SetPanning`, XI1 `GrabDevice`; a grab refused by its condition; `SetCloseDownMode(RetainPermanent)` and disconnect; `confine_to` with the pointer outside; an active `confine_to` whose window is then moved, shrunk or reparented away, followed by motion; slave and injected `RawMotion` during its own grab; an absent and an existing property of the check window; a trusted `ChangeGC` and `CopyGC` into an untrusted GC | accepted, trusted delivery unchanged; failed status, nothing changed; `AlreadyGrabbed`; resources freed; pointer never moved; not delivered; same `BadAccess`; `BadAccess` |
 | Selections (known) | paste from trusted into untrusted; copy from untrusted into trusted; drag and drop | works; fails; fails |
 
 ### Functionality
@@ -1314,6 +1323,15 @@ and their tests mark a client untrusted through a test-only admission. Each of
 them adds its rows of the isolation catalog.
 
 ## Open questions
+
+Points for the plans, from review:
+
+- S2: `ShapeSelectInput` selects events outside amendment 5; the PR 5 tests that
+  pin an absent property's answer change with amendment 16; the failed status of
+  each remaining XI1 request.
+- S3: what toolkits get when they select on a concrete slave device; the active
+  pointer grab does not record its button today.
+- S4: how a grab is granted without its `confine_to`.
 
 - Separate storage or censored reads; answered by the prototypes.
 - What Tk needs from `GrabServer`; measured in S2.
