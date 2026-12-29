@@ -270,7 +270,8 @@ defines ten checks: server, extension access, extension dispatch, core
 dispatch, resource, device, client, property, send, and receive. A policy says
 with `is_active` whether it takes part in them now, and with
 `fail_with_status` whether a refused request that has a failed status answers
-that status instead of an error. It also receives the lifecycle
+that status instead of an error. With `filter_selection` it may keep only part of
+the events a client selects on a window. It also receives the lifecycle
 notifications `client_connected`, `connection_gone`, `owner_gone`, and
 `generation_ended`. Checks use the `AccessMode` bits; policies run in list
 order, and the first denial wins.

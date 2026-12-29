@@ -371,6 +371,15 @@ before any operand or access check: `GrabServer`; `SetScreenSaver` and
 `SetCrtcConfig` and `SetPanning`; and the eight XI1 requests that answer a grab
 or mapping status. `ChangeProperty` and `DeleteProperty` ask it when their
 property check is denied.
+A policy that wants to keep part of an event selection says so through
+`filter_selection(ctx, client, window, kind, mask) -> Option<mask>`, default
+the mask unchanged. Core `ChangeWindowAttributes`, XI1
+`SelectExtensionEvent`, XI2 `XISelectEvents`, RANDR `SelectInput` and SHAPE
+`SelectInput` ask it after the request's own validation and its `RECEIVE` check,
+and before the exclusive-selection check and storage. Active policies narrow the
+mask in turn. A bit that is dropped is not stored and raises no conflict; `None` answers
+`BadAccess` with the window, and for `ChangeWindowAttributes` the attributes
+before the event mask stay applied, as in Xorg.
 A check authorizes either a whole request or one entry of a list, and the plan
 records which for each site. Rewriting is out of scope, but because sites own
 their denial, adding a filter or censor beside a check later does not change
