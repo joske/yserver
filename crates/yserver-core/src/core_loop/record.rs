@@ -27,8 +27,8 @@ use crate::{
         client_io::{self, WriteOutcome},
         fanout::selected_copy_allowed,
         process_request::{
-            RequestOutcome, emit_x11_error_with_minor, validate_arbitrary_resource_if_present,
-            write_to_client,
+            RequestOutcome, emit_x11_error_with_minor, new_xid_is_legal,
+            validate_arbitrary_resource_if_present, write_to_client,
         },
     },
     nested::{RECORD_FIRST_ERROR, RECORD_MAJOR_OPCODE},
@@ -730,12 +730,7 @@ pub(crate) fn handle_record_request(
                 return error(state, err);
             }
             let recorder = if minor == x11rec::CREATE_CONTEXT {
-                let base = client_base(state, client_id).unwrap_or(0);
-                let mask = state
-                    .clients
-                    .get(&client_id.0)
-                    .map_or(0, |c| c.resource_id_mask);
-                if (head.context & !mask) != base || state.xid_occupied(head.context) {
+                if !new_xid_is_legal(state, client_id, head.context) {
                     return error(state, (x11::error::BAD_ID_CHOICE, head.context));
                 }
                 None

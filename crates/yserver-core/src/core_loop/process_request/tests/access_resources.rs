@@ -261,7 +261,7 @@ fn create_owner_rows(
     request!(
         145,
         yserver_protocol::x11::present::SELECT_INPUT,
-        &words(&[present_selection.0, ROOT_WINDOW.0, 0]),
+        &words(&[present_selection.0, ROOT_WINDOW.0, 1]),
     );
     rows.push((
         ResourceKind::PresentEventSelection,

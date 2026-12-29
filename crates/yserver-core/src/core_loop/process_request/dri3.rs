@@ -3,7 +3,7 @@ use crate::{
     backend::Backend,
     core_loop::process_request::{
         RequestOutcome, check_creation, check_resource, emit_x11_error_with_minor,
-        send_reply_with_fd, write_to_client, xid_out_of_client_range,
+        new_xid_is_legal, send_reply_with_fd, write_to_client,
     },
     fd::OwnedFd,
     server::ServerState,
@@ -133,6 +133,17 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.pixmap) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.pixmap,
+                    u16::from(header.data),
+                    DRI3_MAJOR_OPCODE,
+                );
+            }
             let drawable_id = ResourceId(req.drawable);
             let drawable_kind = super::core_resource_kind_for_access(state, drawable_id)
                 .filter(|kind| matches!(kind, ResourceKind::Window | ResourceKind::Pixmap));
@@ -250,6 +261,17 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.pixmap) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.pixmap,
+                    u16::from(header.data),
+                    DRI3_MAJOR_OPCODE,
+                );
+            }
             let window_id = ResourceId(req.window);
             let has_window = super::core_resource_kind_for_access(state, window_id)
                 == Some(ResourceKind::Window);
@@ -530,8 +552,7 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
-            if xid_out_of_client_range(state, client_id, req.fence) || state.xid_occupied(req.fence)
-            {
+            if !new_xid_is_legal(state, client_id, req.fence) {
                 return emit_x11_error_with_minor(
                     state,
                     client_id,
@@ -715,9 +736,7 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
-            if xid_out_of_client_range(state, client_id, req.syncobj)
-                || state.xid_occupied(req.syncobj)
-            {
+            if !new_xid_is_legal(state, client_id, req.syncobj) {
                 return emit_x11_error_with_minor(
                     state,
                     client_id,

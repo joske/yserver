@@ -50,6 +50,7 @@ mod fonts;
 mod gc_pixmap;
 mod glx;
 mod input_control;
+mod new_resource_ids;
 mod present_pixmap;
 mod present_supersede;
 mod props;
@@ -209,6 +210,14 @@ fn install_client_with_transport(
 fn install_client(state: &mut ServerState, id: u32) -> UnixStream {
     let (writer, peer) = UnixStream::pair().unwrap();
     install_client_with_transport(state, id, crate::transport::Transport::Unix(writer));
+    peer
+}
+
+fn tight_client(state: &mut ServerState, id: u32, base: u32) -> UnixStream {
+    let peer = install_client(state, id);
+    let client = state.clients.get_mut(&id).expect("client registered");
+    client.resource_id_base = base;
+    client.resource_id_mask = 0x000f_ffff;
     peer
 }
 

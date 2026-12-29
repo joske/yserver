@@ -1052,8 +1052,9 @@ policy lands.
 ### SECURITY is its own series
 
 This spec first planned SECURITY as PR 6, in one step. It is now a separate
-series with its own spec, because its scope grew: the goal is to apply it to
-every extension yserver can cover. Xorg shows an untrusted client only XC-MISC
+series with its own spec (`2026-12-20-security-extension-design.md`), because
+its scope grew: it decides extension by extension what an untrusted client may
+use, showing the ones ordinary applications need and hiding the rest. Xorg shows an untrusted client only XC-MISC
 and BIG-REQUESTS (`Xext/security.c:66-71`), and toolkits and browsers degrade
 without the rest. Opening an extension to untrusted clients means isolating
 every path through it, which does not fit in one PR.

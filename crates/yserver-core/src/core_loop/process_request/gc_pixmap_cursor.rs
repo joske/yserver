@@ -3,7 +3,8 @@ use crate::{
     backend::{Backend, OriginContext},
     core_loop::process_request::{
         FREE_CURSOR_OPCODE, FREE_GC_OPCODE, FREE_PIXMAP_OPCODE, RequestOutcome, emit_x11_error,
-        supported_pixmap_depth, validate_gc_only, write_to_client, xid_out_of_client_range,
+        new_xid_is_legal, supported_pixmap_depth, validate_gc_only, write_to_client,
+        xid_out_of_client_range,
     },
     server::ServerState,
 };
@@ -141,9 +142,7 @@ pub(super) fn handle_create_cursor(
 ) -> io::Result<RequestOutcome> {
     if body.len() >= 28 {
         let cursor_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-        if state.resources.xid_in_use(cursor_id)
-            || xid_out_of_client_range(state, client_id, cursor_id.0)
-        {
+        if !new_xid_is_legal(state, client_id, cursor_id.0) {
             return emit_x11_error(
                 state,
                 client_id,
@@ -233,17 +232,7 @@ pub(super) fn handle_create_glyph_cursor(
         && let Some(cursor) = x11::create_glyph_cursor_id(body)
     {
         let new_id = cursor.0;
-        let validation_failed = {
-            let handle = state.clients.get(&client_id.0).expect("client registered");
-            let owned = crate::server::IdAllocator::validate_owned(
-                new_id,
-                handle.resource_id_base,
-                handle.resource_id_mask,
-            );
-            let in_use = state.xid_occupied(cursor.0);
-            !owned || in_use
-        };
-        if validation_failed {
+        if !new_xid_is_legal(state, client_id, new_id) {
             return emit_x11_error(
                 state,
                 client_id,
@@ -345,17 +334,7 @@ pub(super) fn handle_create_gc(
 ) -> io::Result<RequestOutcome> {
     if let Some(request) = x11::create_gc_request(body) {
         let new_id = request.gc.0;
-        let validation_failed = {
-            let handle = state.clients.get(&client_id.0).expect("client registered");
-            let owned = crate::server::IdAllocator::validate_owned(
-                new_id,
-                handle.resource_id_base,
-                handle.resource_id_mask,
-            );
-            let in_use = state.xid_occupied(request.gc.0);
-            !owned || in_use
-        };
-        if validation_failed {
+        if !new_xid_is_legal(state, client_id, new_id) {
             return emit_x11_error(
                 state,
                 client_id,
@@ -759,24 +738,16 @@ pub(super) fn handle_create_pixmap(
         request.drawable.0,
     );
     let new_id = request.pixmap.0;
-    let (owned, in_use, drawable_exists) = {
-        let handle = state.clients.get(&client_id.0).expect("client registered");
-        let owned = crate::server::IdAllocator::validate_owned(
-            new_id,
-            handle.resource_id_base,
-            handle.resource_id_mask,
-        );
-        let in_use = state.xid_occupied(request.pixmap.0);
-        let drawable_exists = state.resources.window(request.drawable).is_some()
-            || state.resources.pixmap(request.drawable).is_some();
-        (owned, in_use, drawable_exists)
-    };
-    if !owned || in_use {
+    if !new_xid_is_legal(state, client_id, new_id) {
         log::warn!(
             "client {} CreatePixmap BadIDChoice pid=0x{:x} ({})",
             client_id.0,
             new_id,
-            if !owned { "out-of-range" } else { "in-use" },
+            if xid_out_of_client_range(state, client_id, new_id) {
+                "out-of-range"
+            } else {
+                "in-use"
+            },
         );
         return emit_x11_error(
             state,
@@ -787,6 +758,8 @@ pub(super) fn handle_create_pixmap(
             53,
         );
     }
+    let drawable_exists = state.resources.window(request.drawable).is_some()
+        || state.resources.pixmap(request.drawable).is_some();
     if !drawable_exists {
         return emit_x11_error(
             state,

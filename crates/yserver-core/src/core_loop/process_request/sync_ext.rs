@@ -3,8 +3,8 @@ use crate::{
     backend::Backend,
     core_loop::process_request::{
         RequestOutcome, check_creation, check_resource, emit_x11_error_with_minor,
-        validate_arbitrary_client_if_present, validate_arbitrary_resource_if_present,
-        validate_resource_if_present, write_to_client,
+        new_xid_is_legal, validate_arbitrary_client_if_present,
+        validate_arbitrary_resource_if_present, validate_resource_if_present, write_to_client,
     },
     server::ServerState,
 };
@@ -189,6 +189,16 @@ pub(super) fn handle_sync_request(
         }
         x11sync::CREATE_COUNTER => {
             if let Some((counter, value)) = x11sync::parse_counter_value(body) {
+                if !new_xid_is_legal(state, client_id, counter) {
+                    return sync_error(
+                        state,
+                        client_id,
+                        sequence,
+                        header,
+                        x11::error::BAD_ID_CHOICE,
+                        counter,
+                    );
+                }
                 check_creation!(
                     state,
                     client_id,
@@ -424,6 +434,16 @@ pub(super) fn handle_sync_request(
                     0,
                 );
             };
+            if !new_xid_is_legal(state, client_id, alarm) {
+                return sync_error(
+                    state,
+                    client_id,
+                    sequence,
+                    header,
+                    x11::error::BAD_ID_CHOICE,
+                    alarm,
+                );
+            }
             if body.len() != x11sync::alarm_request_len(mask) {
                 return sync_error(
                     state,
@@ -673,6 +693,16 @@ pub(super) fn handle_sync_request(
                         ResourceId(req.drawable),
                         kind,
                         AccessMode::GET_ATTR
+                    );
+                }
+                if !new_xid_is_legal(state, client_id, req.fence) {
+                    return sync_error(
+                        state,
+                        client_id,
+                        sequence,
+                        header,
+                        x11::error::BAD_ID_CHOICE,
+                        req.fence,
                     );
                 }
                 check_creation!(

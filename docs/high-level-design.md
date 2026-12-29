@@ -303,9 +303,10 @@ handler or event producer without access sites is a review question.
 The access-control layer is complete: its series ends with the client checks,
 and every site above is in place. It provides the checks, not a policy, and no
 policy is installed in production yet. The first one is the SECURITY extension,
-which has its own design and its own series of PRs. That series aims to apply
-SECURITY to every extension yserver can cover, where Xorg shows an untrusted
-client only XC-MISC and BIG-REQUESTS. Until it lands, a client can read
+which has its own [design](superpowers/specs/2026-12-20-security-extension-design.md)
+and its own series of PRs. It decides extension by extension what an untrusted
+client may use: it shows the ones ordinary applications need, with rules, and
+hides the rest, where Xorg shows only XC-MISC and BIG-REQUESTS. Until it lands, a client can read
 other clients' windows and observe global input. Selection notifications go
 through the receive check.
 Clipboard isolation is a non-goal of the layer: until selections have their

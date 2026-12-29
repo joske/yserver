@@ -6,7 +6,7 @@ use crate::{
         fanout::fanout_event_to_clients,
         process_request::{
             RequestOutcome, check_creation, drawing::zpixmap_row_stride, emit_x11_error_with_minor,
-            send_reply_with_fd, supported_pixmap_depth, validate_drawable_and_gc,
+            new_xid_is_legal, send_reply_with_fd, supported_pixmap_depth, validate_drawable_and_gc,
             validate_resource_access, validate_resource_if_present, write_to_client,
             zpixmap_expected_len,
         },
@@ -173,6 +173,17 @@ pub(super) fn handle_mit_shm_request(
                     MIT_SHM_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.shmseg) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.shmseg,
+                    u16::from(minor),
+                    MIT_SHM_MAJOR_OPCODE,
+                );
+            }
             check_creation!(
                 state,
                 client_id,
@@ -182,7 +193,16 @@ pub(super) fn handle_mit_shm_request(
                 ResourceKind::ShmSegment,
                 None
             );
-            match crate::server::MitShmSegment::from_shmid(client_id, req.shmid, req.read_only) {
+            let cred = state
+                .clients
+                .get(&client_id.0)
+                .and_then(|client| client.peer.cred);
+            match crate::server::MitShmSegment::from_shmid(
+                client_id,
+                req.shmid,
+                req.read_only,
+                cred,
+            ) {
                 Ok(segment) => {
                     state.mit_shm_segments.insert(req.shmseg, segment);
                     debug!(
@@ -190,13 +210,19 @@ pub(super) fn handle_mit_shm_request(
                         client_id.0, sequence.0, req.shmseg, req.shmid
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    let (code, value) = match err {
+                        crate::server::ShmAttachError::Access => (x11::error::BAD_ACCESS, 0),
+                        crate::server::ShmAttachError::ZeroSize => {
+                            (x11::error::BAD_VALUE, req.shmseg)
+                        }
+                    };
                     return emit_x11_error_with_minor(
                         state,
                         client_id,
                         sequence,
-                        x11::error::BAD_VALUE,
-                        req.shmseg,
+                        code,
+                        value,
                         u16::from(minor),
                         MIT_SHM_MAJOR_OPCODE,
                     );
@@ -215,6 +241,17 @@ pub(super) fn handle_mit_shm_request(
                     MIT_SHM_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.shmseg) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.shmseg,
+                    u16::from(minor),
+                    MIT_SHM_MAJOR_OPCODE,
+                );
+            }
             let Some(fd) = attached_fd else {
                 return emit_x11_error_with_minor(
                     state,
@@ -377,19 +414,7 @@ fn handle_mit_shm_create_pixmap(
         "client {} #{} MIT-SHM::CreatePixmap pid=0x{:x} drawable=0x{:x} {}x{} d{}",
         client_id.0, sequence.0, req.pid, req.drawable, req.width, req.height, req.depth,
     );
-    let validation_failed = {
-        let handle = state.clients.get(&client_id.0).expect("client registered");
-        let owned = crate::server::IdAllocator::validate_owned(
-            req.pid,
-            handle.resource_id_base,
-            handle.resource_id_mask,
-        );
-        let in_use = state.xid_occupied(req.pid);
-        !owned || in_use
-    };
-    let drawable_exists = state.resources.window(ResourceId(req.drawable)).is_some()
-        || state.resources.pixmap(ResourceId(req.drawable)).is_some();
-    if validation_failed {
+    if !new_xid_is_legal(state, client_id, req.pid) {
         return emit_x11_error_with_minor(
             state,
             client_id,
@@ -400,6 +425,8 @@ fn handle_mit_shm_create_pixmap(
             MIT_SHM_MAJOR_OPCODE,
         );
     }
+    let drawable_exists = state.resources.window(ResourceId(req.drawable)).is_some()
+        || state.resources.pixmap(ResourceId(req.drawable)).is_some();
     if !drawable_exists {
         return emit_x11_error_with_minor(
             state,
@@ -920,6 +947,17 @@ fn handle_mit_shm_create_segment(
 ) -> io::Result<RequestOutcome> {
     const MIT_SHM_MAJOR_OPCODE: u8 = 130;
     use yserver_protocol::x11::mit_shm as shm;
+    if !new_xid_is_legal(state, client_id, req.shmseg) {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_ID_CHOICE,
+            req.shmseg,
+            u16::from(shm::CREATE_SEGMENT),
+            MIT_SHM_MAJOR_OPCODE,
+        );
+    }
     if req.size == 0 {
         return emit_x11_error_with_minor(
             state,

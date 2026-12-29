@@ -1,6 +1,51 @@
 //! MIT-SHM segment mappings, owned by `ServerState::shm_segments`.
 
+#[cfg(any(unix, test))]
+use crate::peer::PeerCred;
 use yserver_protocol::x11::ClientId;
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug)]
+struct ShmPerm {
+    uid: u32,
+    gid: u32,
+    cuid: u32,
+    cgid: u32,
+    mode: u32,
+}
+
+/// Whether a client with `cred` may attach a SysV segment whose `shm_perm`
+/// is `perm`: Xorg's `shm_access` (`Xext/shm.c:310-370`), using the Unix
+/// peer's effective uid and primary gid only. No fall-through from owner
+/// to group or from group to others.
+#[cfg(any(unix, test))]
+fn shm_access_allowed(perm: &ShmPerm, cred: Option<PeerCred>, read_only: bool) -> bool {
+    let shift = if let Some(cred) = cred {
+        if cred.uid == 0 {
+            return true;
+        }
+        if perm.uid == cred.uid || perm.cuid == cred.uid {
+            6
+        } else if perm.gid == cred.gid || perm.cgid == cred.gid {
+            3
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let needed = if read_only { 0o4 } else { 0o6 } << shift;
+    (perm.mode & needed) == needed
+}
+
+/// Why `MitShmSegment::from_shmid` refused a SysV segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShmAttachError {
+    /// `shmat`, `shmctl(IPC_STAT)`, or the peer permission check failed.
+    Access,
+    /// The segment exists and is permitted, but has zero length.
+    ZeroSize,
+}
 
 /// `<sys/shm.h>`'s `SHM_RDONLY`, which the libc crate omits for OpenBSD.
 #[cfg(target_os = "openbsd")]
@@ -88,34 +133,48 @@ impl MitShmSegment {
     }
 
     /// Attach a SysV shared-memory segment created by the client via
-    /// `shmget(2)`. Returns an error when the kernel rejects `shmat` (most
-    /// commonly because the client and server live in different IPC
-    /// namespaces).
-    pub fn from_shmid(owner: ClientId, shmid: u32, read_only: bool) -> std::io::Result<Self> {
+    /// `shmget(2)`. Checks the segment's permissions against `cred` after
+    /// attaching (Xorg `ProcShmAttach`, `Xext/shm.c:398-425`), detaching on
+    /// refusal so no ID swap can race the check.
+    pub fn from_shmid(
+        owner: ClientId,
+        shmid: u32,
+        read_only: bool,
+        cred: Option<PeerCred>,
+    ) -> Result<Self, ShmAttachError> {
         let flags = if read_only { SHM_RDONLY } else { 0 };
         // SAFETY: shmat is fine to call with arbitrary user-provided shmid;
         // it returns (void*)-1 on failure.
         let addr = unsafe { libc::shmat(shmid as libc::c_int, std::ptr::null(), flags) };
         if addr == (-1_isize as *mut libc::c_void) {
-            return Err(std::io::Error::last_os_error());
+            return Err(ShmAttachError::Access);
         }
-        // Query the segment size via shmctl(IPC_STAT).
+        // Query the segment permissions and size via shmctl(IPC_STAT).
         let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::shmctl(shmid as libc::c_int, libc::IPC_STAT, &raw mut info) };
         if rc < 0 {
-            let err = std::io::Error::last_os_error();
             unsafe { libc::shmdt(addr) };
-            return Err(err);
+            return Err(ShmAttachError::Access);
+        }
+        // `mode` is `u16` on Linux glibc/FreeBSD/macOS and `u32` on musl/OpenBSD.
+        #[allow(clippy::useless_conversion)]
+        let perm = ShmPerm {
+            uid: info.shm_perm.uid,
+            gid: info.shm_perm.gid,
+            cuid: info.shm_perm.cuid,
+            cgid: info.shm_perm.cgid,
+            mode: u32::from(info.shm_perm.mode),
+        };
+        if !shm_access_allowed(&perm, cred, read_only) {
+            unsafe { libc::shmdt(addr) };
+            return Err(ShmAttachError::Access);
         }
         // `size_t`, except `int` on OpenBSD.
         #[allow(clippy::useless_conversion)]
         let size = usize::try_from(info.shm_segsz).unwrap_or(0);
         if size == 0 {
             unsafe { libc::shmdt(addr) };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "MIT-SHM Attach: zero-length segment",
-            ));
+            return Err(ShmAttachError::ZeroSize);
         }
         Ok(Self {
             owner,
@@ -164,6 +223,49 @@ impl Drop for MitShmSegment {
                     libc::shmdt(self.addr);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_access_matches_xorg() {
+        let cred = |uid, gid| {
+            Some(PeerCred {
+                uid,
+                gid,
+                pid: None,
+            })
+        };
+        let perm = |uid, gid, cuid, cgid, mode| ShmPerm {
+            uid,
+            gid,
+            cuid,
+            cgid,
+            mode,
+        };
+        let rows = [
+            (perm(10, 20, 30, 40, 0o000), cred(0, 0), false, true),
+            (perm(10, 20, 30, 40, 0o600), cred(10, 99), false, true),
+            (perm(10, 20, 30, 40, 0o400), cred(30, 99), false, false),
+            (perm(10, 20, 30, 40, 0o400), cred(30, 99), true, true),
+            (perm(10, 20, 30, 40, 0o066), cred(10, 99), false, false),
+            (perm(10, 20, 30, 40, 0o060), cred(99, 20), false, true),
+            (perm(10, 20, 30, 40, 0o046), cred(99, 40), false, false),
+            (perm(10, 20, 30, 40, 0o004), cred(99, 99), true, true),
+            (perm(10, 20, 30, 40, 0o004), cred(99, 99), false, false),
+            (perm(10, 20, 30, 40, 0o660), None, true, false),
+            (perm(10, 20, 30, 40, 0o666), None, false, true),
+        ];
+        for (p, c, ro, expected) in rows {
+            assert_eq!(
+                shm_access_allowed(&p, c, ro),
+                expected,
+                "{p:?} {c:?} ro={ro}"
+            );
         }
     }
 }
