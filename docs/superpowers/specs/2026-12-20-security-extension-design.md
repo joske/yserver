@@ -1348,7 +1348,7 @@ per plan.
 - **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
   permissions, one commit each. Independent of the policy.
 - **Pixel prototypes.** Done 2026-12-29 (Pixels): separate storage.
-- **S2 — policy, visible extensions, objects, invisibility.** Three plans, one PR while it changes fewer than 50 files and at most 30,000 lines, otherwise divided between plans: S2a, the policy and
+- **S2 — policy, visible extensions, objects, invisibility.** Three plans in two PRs, S2a with S2b and then S2c: S2a, the policy and
   request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
   references across trust (amendment 5, rules 2 and 3); S2c, invisibility and reply
   filters (amendments 6 to 9 and 16, rule 7). Together: Amendments 1, 2,
