@@ -610,6 +610,7 @@ fn untrusted_requests_follow_the_table() {
         let actual = guarded.drain(trusted);
         assert_eq!(actual, expected, "trusted {name}");
         if name == "GrabServer" {
+            assert_eq!(guarded.state.server_grab_owner, Some(trusted), "{name}");
             plain.dispatch(trusted, seq + 100, 37, 0, &[]);
             guarded.dispatch(trusted, seq + 100, 37, 0, &[]);
         }
