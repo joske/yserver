@@ -145,6 +145,8 @@ mod tests {
         policy.client_connected(&ctx, trusted, &p, &generated(Trust::Trusted));
         assert!(!policy.is_active());
         assert!(!policy.is_untrusted(trusted));
+        policy.owner_gone(trusted);
+        assert!(!policy.is_active());
 
         policy.client_connected(&ctx, u1, &p, &generated(Trust::Untrusted));
         assert!(policy.is_active());
@@ -161,6 +163,7 @@ mod tests {
         policy.client_connected(&ctx, u1, &p, &generated(Trust::Untrusted));
         policy.client_connected(&ctx, u2, &p, &generated(Trust::Untrusted));
         policy.owner_gone(u1);
+        policy.owner_gone(trusted);
         assert!(policy.is_active());
         assert!(!policy.is_untrusted(u1));
         assert!(policy.is_untrusted(u2));
