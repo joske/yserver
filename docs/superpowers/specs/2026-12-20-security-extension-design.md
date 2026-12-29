@@ -520,7 +520,8 @@ them by type:
   one exception: a master pointer's `RawMotion` of Physical cause (rule 6)
   reaches a client that selected it on the root, while that
   client holds an explicit pointer grab whose condition holds. The grab already
-  gives it that motion. Slave copies and any other cause stay denied. SDL 2's
+  gives it that motion. The selection itself is always accepted and stored,
+  since SDL 2 selects before it grabs; the grab is checked at each delivery. Slave copies and any other cause stay denied. SDL 2's
   relative mouse mode needs it.
 - **Slave keyboards:** key events of a slave device, XI2 and XI1, are denied. A
   slave has its own focus, `PointerRoot` by default (`server.rs:614`), so its
@@ -603,10 +604,17 @@ window manager and the macOS shell:
     variants of `_NET_WM_MOVERESIZE` are dropped for the same reason: the window
     manager would take the keyboard with nothing left to authorize it. Its
     pointer variants and `_NET_MOVERESIZE_WINDOW` are delivered while the
-    caller's implicit grab on that window is active, checked at send;
-    `_NET_WM_MOVERESIZE` must also name that grab's button in `data.l[3]`, since
-    another value can start a keyboard move, and its cancel (direction 11) is
-    always delivered. That grab
+    caller's implicit grab on that window is active and was started by a
+    Physical press (rule 6), checked at send. `_NET_WM_MOVERESIZE` must also name
+    that press's button in `data.l[3]`, since another value can start a keyboard
+    move, and only one is delivered per press.
+    Its cancel (direction 11) is not harmless: marco and muffin end whatever drag
+    is in progress, whichever window sent it. GTK 3 sends it when the button's release
+    reaches the application, because the window manager had not taken the pointer
+    yet. So it is delivered only then: for the window and press of the
+    request already delivered, after that button's release went to the caller,
+    once, and only while no button or key has been pressed since, so no other
+    drag can have started. That grab
     may be gone when the window manager acts, and the server cannot recheck; the
     accepted result is that the caller's own window follows the pointer until the
     window manager ends the move, with the input going to the window manager.
@@ -715,7 +723,8 @@ of KMS and headless named in the coverage inventory; S7 tags the rest.
   Where motion is clamped (`pointer_fanout.rs:875`), an untrusted confinement whose
   window no longer holds the pointer's previous position is ended, which covers
   every such path. It also ends with the grab, and as soon as the focus leaves
-  the caller, so a window manager shortcut always frees the pointer. A grab is released, through the normal ungrab path with its events,
+  the caller. A window manager shortcut is not enough to free the user, since the
+  caller may also hold the keyboard; see "Escape" below. A grab is released, through the normal ungrab path with its events,
   whenever the server is about to consult it and its device's condition
   fails: before routing an input event of that device, before arbitrating
   another client's grab request (`grabs.rs:1742`), and before a focus change
@@ -730,6 +739,16 @@ of KMS and headless named in the coverage inventory; S7 tags the rest.
   `ChangeActivePointerGrab` checks the device (amendment 7). For untrusted
   callers only, `XIGrabDevice` requires a viewable grab window, as the core
   grab does.
+- **Escape.** Ctrl+Alt+F1 to F11 always frees the user. On KMS the input thread
+  already takes these keys before any grab or client sees them
+  (`input/hotkey.rs`), whether or not the server may switch VT. They now also
+  end every active grab and confinement held by an untrusted client; trusted
+  grabs are not touched. The key of the current VT does only that. An untrusted
+  client whose grab ended this way gets `AlreadyGrabbed` for active grabs, its
+  passive grabs do not activate and it cannot confine, until the user
+  makes a Physical button press in one of its windows; otherwise it could grab
+  again at once. S7 gives each other platform its own escape before it offers
+  SECURITY.
 - **Implicit pointer grab** (master, XI2 slave and XI1 device implicit grabs
   alike) from a button press in its own window: the
   initiating button's motion and release keep going to it, as for any client
@@ -1210,6 +1229,7 @@ amendments.
 | Hidden extensions | each of the 10: `QueryExtension`, `ListExtensions`, one request to its major opcode, over a local socket, loopback TCP and remote TCP (DRI3, MIT-SHM `AttachFd` and `CreateSegment`, VidMode mutators); the same from a trusted client | absent; omitted; `BadRequest`(0); works |
 | XSETTINGS | `_XSETTINGS_SETTINGS` read and tracking; `MANAGER` announcement; another property of that window; reads after the manager gives up the selection | works; works; `BadAccess`; `BadAccess` |
 | Own windows | click, passive button grab and drag out of its own window through a window manager's sync grab and `ReplayPointer`; a key through a sync key grab and `ReplayKeyboard`, with the pointer over a trusted window too; a click, without motion, on its own menu opened under the pointer; destroy own window inside a trusted frame; geometry, attributes and tree of its own frame; the window manager's check window; EWMH root messages naming own window; `_NET_ACTIVE_WINDOW` between own windows; tray dock; default-colormap alloc and free | works |
+| Input details | `RawMotion` selected before the grab, then grabbed; a pointer and keyboard grab with confinement, then Ctrl+Alt+F of the current VT, an immediate new grab, and one after a click in the window; the same with a trusted grab; `_NET_WM_MOVERESIZE` twice in one press, and with a press injected by XTEST; its cancel during another window's drag, without a request, twice, and after the release reached the caller | delivered only during the grab; freed, refused, granted; trusted grab kept; one delivered, none; only the last delivered, once |
 | Compatible replies | an event selection on a trusted window, then the same event for its trusted owner and parent, and an exclusive class selected there by a trusted client; RANDR `SetScreenConfig` on own window, `SetCrtcConfig`, `SetPanning`, XI1 `GrabDevice`; a grab refused by its condition; `SetCloseDownMode(RetainPermanent)` and disconnect; `confine_to` with the pointer outside; an active `confine_to` whose window is then moved, shrunk or reparented away, followed by motion; slave and injected `RawMotion` during its own grab; an absent and an existing property of the check window; a trusted `ChangeGC` and `CopyGC` into an untrusted GC | accepted, trusted delivery unchanged; failed status, nothing changed; `AlreadyGrabbed`; resources freed; pointer never moved; not delivered; same `BadAccess`; `BadAccess` |
 | Selections (known) | paste from trusted into untrusted; copy from untrusted into trusted; drag and drop | works; fails; fails |
 
@@ -1330,7 +1350,8 @@ Points for the plans, from review:
   pin an absent property's answer change with amendment 16; the failed status of
   each remaining XI1 request.
 - S3: what toolkits get when they select on a concrete slave device; the active
-  pointer grab does not record its button today.
+  pointer grab does not record its button today, nor whether the press was
+  Physical, which S3 needs before S4 tags the input.
 - S4: how a grab is granted without its `confine_to`.
 
 - Separate storage or censored reads; answered by the prototypes.
