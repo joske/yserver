@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, `yserver-core`, `yserver-protocol`.
 
-**Spec:** `docs/superpowers/specs/2026-12-20-security-extension-design.md`: amendments 1, 2, 14 and 15, "Activation", "Trust", and rule 1. S2 is three plans in one PR: S2a (this one), S2b (objects, root, references across trust), S2c (invisibility and reply filters).
+**Spec:** `docs/superpowers/specs/2026-12-20-security-extension-design.md`: amendments 1, 2, 14 and 15, "Activation", "Trust", and rule 1. S2 is three plans, in one PR if it stays under 50 files: S2a (this one), S2b (objects, root, references across trust), S2c (invisibility and reply filters).
 
 **Approved** by the user on 2026-12-29, with `GrabServer` succeeding without a grab and `SetCrtcConfig`'s length check for every client.
 
