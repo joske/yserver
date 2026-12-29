@@ -4,6 +4,9 @@ Status: draft. SECURITY is its own series, after the access control layer
 (`2026-10-30-access-control-layer-design.md`), which PR 5 plan 3b (#422)
 closes. One spec for the series, one plan and one PR per part (see Plans).
 Revised 2026-12-27: untrusted clients see 14 extensions, not all of them.
+Revised 2026-12-29 after the maintainer's review of #426: Xorg's reply wherever
+it costs no isolation, the pixel mechanism decided by prototypes, KMS and
+headless first, `host_x11` out.
 
 ## Why
 
@@ -30,8 +33,14 @@ every row of the isolation catalog fails for it, on one machine, through
 - **14 extensions visible, 10 hidden** (2026-12-27, replacing "all visible").
   An untrusted client sees the extensions an ordinary application needs over
   `ssh -X`; the others do not exist for it. The list and the reason for each
-  are in rule 1. Every path of a visible extension, the nested `host_x11`
-  backend included, is isolated rather than refused.
+  are in rule 1. Every path of a visible extension is isolated rather than
+  refused.
+- **Xorg's reply by default** (2026-12-29). Wherever it does not weaken
+  isolation, an untrusted client gets the reply Xorg gives, or, for an extension
+  Xorg hides, a failure the request already defines. An unexpected error ends
+  many clients.
+- **KMS and headless first** (2026-12-29). The other platforms do not offer
+  SECURITY until their own isolation tests pass (plan S7).
 - **Two trust levels, as Xorg.** Untrusted clients are restricted only on
   trusted objects; untrusted clients see each other, whichever cookie admitted
   them (`SecurityDoCheck`, `Xext/security.c:121-135`). Per-cookie isolation
@@ -50,17 +59,19 @@ every row of the isolation catalog fails for it, on one machine, through
   not closed.
 - **Grabs follow focus.** An untrusted active keyboard grab holds only while
   the keyboard would deliver to one of its windows anyway; an active pointer
-  grab only while the pointer is in one of its windows. `confine_to` and
-  synchronous modes are ignored for untrusted grabs (the grab is granted,
-  unconfined and asynchronous).
+  grab only while the pointer is in one of its windows. Synchronous modes are
+  ignored (the grab is asynchronous). `confine_to` is honoured only inside the
+  client's own window and while it has the focus (2026-12-29, replacing
+  "ignored"; rule 6).
 - **No trusted window inside an untrusted window.** A trusted client cannot
   create or reparent a window into an untrusted window (`BadAccess`). Window
   trees therefore only ever have untrusted windows below trusted ones, never
   the reverse.
-- **Every untrusted window has its own storage.** Its pixels are kept apart
-  from every other window's, so nothing an untrusted client reads, copies or
-  exports can contain trusted pixels, and trusted coverage never shapes what
-  it reads.
+- **Untrusted readers never obtain trusted pixels.** Nothing an untrusted client
+  reads, copies or exports contains them. Whether that is done with separate
+  storage or by censoring reads is decided by two prototypes before S5 is
+  planned (2026-12-29, replacing "every untrusted window has its own storage").
+- **Untrusted clients always close down as `DestroyAll`** (2026-12-29).
 - **Pixels are protected for untrusted readers only.** Trusted clients read
   their own objects unchanged.
 - **Two existing bugs are fixed here:** new-resource XID validation in every
@@ -82,7 +93,8 @@ every row of the isolation catalog fails for it, on one machine, through
   state, take focus from a trusted client, or modify or kill trusted clients.
   Exceptions: selections (Non-goals) and the XSETTINGS settings.
 - Trusted clients observe no byte change in what they do among themselves.
-  Differences appear only where a trusted client meets an untrusted one, all
+  Differences appear only where a trusted client meets an untrusted one, except
+  the last two, which hold whoever is connected; all
   listed here: SECURITY in `ListExtensions`; an untrusted window's unpainted
   background and inherited border are the default fill (as Xorg's `forcedBG`,
   `security.c:749-751`); an untrusted window is clipped and exposed as a
@@ -107,10 +119,13 @@ every row of the isolation catalog fails for it, on one machine, through
   on an untrusted dialog whose `WM_TRANSIENT_FOR` names a trusted window sees
   the placement the window manager uses without that parent;
   `BadAuthorizationProtocol` carries error value 0 where Xorg
-  may carry a stale value; and, whoever is connected, a request over the
+  may carry a stale value; a trusted client's background or border pixmap set on
+  an untrusted window shows the default fill (rule 2); a request over the
   maximum length to DRI3, MIT-SHM or VidMode from a client without descriptor
   passing or from another machine answers `BadLength` before the locality
-  error, as Xorg (amendment 14).
+  error, as Xorg (amendment 14); and, if S5a is built, a window that a client
+  redirected Automatic inside a redirected ancestor appears in that ancestor's
+  storage, as in Xorg, where today it is black.
 
 ## Non-goals
 
@@ -133,6 +148,8 @@ every row of the isolation catalog fails for it, on one machine, through
 - A switch to disable SECURITY: always present, no `YSERVER_*` variable, no
   CLI flag.
 - Prompting, portals, a session broker.
+- The nested `host_x11` backend. Nothing launches it (`nested::run` has no
+  caller), so it gets no rules and no tests.
 
 ## Reference model and provenance
 
@@ -196,7 +213,9 @@ outcome are updated in the same commit:
    included, the setup root's `current_input_masks`, XI1
    `GetSelectedExtensionEvents`' all-clients list, where a retained mask
    keeps the trust of the client that made it); the paired-device fields
-   of delivered input events (rule 4); the syncobj bit of Present
+   of delivered input events (rule 4); the RANDR `EDID` and `EDID_DATA` output
+   properties, which carry the monitor's serial number and are answered as absent
+   (`ListOutputProperties`, `QueryOutputProperty`, `GetOutputProperty`); the syncobj bit of Present
    `QueryCapabilities`, which offers a feature that needs the hidden DRI3.
 9. **RECORD future clients.** `AccessPolicy::gone_registrar(ctx, registrar,
    client) -> Decision`, default `Deny`, asked when a `FutureClients`
@@ -239,11 +258,11 @@ outcome are updated in the same commit:
 ## Activation
 
 `SecurityPolicy` is installed at startup and active only while at least one
-untrusted client is connected or retained (amendment 1). While inactive no
+untrusted client is connected (amendment 1). While inactive no
 check calls it, so trusted-only sessions keep today's bytes and costs. It
 becomes active at the first untrusted client's registration in the core,
-before any of its requests, and inactive when the last untrusted client and
-its retained resources are gone. A trusted RECORD future-clients session keeps
+before any of its requests, and inactive when the last untrusted client is gone,
+which leaves no resources behind (rule 1, `SetCloseDownMode`). A trusted RECORD future-clients session keeps
 recording across the transition (amendment 9).
 
 ## Trust
@@ -254,8 +273,9 @@ recording across the transition (amendment 9).
   `SERVER_OWNER` and server-owned objects are trusted.
 - Trust and the credential id are pinned at admission and carried with the
   client (`Admission::Cookie { source: CredentialSource::Generated { trust,
-  .. }, .. }` or an equivalent immutable field), and kept for a retained
-  client until `owner_gone`, for lookups and for revocation.
+  .. }, .. }` or an equivalent immutable field). A client admitted by a generated
+  *trusted* credential may still be retained; its credential id is kept until
+  `owner_gone`, for revocation.
 - The policy's first step on every check is the trusted-subject fast path,
   with two exceptions: synthetic events (amendment 3) and a trusted actor's
   `ADD` on an untrusted window (rule 2).
@@ -309,11 +329,18 @@ classified in one table in plan S2:
 |---|---|---|
 | **Own** | acts on objects the request names or on the caller; rules 2–7 decide at the sites, including operand- and focus-dependent cases | site checks |
 | **Static read** | reads configuration that is the same for every client and does not move with user activity (visuals, keymaps, extension versions, RANDR resources and modes, font lists, atoms, device lists and hierarchy, `SYNC` `SERVERTIME`) | allowed |
-| **Denied** | anything else | `core_dispatch` (`BadAccess`, 0) or `extension_dispatch` (`BadRequest`, 0) |
+| **Denied** | anything else | `core_dispatch` (`BadAccess`, 0) or `extension_dispatch` (`BadRequest`, 0); for the requests listed under "Denied with a status", their failed reply |
 
 Default-deny: an unclassified request, unassigned minors included (XKB minor
 2), is Denied. A request whose outcome depends on an operand or on focus is
 Own, never Denied.
+
+**Denied with a status.** A Denied request of RANDR or XI1 whose reply has a
+status field answers that reply with the failed status, after its normal length
+and operand validation, and changes nothing: RANDR `SetScreenConfig`,
+`SetCrtcConfig` and `SetPanning` (`RRSetConfigFailed`), XI1 `GrabDevice`
+(`AlreadyGrabbed`); plan S2 lists the rest. Core requests keep `BadAccess`, as
+Xorg answers for them.
 
 Denied, with the members the table must contain:
 
@@ -331,7 +358,9 @@ Denied, with the members the table must contain:
   `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
   `ReleaseOverlayWindow`; Present `PixmapSynced` (it needs a DRI3 syncobj);
   `GrabServer` (Xorg allows it; it freezes every
-  trusted client).
+  trusted client). S2 measures Tk, which uses it for `send`, before fixing the
+  answer: an error, or `Success` without a grab. Current Tk issues it inside an
+  X error handler (`unix/tkUnixSend.c`, `RegOpen`), so an error may do.
 - **Device state:** `ChangeKeyboardMapping`, `SetPointerMapping`,
   `SetModifierMapping`, `ChangeKeyboardControl`, `ChangePointerControl`; XKB
   `LatchLockState`, `SetControls`, `SetMap`, `SetCompatMap`,
@@ -341,7 +370,7 @@ Denied, with the members the table must contain:
   `ChangeKeyboardDevice`, `ChangePointerDevice`, `ChangeFeedbackControl`,
   `ChangeDeviceKeyMapping`, `SetDeviceModifierMapping`,
   `SetDeviceButtonMapping`, `GrabDevice`, `GrabDeviceKey`,
-  `GrabDeviceButton`, `AllowDeviceEvents`, device property changes; XI2
+  `GrabDeviceButton`, device property changes; XI2
   `XIChangeHierarchy`; XFIXES `ChangeCursor`, `ChangeCursorByName` (global
   cursors), `CreatePointerBarrier`, `DeletePointerBarrier`; XI2
   `XIBarrierReleasePointer`.
@@ -349,12 +378,12 @@ Denied, with the members the table must contain:
   `SelectCursorInput`, `HideCursor`, `ShowCursor`.
 
 Own, with their conditions (rule 6 defines the keyboard and pointer
-conditions): XKB `GetState`, `GetIndicatorState`, `GetNamedIndicator`,
+conditions): `SetCloseDownMode` is accepted and ignored, the client stays
+`DestroyAll`; XKB `GetState`, `GetIndicatorState`, `GetNamedIndicator`,
 `GetDeviceInfo` (live LED state) under the keyboard condition, else the
 layer's `BadAccess`; `XISetClientPointer` only for the caller itself; XKB
 `PerClientFlags` and `SelectEvents` act on the caller's own per-client state
-in the core and are never forwarded to a shared host connection
-(`xkb.rs:143-149`, `:250-262`); RANDR `GetScreenResources` is answered as
+in the core; RANDR `GetScreenResources` is answered as
 `GetScreenResourcesCurrent` (no hardware reprobe, `randr_ext/screen.rs:135`);
 XI1 `QueryDeviceState` under the condition of the device's classes (keyboard
 classes the keyboard condition, pointer classes the pointer condition), else
@@ -383,10 +412,10 @@ Xorg's manage-access check on the window.
 | Object | Untrusted client may |
 |---|---|
 | Its own or another untrusted client's | everything the site allows today |
-| A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the XSETTINGS settings (rule 7) |
+| A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the ancestors, window-manager check and XSETTINGS exceptions (rule 7) and accepted but inert event selections (rule 4) |
 | The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
 | The default colormap (TrueColor, `colormaps.rs:536-615`) | `USE`; `READ` of colours; `ADD` for the `Alloc*` requests; `REMOVE` for `FreeColors`; never `WRITE` or install |
-| Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only |
+| Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only, without EDID (amendment 8). This covers a Present `target_crtc`, a `READ` as in Xorg (`present_request.c:130`) |
 | `SERVERTIME` counter | `READ` |
 | `IDLETIME*` counters, the Composite overlay window, any other non-root server-owned window or pixmap | nothing |
 | A trusted window manager's frame around its own window | as any trusted window, plus `REMOVE` for `DestroyWindow` of its own child |
@@ -406,6 +435,23 @@ operations on an untrusted window's subtree — unmap, resize and gravity,
 `DestroySubwindows`, `IncludeInferiors` drawing, damage, structural events,
 redirection, disconnect — reach only untrusted windows.
 
+**References across trust.** An untrusted client cannot name a trusted resource
+in any request: every operand is checked, a GLX `share_list` included
+(`glx.rs:571`, `:1454`). The other direction is not stopped by the trusted fast
+path, so it has its own rule:
+
+- A trusted client that draws into an untrusted window gives it those pixels;
+  that is its decision.
+- A background or border pixmap keeps feeding the window after the request. One
+  owned by a trusted client and set on an untrusted window
+  (`ChangeWindowAttributes`) is accepted, and the window uses the default fill
+  instead, as for inheritance (Pixels).
+- A trusted cursor or colormap on an untrusted window is accepted: its contents
+  cannot be read through the window.
+
+Plan S2 lists every request that stores a reference to one object in another and
+maps each to one of these.
+
 ### 3. Root
 
 The root rights apply only to the requests the S2 root table names: reading
@@ -418,11 +464,9 @@ Every other request on the root — among them GLX `CreateWindow` and
 `MakeCurrent`/`MakeContextCurrent`/`SwapBuffers` (`glx.rs:373-388`, `:781`),
 Present `Pixmap`, `NotifyMSC`, `SelectInput` and pixmap notifies
 (`present_ext.rs:1809`, `:1986`), Composite redirects and `NameWindowPixmap`,
-XI1 `GetSelectedExtensionEvents` and `SelectExtensionEvent`, XI2 selections,
-passive grabs (`grabs.rs:1404`, `:2074`) — is denied. Selecting
-`SubstructureRedirect`, `ResizeRedirect`, `ButtonPress` or
-`SubstructureNotify` on the root is denied at registration using the mask
-(amendment 5).
+XI1 `GetSelectedExtensionEvents`,
+passive grabs (`grabs.rs:1404`, `:2074`) — is denied, except that event
+selections follow rule 4.
 
 ### 4. Events delivered to an untrusted client
 
@@ -431,10 +475,22 @@ objects or is input routed to it, and never carries trusted data.
 `Device(_)` and `Global` subjects are denied except where this list allows
 them by type:
 
+- **Selecting on trusted windows, the root included:** accepted, as Xorg accepts
+  it (`Receive` is in `SecurityResourceMask`, `security.c:81-83`), and inert. The
+  client reads its own mask back, but the selection is never consulted beyond
+  what this list and rule 7 allow: it delivers nothing, does not stop an event's
+  propagation, and takes no exclusive class. Only `SubstructureRedirect`,
+  `ResizeRedirect` and `ButtonPress`, core or XI, are refused with `BadAccess`
+  at registration, from the mask (amendment 5). SDL 2 and GTK 3 select XI2
+  events on the root when they start, and an error there can end them.
 - **Input:** core, XI1 and XI2 device events only through natural routing to
   its own windows or its own grab while the grab holds (rule 6). Raw events
   (XI2 `RawKeyPress` … `RawTouchEnd`) are denied by type whatever the subject,
-  including the master raw-key grab leg's fallback (`key_fanout.rs:1481`).
+  including the master raw-key grab leg's fallback (`key_fanout.rs:1481`), with
+  one exception: a master pointer's `RawMotion` of Physical cause (rule 6)
+  reaches a client that selected it, on the root or by its grab, while that
+  client holds an explicit pointer grab whose condition holds. The grab already
+  gives it that motion. SDL 2's relative mouse mode needs it.
 - **Slave keyboards:** key events of a slave device, XI2 and XI1, are denied. A
   slave has its own focus, `PointerRoot` by default (`server.rs:614`), so its
   copy of a key typed into a trusted window goes to whatever is under the
@@ -480,9 +536,9 @@ them by type:
   background paint, damage and `GraphicsExpose`/`NoExpose` reply derive from
   that clip, never from another window's outline (`windows.rs:98`, `:3246`,
   `drawing.rs:1374`, `:1442`). Listed in Goals, since a trusted listener on
-  that window sees the same. `host_x11` computes exposures for untrusted
-  windows from the core's clip, not the host's rectangles
-  (`fanout.rs:656-710`).
+  that window sees the same. This rule belongs to separate storage; if the
+  prototypes choose censoring (Pixels), exposures stay as they are today and
+  become an accepted side channel.
 - **Synthetic events:** rule 5.
 
 ### 5. Sending
@@ -512,11 +568,16 @@ window manager and the macOS shell:
     act on the message. An external window manager cannot recheck it when it
     later calls `SetInputFocus` (trusted), so with an external window manager
     an untrusted `_NET_ACTIVE_WINDOW` is dropped; applications still get focus
-    when the user clicks them. For the same reason, with an external window
-    manager the pointer variants of `_NET_WM_MOVERESIZE` and
-    `_NET_MOVERESIZE_WINDOW` are delivered only while the caller's implicit
-    grab on that window is active, and the keyboard variants only under the
-    keyboard condition, checked at send.
+    when the user clicks them. With an external window manager the keyboard
+    variants of `_NET_WM_MOVERESIZE` are dropped for the same reason: the window
+    manager would take the keyboard with nothing left to authorize it. Its
+    pointer variants and `_NET_MOVERESIZE_WINDOW` are delivered while the
+    caller's implicit grab on that window is active, checked at send. That grab
+    may be gone when the window manager acts, and the server cannot recheck; the
+    accepted result is that the caller's own window follows the pointer until the
+    window manager ends the move, with the input going to the window manager.
+    Dropping them too would leave windows that draw their own title bar (GTK,
+    browsers) impossible to drag.
   - `UnmapNotify` whose event field is the root and whose window field is one
     of the caller's windows (ICCCM withdraw).
 - To the tray manager, core `SendEvent` only: `ClientMessage`, format 32, type
@@ -526,9 +587,11 @@ window manager and the macOS shell:
   is the only allowed send to a trusted window.
 - Everything else: dropped (no delivery, `Success`).
 
-Xorg's three-type exception never matches core `SendEvent` because the
-synthetic bit is set first (`dix/events.c:5580`, layer spec `:303`); this rule
-is yserver's.
+The sends to the root are deliberately more permissive than Xorg, which drops
+every untrusted `SendEvent` to it: the synthetic bit is set before the check
+(`dix/events.c:5571-5587`, layer spec `:303`), so its three-type exception never
+matches. Without them an untrusted application could not ask the window manager
+for anything.
 
 ### 6. Grabs and focus
 
@@ -537,7 +600,9 @@ The conditions, evaluated on the routing the server would do with no grab:
 window under the pointer) is one of the caller's windows; **pointer** — the
 window under the pointer is one of its windows. Both fail while a trusted
 client holds an active grab on that device, since its input then goes to the
-trusted grab (this also stops a warp from moving a trusted drag).
+trusted grab (this also stops a warp from moving a trusted drag). The keyboard
+condition is always judged on the core focus, whatever device a request names: a
+slave keyboard's own focus, `PointerRoot` by default, never satisfies it.
 
 **Entering an untrusted window takes a real pointer motion or click.** A window change
 under a still pointer (an untrusted window mapped, raised, moved, resized or
@@ -562,14 +627,13 @@ crossing events.
 **Input provenance.** Every pointer and keyboard sample entering the core
 carries its cause, set where the backend decodes it:
 - *Physical* — a device or native motion, key or button event the user made
-  (libinput; host `MotionNotify`, key and button events; native mouse-move,
-  key and button messages; rootless `PointerMotionLocal`, `PointerRelative`).
+  (libinput; native mouse-move, key and button messages; rootless `PointerMotionLocal`, `PointerRelative`).
 - *Boundary* — a native or host enter, leave, refresh, capture or
   activation-time position, a compositor enter, a tree change (rootless
-  `PointerEnter`/`PointerLeave`, host crossings, AppKit and Win32 entry and
+  `PointerEnter`/`PointerLeave`, AppKit and Win32 entry and
   capture positions, Wayland pointer enter and leave).
 - *Warp* — a client warp, with the client.
-- *Injected* — XTEST, XIT, host events with `send_event` set.
+- *Injected* — XTEST, XIT.
 - *Replayed* — queue playback and `AllowEvents` replay keep the original
   sample's cause.
 
@@ -600,13 +664,19 @@ when the focus follows the pointer and pointer input is queued too.
 
 Only a Physical motion or button press completes a held entry. A Boundary or Warp sample never
 moves keyboard delivery into an untrusted window. Plan S4 tags each decoder
-named in the coverage inventory.
+of KMS and headless named in the coverage inventory; S7 tags the rest.
 
 - **Active grabs** (core `GrabKeyboard`, `GrabPointer`, XI2 `XIGrabDevice`,
   and activation of its passive grabs, amendment 12): master devices only, granted only
-  while the device's condition holds. `confine_to` is ignored; synchronous
+  while the device's condition holds. A refused grab answers `AlreadyGrabbed`
+  in its reply, never an error; the request's own validation errors and statuses
+  come first. Synchronous
   modes are treated as asynchronous, so an untrusted grab never freezes a
-  device. A grab is released, through the normal ungrab path with its events,
+  device. `confine_to` confines the pointer only if it names one of the caller's
+  windows, the pointer is already inside it (so it never warps), and the keyboard
+  condition holds too; otherwise the grab is granted unconfined. Confinement ends
+  with the grab, and as soon as the focus leaves the caller, so a window manager
+  shortcut always frees the pointer. A grab is released, through the normal ungrab path with its events,
   whenever the server is about to consult it and its device's condition
   fails: before routing an input event of that device, before arbitrating
   another client's grab request (`grabs.rs:1742`), and before a focus change
@@ -628,7 +698,8 @@ named in the coverage inventory.
   whatever other buttons are down (`pointer_fanout.rs:3294`). Presses and
   releases of other buttons are routed as if no grab existed, and their state
   is cleared from the drag's motion and release events.
-- **Activation by yserver's window managers:** the rootless (`rootless/seat.rs`,
+- **Activation by yserver's window managers** (plan S7, with those platforms):
+  the rootless (`rootless/seat.rs`,
   `topology.rs:417`) and macOS (`shell.rs:441`) window managers give focus to
   an untrusted window only on user interaction with it (a click or a
   platform activation the user caused) or under the keyboard condition, never
@@ -640,7 +711,7 @@ named in the coverage inventory.
   without activating the window unless the user is interacting with it. On
   Windows that covers every state path: maximized on map (`shell.rs:600`),
   entering and leaving fullscreen (`:752`, `:766`) and maximize and restore
-  (`:847`); `ShowWindow` has no maximize that does not activate, so plan S4
+  (`:847`); `ShowWindow` has no maximize that does not activate, so plan S7
   sets the placement with `SWP_NOACTIVATE` or an equivalent.
   Native focus the platform or compositor gives on its own is honoured, as a
   trusted window manager's `SetInputFocus` is. They execute an untrusted client's window-management requests
@@ -668,15 +739,16 @@ named in the coverage inventory.
   `:545`).
 - **Passive grabs:** only on its own windows, on master devices; XI2
   `XIAllDevices` (0) and slave devices denied (layer spec `:856-860`).
-- **Slave devices:** `GET_ATTR`, `GET_FOCUS` and listing only.
+- **Slave devices:** `GET_ATTR`, `GET_FOCUS` and listing; live state (XI1
+  `QueryDeviceState`, XKB `GetState`) only under the conditions above, that is,
+  the core focus.
 - **Warp** (core `WarpPointer`, `XIWarpPointer`): only under the pointer
   condition, and the final position after clamping must be in one of its
   windows (amendment 7); else the layer's denial. An untrusted warp is not
   user activity: it does not reset idle time, wake DPMS or the screen saver
   (`pointer_fanout.rs:1116`), or trigger a native pointer lock
   (`rootless/lock.rs:105`). An untrusted warp stays local on every backend:
-  it is not forwarded to the `host_x11` host (`focus_pointer.rs:776`) nor
-  applied as a native warp on Windows or macOS (`surface/platform.rs:1130`,
+  it is not applied as a native warp on Windows or macOS (`surface/platform.rs:1130`,
   `macos/rootless/shell.rs:691`), so no outside pointer, idle state or echo
   motion changes.
   Motion and crossing events the warp generates
@@ -696,8 +768,21 @@ named in the coverage inventory.
 
 An untrusted client may learn a trusted window's XID — the window manager
 publishes them in root properties and its frame is the parent of the client's
-window. Learning the number is accepted; every operation on it is denied.
+window. Learning the number is accepted; every operation on it is denied, except
+the three below.
 
+- **Its own ancestors.** On a trusted window that is an ancestor of one of its
+  windows, the client may use `GetGeometry`, `GetWindowAttributes` (aggregate
+  masks filtered) and `QueryTree` (children filtered), and name it in
+  `TranslateCoordinates`. Java AWT and Tk walk this chain to find the frame's
+  size. It learns the frame's geometry and attributes, never its properties,
+  pixels or events. The right follows the tree: a reparent ends it.
+- **The window manager's check window.** On the window named by the root's
+  `_NET_SUPPORTING_WM_CHECK`, provided its own `_NET_SUPPORTING_WM_CHECK` names
+  itself, the client may `GetProperty` of that property and `_NET_WM_NAME`,
+  decided by atom before the property lookup. yserver's own window manager
+  included (`rootless/wm.rs:107`). SDL 2 reads it when it starts and tolerates
+  only `BadWindow`.
 - **QueryTree:** children owned by trusted clients are left out (amendment 7).
   The parent field is unchanged.
 - **TranslateCoordinates and pointer queries:** the hit test skips windows the
@@ -713,9 +798,6 @@ window. Learning the number is accepted; every operation on it is denied.
 - **Conditional restacking:** `TopIf`, `BottomIf` and `Opposite` in an
   untrusted `ConfigureWindow` or `CirculateWindow` test overlap only against
   windows the client may see (`window.rs:621`, `windows.rs:2162`).
-  `host_x11` forwards the core's resolved stacking (a plain sibling restack,
-  or nothing for a no-op), never the conditional mode, so the host and the
-  core hit-test the same stack (`windows.rs:2128`, `host_x11/request.rs:984`).
 - **Focus replies:** `GetInputFocus`, XI1 `GetDeviceFocus` and `XIGetFocus`
   are allowed; the focus field is filtered (amendment 8): a window the client
   may not see is reported as `PointerRoot`, core and XI1 `revert_to` as
@@ -766,11 +848,6 @@ coarse state; none carries trusted content:
 - Held input state: a key or button still held from a trusted window appears
   in `QueryKeymap` or the button mask once the condition holds; XI2 scroll
   valuators carry their accumulated value.
-- Overlay input: an untrusted window that shows nothing over a trusted one
-  (`InputOnly`, or fully transparent with an ARGB visual) receives the clicks
-  and, with `PointerRoot` focus, the keys the user meant for what they see.
-  The server cannot tell what the user sees; Xorg does not prevent it either.
-  Closing it needs the compositor or window manager.
 - Focus given by a trusted window manager: a trusted `SetInputFocus` to an
   untrusted window (for example a window manager that focuses every newly
   mapped window) is the trusted client's decision and is honoured, as in
@@ -780,8 +857,7 @@ coarse state; none carries trusted content:
   switch, visible in `GetPointerMapping` and device class replies.
 - Auto-repeat of a key the user still holds after focus moves to an
   untrusted window (the user is holding it while that window has focus).
-- Outside the client model, documented: the `host_x11` host server and its
-  synthetic events, the build-gated XIT test input, the operator's recording
+- Outside the client model, documented: the build-gated XIT test input, the operator's recording
   sink, and window titles and icons shown natively (an untrusted client can
   name its window like another application).
 - Selection ownership and its changes, displacing a trusted owner, and the
@@ -789,9 +865,49 @@ coarse state; none carries trusted content:
 - Timing: when the client receives focus, crossing and exposure events, and
   the server's response time.
 
+## Limit of input isolation: deceptive overlays
+
+This is not a side channel but real input reaching an untrusted client. An
+untrusted window that shows nothing over a trusted one (`InputOnly`, or fully
+transparent with an ARGB visual) receives the clicks and, with `PointerRoot`
+focus, the keys the user meant for what they see. The server cannot tell what the
+user sees, and Xorg does not prevent it either. **Protection against it depends
+on a trusted window manager or compositor** that controls the placement of
+untrusted windows, and an override-redirect window escapes even that. The HLD and
+the man page say so.
+
 ## Pixels
 
-Protections apply only when the reader is untrusted.
+Protections apply only when the reader is untrusted. The requirement is fixed;
+the mechanism is not:
+
+- An untrusted client's reads (`GetImage`, `CopyArea`, `CopyPlane`, RENDER, cursor
+  and GLX sources, Present copies) never return a trusted pixel, whatever the
+  window tree, the compositor or an allocation failure do.
+- What a trusted compositor and the screen show stays right.
+
+**What leaks today.** On KMS every window has its own storage until an ancestor is
+redirected (`portable/windows.rs:1714`, `paint_target.rs:517`). Then it paints
+into the ancestor's, next to that ancestor's other descendants, and reads resolve
+there (`draw.rs:2580`). Separately, a window without a background is seeded from
+its parent (`portable/windows.rs:2048`).
+
+**Two prototypes, before S5 is planned**, on KMS and headless, thrown away after:
+
+| | A. Separate storage | B. Censored reads |
+|---|---|---|
+| How | the untrusted window keeps its own storage under a redirected ancestor, and is copied into the ancestor's | it keeps painting into the ancestor's storage; its reads are limited to its own visible region, from the core's clip list (`clip_list.rs`), the rest returning the default fill, as Xorg's `XaceCensorImage` does for `GetImage` |
+| Needs | the ancestor copy (S5a), storage lifetime, exposure rule | a clip on every read path, RENDER transforms and repeat included |
+| Risk | the copy's correctness and cost for a compositor | a read path missed; trusted coverage shapes what the client reads |
+
+Both need "No inheritance across trust" below. Measured for each: every row of the
+catalog's pixel vector, xterm, GTK, Firefox and SDL under a compositing window
+manager, production lines, and frame cost while a client redraws. B is preferred
+if it closes every read path, since it needs no copy; it would also leave S5a out
+of this series. The result comes back to this spec for review before the S5 plan.
+
+The rest of this section is the design of A, plus the parts common to both ("No
+inheritance", "The root", "No export").
 
 - **Own storage.** Every untrusted window whose parent is trusted (a
   top-level window, or a window in a trusted frame) gets its own storage from
@@ -817,6 +933,21 @@ Protections apply only when the reader is untrusted.
   is then shown only through that ancestor: the scene walk, which still visits
   the children of a Manual-redirected window (`scene/walk.rs:961`), must not draw
   it a second time.
+- **The ancestor's storage when the child changes.** The child clips its ancestors
+  as an Automatic-redirected window does, so what it uncovers is the ordinary
+  exposure of the windows below it, in the ancestor's storage:
+
+  | Child | Ancestor's storage |
+  |---|---|
+  | moves | the vacated area is exposed: background painted, `Expose` sent; the child is copied whole at its new place |
+  | unmaps, is destroyed, or is reparented out | its whole area is exposed; a copy still pending is discarded, before the child's storage is released |
+  | resizes or changes its shape | the area lost is exposed; the area gained is copied |
+  | is covered or uncovered by a sibling | covered: not copied there; uncovered: that area is copied |
+  | ancestor resized, or its storage reallocated | the child is copied whole |
+
+  Every row damages the ancestor over the changed area, after the pixels are
+  there. No pixel of the child survives outside its present clip. S5a's tests are
+  this table.
 - **Its lifetime** follows the window, not Composite: a viewable untrusted window
   with a trusted parent has storage, whoever redirects it. A compositor's redirect
   takes over the presentation of that storage, and its unredirect or disconnect
@@ -847,12 +978,11 @@ Protections apply only when the reader is untrusted.
   `portable/redirect.rs:874`, `:884`, `:982`, `:1166`), stale backend
   backgrounds after `ReparentWindow` (`windows.rs:854`) or paint inhibition
   (`windows.rs:265-275`) use the default fill instead.
-- **Consequence.** An untrusted client's readable storage — its windows'
+- **Consequence.** With A, an untrusted client's readable storage — its windows'
   storage, its pixmaps, `NameWindowPixmap` of a window it redirected, and
-  its Present and GLX buffers — holds only untrusted pixels, and trusted coverage never shapes
-  what it reads. `IncludeInferiors` reads and draws from its windows reach
-  only untrusted windows (rule 2). No read path needs censoring; each read
-  path is still tested.
+  its Present and GLX buffers — holds only untrusted pixels, and trusted coverage
+  never shapes what it reads. `IncludeInferiors` reads and draws from its windows
+  reach only untrusted windows (rule 2).
 - **RENDER sources.** Sources from its windows — repeat, transforms,
   trapezoids, triangles, glyphs, cursors — sample only that window's own
   storage (`portable/render_ops.rs:956`, `:1555-1960`), and shared caches are
@@ -863,16 +993,13 @@ Protections apply only when the reader is untrusted.
   server as a shared handle for an untrusted client. The read paths are core
   `GetImage`, `CopyArea`, `CopyPlane`, RENDER sources, cursor sources, GLX
   reads and Present copies, on windows, pixmaps and `NameWindowPixmap` names.
-- **`host_x11`** applies the same model on the host connection: each untrusted
-  window's host counterpart has its own host storage (host Composite redirect
-  or an equivalent), an explicit default background, and every read, copy,
-  RENDER source, cursor source (`host_x11/request.rs:1327`) and
-  `NameWindowPixmap` (`host_x11/mod.rs:538-558`) for an untrusted client
-  resolves to that storage. Plan S5b measures the host paths first.
+- **Other platforms.** Wayland, macOS and Windows use the same renderer
+  (`XBackend<P>`) with another presentation, so the mechanism is shared, but each
+  presents windows natively and none is covered until its own tests pass (S7).
 
-One test per read path on both backends: an untrusted client
-cannot obtain a trusted client's pixels, and what it reads of its own window
-does not change when a trusted window covers it.
+One test per read path: an untrusted client cannot obtain a trusted client's
+pixels; with A, also, what it reads of its own window does not change when a
+trusted window covers it.
 
 ## Existing bugs fixed here (plan S1)
 
@@ -958,8 +1085,13 @@ Follows `security.c:173-675`, `os/auth.c:283-301`, `os/mitauth.c:139-161`:
   no longer valid (revoked, expired, discarded) is refused outright, before
   host-access fallback. Generated cookies match before file cookies and carry
   their generation, so a stale match cannot meet a newer generation's
-  credential (`auth.rs:617-631`). The documented recipe writes the generated
-  cookie to a separate file (`xauth -f FILE generate ...`).
+  credential (`auth.rs:617-631`).
+- **A generated cookie must not be in the server's `-auth` file.** That memory ends
+  with the process: if `xauth generate` wrote into the file the server reads, a
+  restarted server would admit the cookie as an ordinary, trusted one. The
+  documentation states a separate file as a requirement (`xauth -f FILE generate
+  ...`), with the reason. The history is not written to disk. `ssh -X` already
+  uses a file of its own.
 - **Transports:** generated cookies authorize where file cookies do; the XDMCP
   TCP session-only rule is unchanged. A cookie that is not a remembered
   generated value may still reach host access for an allowed Unix peer; the
@@ -984,7 +1116,7 @@ Follows `security.c:173-675`, `os/auth.c:283-301`, `os/mitauth.c:139-161`:
     on its own side, independently of the server's credential, which stays
     while clients are connected.
   - Locally: `xauth -f FILE generate :N . untrusted`, then
-    `XAUTHORITY=FILE app`. On Windows the bundled `yserver-xauth` does not
+    `XAUTHORITY=FILE app`. `FILE` must not be the server's `-auth` file. On Windows the bundled `yserver-xauth` does not
     implement `generate`; the recipe names a compatible `xauth`.
 - What an untrusted client can and cannot do, the hidden extensions and what
   their absence costs (no shared memory or GPU for a local application), with the selection and drag and
@@ -1006,8 +1138,7 @@ axes, each enumerated from the code:
    and every place a backend feeds input to the core.
 3. **Backends.** The rootless boundary (`WmRequest`, `RootlessEvent`,
    `HostRequest`, `RootlessInput`), the `Backend` trait, every native
-   activation, capture, warp and lock call on Windows, macOS and Wayland, and
-   `host_x11` forwarding and host event decoding.
+   activation, capture, warp and lock call on Windows, macOS and Wayland (S7).
 4. **Resources and lifecycle.** Pixel read and export paths, shared server
    resources, XID allocation, setup, credentials, disconnect, retention,
    timers and server-wide settings.
@@ -1028,20 +1159,27 @@ amendments.
 
 | Vector | Operations | Expected for untrusted |
 |---|---|---|
-| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, `NameWindowPixmap` of a redirected own window, Present from own pixmaps, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, each path on KMS and `host_x11`; the same after a trusted compositor redirects, unredirects and disconnects, and after reparenting into and out of a frame; a fullscreen untrusted Present, with and without tearing; a window too large to allocate, on map and on resize | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
-| Global input | XI2 raw on root and via own grab, `XIAllDevices` key selection on a window under the pointer while a trusted window has focus, live and played back, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, `confine_to`, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, with button 0 or 256, or in keyboard mode while another window is being dragged, keys and clicks frozen by a trusted grab and played back after the focus or pointer moved to an untrusted window (also with both devices frozen, through a second sync grab, and after `UngrabKeyboard` or `UngrabPointer` of an explicit sync grab), `host_x11` `BottomIf` | denied, neutral, cleared, released or never delivered |
+| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, `NameWindowPixmap` of a redirected own window, Present from own pixmaps, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, a trusted pixmap set as its background; the same after a trusted compositor redirects, unredirects and disconnects, and after reparenting into and out of a frame; a fullscreen untrusted Present, with and without tearing; a window too large to allocate, on map and on resize | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; with separate storage, own content unchanged by trusted coverage |
+| Global input | XI2 raw on root and via own grab (`RawMotion` during its own grab works), `QueryDeviceState` and `GetState` on a slave keyboard while a trusted window has focus, `confine_to` after the focus leaves, `XIAllDevices` key selection on a window under the pointer while a trusted window has focus, live and played back, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, with button 0 or 256, or in keyboard mode while another window is being dragged, keys and clicks frozen by a trusted grab and played back after the focus or pointer moved to an untrusted window (also with both devices frozen, through a second sync grab, and after `UngrabKeyboard` or `UngrabPointer` of an explicit sync grab) | denied, neutral, cleared, released or never delivered |
 | Injection | `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | dropped |
-| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; selecting events on them; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; omitted; filtered |
+| Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; EDID output properties; events selected on them; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; absent; selection accepted and nothing delivered; omitted; filtered |
 | Others' existence | `QueryTree` root, `TranslateCoordinates`, `QueryPointer`/`XIQueryPointer` over a trusted window, focus queries with trusted focus and `FollowKeyboard`, `xwininfo -tree`, `xprop -id` from `_NET_CLIENT_LIST`, `Expose`/`GraphicsExpose` under a trusted window | omitted / visible-only child / cleared / `PointerRoot` / `BadAccess` / none |
 | Destruction | `KillClient`, `DestroyWindow` and `DestroySubwindows` on root, frame or trusted window, `_NET_CLOSE_WINDOW` naming a trusted window | `BadAccess` / dropped |
 | Server and devices | every Denied member of rule 1; root requests outside the root table | denied |
 | Trusted into untrusted | trusted `CreateWindow` and `ReparentWindow` into an untrusted window | `BadAccess` |
 | Hidden extensions | each of the 10: `QueryExtension`, `ListExtensions`, one request to its major opcode, over a local socket, loopback TCP and remote TCP (DRI3, MIT-SHM `AttachFd` and `CreateSegment`, VidMode mutators); the same from a trusted client | absent; omitted; `BadRequest`(0); works |
 | XSETTINGS | `_XSETTINGS_SETTINGS` read and tracking; `MANAGER` announcement; another property of that window; reads after the manager gives up the selection | works; works; `BadAccess`; `BadAccess` |
-| Own windows | click, passive button grab and drag out of its own window through a window manager's sync grab and `ReplayPointer`; a key through a sync key grab and `ReplayKeyboard`, with the pointer over a trusted window too; a click, without motion, on its own menu opened under the pointer; destroy own window inside a trusted frame; EWMH root messages naming own window; `_NET_ACTIVE_WINDOW` between own windows; tray dock; default-colormap alloc and free | works |
+| Own windows | click, passive button grab and drag out of its own window through a window manager's sync grab and `ReplayPointer`; a key through a sync key grab and `ReplayKeyboard`, with the pointer over a trusted window too; a click, without motion, on its own menu opened under the pointer; destroy own window inside a trusted frame; geometry, attributes and tree of its own frame; the window manager's check window; EWMH root messages naming own window; `_NET_ACTIVE_WINDOW` between own windows; tray dock; default-colormap alloc and free | works |
 | Selections (known) | paste from trusted into untrusted; copy from untrusted into trusted; drag and drop | works; fails; fails |
 
 ### Functionality
+
+Real applications run from S2 on, not only in S6: each plan's PR runs the list
+below, as far as its rules reach, in vng (KMS on a virtual GPU) with the test-only
+untrusted admission, and records what broke. That admission exists only in test
+builds. Beyond the list it covers what the rules touch: SDL 2 relative mouse mode,
+windowed and fullscreen; Java AWT; Tk, with `send`; dragging a GTK window and a
+browser by their own title bars.
 
 Under an untrusted cookie, without X errors a trusted run does not show:
 xterm, a GTK 3 and a GTK 4 application (theme from XSETTINGS), a Qt 6
@@ -1100,6 +1238,8 @@ per plan.
 
 - **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
   permissions, one commit each. Independent of the policy.
+- **Pixel prototypes.** A and B (Pixels), after S1 and before S5 is planned; no PR,
+  the result updates this spec.
 - **S2 — policy, visible extensions, objects, invisibility.** Amendments 1, 2,
   5, 6, 7, 8, 9 and 14, without the parts named under S3, S4 and S6;
   `SecurityPolicy`, activation, pinned trust; the visible list, the
@@ -1114,20 +1254,26 @@ per plan.
 - **S4 — grabs, focus and input provenance.** Amendments 11, 12 and 13, and the
   warp, `ChangeActivePointerGrab` and focus-setter sites of amendment 7, with rule
   7's error order for the focus setters; the rest
-  of rule 6: every decoder, native activation, queued input, yserver's window
-  managers, which recheck the messages of rule 5 (S3 tests only the send check).
-- **S5a — the copy into a redirected ancestor.** Xorg parity for Automatic
+  of rule 6 on KMS and headless: decoders, queued input, confinement, raw motion.
+- **S5a — the copy into a redirected ancestor** (only if A is chosen). Xorg parity for Automatic
   redirects, independent of the policy: the storage of an Automatic-redirected
   window is copied into its nearest redirected ancestor's, clipped, before the
   damage is reported and when the ancestor's storage is allocated, and the scene
   walk does not draw it twice.
-- **S5b — pixels.** Amendment 10; own storage and no inheritance on KMS and
-  `host_x11`, presented through S5a's copy; rule 4's Exposure, which is only
-  correct once a window has its own storage.
+- **S5b — pixels.** No inheritance across trust, and the chosen mechanism: with A,
+  amendment 10, own storage presented through S5a's copy, and rule 4's Exposure,
+  which is only correct once a window has its own storage; with B, the clip on
+  every read path.
 - **S6 — protocol and credentials.** SECURITY dispatch and discovery, generated
   credentials, the `RevokeAuthorization` site of amendment 7, commit point, timer, revocation, reload provenance, docs, and
   the real run (catalog and functionality) with `xauth generate` and
-  `ssh -X localhost` on one machine, yserver headless plus one KMS run.
+  `ssh -X localhost` on one machine, yserver headless plus one KMS run. SECURITY
+  is offered only on KMS and headless; elsewhere the extension is absent, so no
+  untrusted credential can be issued.
+- **S7 — the other platforms.** Rootless on Wayland, macOS and Windows: input
+  decoders, native activation, yserver's window managers, which recheck the
+  messages of rule 5 when they act, and presentation. Each platform offers SECURITY
+  when its own isolation tests pass.
 
 Until S6 production cannot create an untrusted client: S2 to S5b merge inert
 (except the `BadLength` order of amendment 14 and S5a, which changes Automatic
@@ -1137,8 +1283,7 @@ them adds its rows of the isolation catalog.
 
 ## Open questions
 
-- Which toolkits break when the window manager's frame denies `GetGeometry`
-  and `GetWindowAttributes` to its untrusted child; measured in S6, answered
-  by an exception for the caller's own ancestors only if one breaks.
+- Separate storage or censored reads; answered by the prototypes.
+- What Tk needs from `GrabServer`; measured in S2.
 - Whether GTK3's startup `XkbGetState` probe tolerates the denial when its
   window is not focused; measured in S4, answered by a neutral reply if not.
