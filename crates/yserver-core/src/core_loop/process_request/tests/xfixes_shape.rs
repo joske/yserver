@@ -1491,9 +1491,23 @@ fn missing_destination_region_is_not_asked() {
         &xfixes_u32s(&[MISSING_SOURCE.0, MISSING_DESTINATION.0]),
         1,
     );
-    assert!(
-        read_all_available(&mut writer_peer).is_empty(),
-        "no-policy wire outcome is unchanged"
+    let err = read_all_available(&mut writer_peer);
+    assert_eq!(err.len(), 32, "CopyRegion reports XFIXES BadRegion");
+    assert_eq!(
+        (
+            err[0],
+            err[1],
+            u32::from_le_bytes(err[4..8].try_into().unwrap()),
+            u16::from_le_bytes(err[8..10].try_into().unwrap()),
+            err[10],
+        ),
+        (
+            0,
+            crate::core_loop::process_request::XFIXES_BAD_REGION,
+            MISSING_DESTINATION.0,
+            u16::from(x::COPY_REGION),
+            140,
+        ),
     );
     assert_eq!(
         calls
@@ -1505,12 +1519,10 @@ fn missing_destination_region_is_not_asked() {
         0,
         "unresolved source and destination are not checked",
     );
-    let created = state
-        .xfixes_regions
-        .get(&MISSING_DESTINATION.0)
-        .expect("CopyRegion creates the unresolved destination");
-    assert_eq!(created.owner, ClientId(XFIXES_WRITER));
-    assert!(created.region.to_rects().is_empty());
+    assert!(
+        !state.xfixes_regions.contains_key(&MISSING_DESTINATION.0),
+        "CopyRegion must not create an unresolved destination",
+    );
 }
 
 fn xfixes_rect_body(id: u32, rect: yserver_protocol::x11::xfixes::RegionRect) -> Vec<u8> {
@@ -2837,6 +2849,13 @@ fn xfixes_subtract_region_partial_overlap_returns_remaining_bands() {
                 width: 50,
                 height: 100,
             }]),
+        },
+    );
+    state.xfixes_regions.insert(
+        0x12,
+        XFixesRegion {
+            owner: ClientId(1),
+            region: crate::region::Region::default(),
         },
     );
     // SUBTRACT_REGION body: source1(4) + source2(4) + dest(4).

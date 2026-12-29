@@ -173,6 +173,17 @@ pub(super) fn handle_mit_shm_request(
                     MIT_SHM_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.shmseg) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.shmseg,
+                    u16::from(minor),
+                    MIT_SHM_MAJOR_OPCODE,
+                );
+            }
             check_creation!(
                 state,
                 client_id,
@@ -215,6 +226,17 @@ pub(super) fn handle_mit_shm_request(
                     MIT_SHM_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.shmseg) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.shmseg,
+                    u16::from(minor),
+                    MIT_SHM_MAJOR_OPCODE,
+                );
+            }
             let Some(fd) = attached_fd else {
                 return emit_x11_error_with_minor(
                     state,
@@ -910,6 +932,17 @@ fn handle_mit_shm_create_segment(
 ) -> io::Result<RequestOutcome> {
     const MIT_SHM_MAJOR_OPCODE: u8 = 130;
     use yserver_protocol::x11::mit_shm as shm;
+    if !new_xid_is_legal(state, client_id, req.shmseg) {
+        return emit_x11_error_with_minor(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_ID_CHOICE,
+            req.shmseg,
+            u16::from(shm::CREATE_SEGMENT),
+            MIT_SHM_MAJOR_OPCODE,
+        );
+    }
     if req.size == 0 {
         return emit_x11_error_with_minor(
             state,

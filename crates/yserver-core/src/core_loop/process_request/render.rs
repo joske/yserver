@@ -160,6 +160,21 @@ pub(super) fn handle_render_request(
             );
         };
     }
+    macro_rules! check_new_id {
+        ($id:expr) => {
+            if !new_xid_is_legal(state, client_id, ($id).0) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    ($id).0,
+                    u16::from(minor),
+                    header.opcode,
+                );
+            }
+        };
+    }
     macro_rules! check_creation {
         ($id:expr, $kind:expr, $mode:expr, $parent:expr $(,)?) => {
             crate::core_loop::process_request::return_on_access_denial!(
@@ -251,6 +266,7 @@ pub(super) fn handle_render_request(
             let Some(req) = x11::render_create_picture_request(body) else {
                 return Ok(RequestOutcome::Handled);
             };
+            check_new_id!(req.picture);
             // Xorg dixLookupDrawable (render.c:575): BadDrawable if unknown, BadMatch for
             // an InputOnly window (dix/dixutils.c:208-213).
             let drawable_kind = match state.resources.window(req.drawable) {
@@ -608,6 +624,7 @@ pub(super) fn handle_render_request(
             let Some((gs_id, fmt)) = x11::render_create_glyphset_request(body) else {
                 return Ok(RequestOutcome::Handled);
             };
+            check_new_id!(gs_id);
             check_creation!(gs_id, ResourceKind::GlyphSet, AccessMode::CREATE, None);
             let host_gs = backend.render_create_glyphset(origin, fmt).ok().flatten();
             if let Some(host_gs) = host_gs {
@@ -625,6 +642,7 @@ pub(super) fn handle_render_request(
             else {
                 return Ok(RequestOutcome::Handled);
             };
+            check_new_id!(new_glyphset);
             check_resource!(existing, ResourceKind::GlyphSet, AccessMode::GET_ATTR);
             check_creation!(
                 new_glyphset,
@@ -901,6 +919,7 @@ pub(super) fn handle_render_request(
                 return Ok(RequestOutcome::Handled);
             }
             let cursor_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
+            check_new_id!(cursor_id);
             let src_pic_id = ResourceId(u32::from_le_bytes([body[4], body[5], body[6], body[7]]));
             verify_pictures!((src_pic_id, AccessMode::READ));
             let x = u16::from_le_bytes([body[8], body[9]]);
@@ -973,6 +992,7 @@ pub(super) fn handle_render_request(
             let Some((pic_id, color)) = x11::render_create_solid_fill_request(body) else {
                 return Ok(RequestOutcome::Handled);
             };
+            check_new_id!(pic_id);
             check_creation!(pic_id, ResourceKind::Picture, AccessMode::CREATE, None);
             let host_pic = backend
                 .render_create_solid_fill(origin, color)
@@ -995,6 +1015,7 @@ pub(super) fn handle_render_request(
                 return Ok(RequestOutcome::Handled);
             }
             let pic_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
+            check_new_id!(pic_id);
             check_creation!(pic_id, ResourceKind::Picture, AccessMode::CREATE, None);
             let host_pic = backend
                 .render_create_linear_gradient(origin, body)
@@ -1017,6 +1038,7 @@ pub(super) fn handle_render_request(
                 return Ok(RequestOutcome::Handled);
             }
             let pic_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
+            check_new_id!(pic_id);
             check_creation!(pic_id, ResourceKind::Picture, AccessMode::CREATE, None);
             let host_pic = backend
                 .render_create_radial_gradient(origin, body)
@@ -1192,6 +1214,7 @@ pub(super) fn handle_render_request(
                 return Ok(RequestOutcome::Handled);
             }
             let pic_id = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
+            check_new_id!(pic_id);
             check_creation!(pic_id, ResourceKind::Picture, AccessMode::CREATE, None);
             state.resources.create_picture(
                 pic_id,

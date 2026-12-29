@@ -3,7 +3,7 @@ use crate::{
     core_loop::{
         damage_fanout::{accumulate_damage_full_to_state, report_existing_damage_to_state},
         process_request::{
-            RequestOutcome, emit_x11_error_with_minor,
+            RequestOutcome, emit_x11_error_with_minor, new_xid_is_legal,
             redirect::{BackingDamage, damage_restored_window, sync_redirect_backing},
             shape_xfixes::{
                 drawable_full_rect_xfixes, format_region_rects, normalize_region_rects,
@@ -251,6 +251,17 @@ pub(super) fn handle_composite_request(
                     ResourceKind::Window,
                     AccessMode::GET_ATTR
                 );
+                if !new_xid_is_legal(state, client_id, region) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        region,
+                        u16::from(minor),
+                        COMPOSITE_MAJOR_OPCODE,
+                    );
+                }
                 check_region_creation!(region, Some(ResourceId(window)));
                 let rects = vec![drawable_full_rect_xfixes(state, ResourceId(window))];
                 state.xfixes_regions.insert(
@@ -302,17 +313,7 @@ pub(super) fn handle_composite_request(
                     COMPOSITE_MAJOR_OPCODE,
                 );
             };
-            if !redirected {
-                return emit_x11_error_with_minor(
-                    state,
-                    client_id,
-                    sequence,
-                    x11::error::BAD_MATCH,
-                    window_raw,
-                    u16::from(minor),
-                    COMPOSITE_MAJOR_OPCODE,
-                );
-            }
+            check_resource!(window, ResourceKind::Window, AccessMode::GET_ATTR);
             // Xorg's `ProcCompositeNameWindowPixmap` refuses a non-viewable
             // window (composite/compext.c:241 `if (!pWin->viewable) return
             // BadMatch;`) — a non-viewable window has no off-screen backing to
@@ -325,6 +326,28 @@ pub(super) fn handle_composite_request(
                      (map_state={map_state:?}, Xorg requires Viewable)",
                     client_id.0, sequence.0, window_raw,
                 );
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_MATCH,
+                    window_raw,
+                    u16::from(minor),
+                    COMPOSITE_MAJOR_OPCODE,
+                );
+            }
+            if !new_xid_is_legal(state, client_id, pixmap_raw) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    pixmap_raw,
+                    u16::from(minor),
+                    COMPOSITE_MAJOR_OPCODE,
+                );
+            }
+            if !redirected {
                 return emit_x11_error_with_minor(
                     state,
                     client_id,
@@ -357,7 +380,6 @@ pub(super) fn handle_composite_request(
                     COMPOSITE_MAJOR_OPCODE,
                 );
             }
-            check_resource!(window, ResourceKind::Window, AccessMode::GET_ATTR);
             super::return_on_access_denial!(
                 super::validate_resource_access(
                     state,
@@ -628,6 +650,17 @@ pub(super) fn handle_damage_request(
         }
         x11damage::CREATE => {
             if let Some((damage, drawable, level)) = x11damage::parse_create(body) {
+                if !new_xid_is_legal(state, client_id, damage) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        damage,
+                        u16::from(minor),
+                        crate::nested::DAMAGE_MAJOR_OPCODE,
+                    );
+                }
                 let drawable_id = ResourceId(drawable);
                 let drawable_kind = match super::drawable_lookup(state, drawable_id) {
                     super::DrawableLookup::InputOutputWindow { .. }
@@ -787,8 +820,23 @@ pub(super) fn handle_damage_request(
                     ResourceKind::Damage,
                     AccessMode::WRITE
                 );
-                check_resource!(ResourceId(repair), ResourceKind::Region, AccessMode::WRITE);
-                check_resource!(ResourceId(parts), ResourceKind::Region, AccessMode::WRITE);
+                for region in [repair, parts] {
+                    if region == 0 {
+                        continue;
+                    }
+                    if !state.xfixes_regions.contains_key(&region) {
+                        return emit_x11_error_with_minor(
+                            state,
+                            client_id,
+                            sequence,
+                            super::XFIXES_BAD_REGION,
+                            region,
+                            u16::from(minor),
+                            crate::nested::DAMAGE_MAJOR_OPCODE,
+                        );
+                    }
+                    check_resource!(ResourceId(region), ResourceKind::Region, AccessMode::WRITE);
+                }
                 // NonEmpty damage coalesces later paints without notifying
                 // again. Submit those writes before acknowledging/consuming
                 // the damage, not only before the initial DamageNotify.
@@ -836,18 +884,10 @@ pub(super) fn handle_damage_request(
                     .filter(|_| repair != 0)
                     .map(crate::region::Region::to_rects)
                     .unwrap_or_default();
-                if parts != 0 {
-                    let parts_owner = state
-                        .xfixes_regions
-                        .get(&parts)
-                        .map_or(client_id, |region| region.owner);
-                    state.xfixes_regions.insert(
-                        parts,
-                        crate::server::XFixesRegion {
-                            owner: parts_owner,
-                            region: parts_region,
-                        },
-                    );
+                if parts != 0
+                    && let Some(existing) = state.xfixes_regions.get_mut(&parts)
+                {
+                    existing.region = parts_region;
                 }
                 if let Some(damage) = state.damage_objects.get_mut(&damage_id) {
                     damage.rects = new_damage;

@@ -133,6 +133,17 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.pixmap) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.pixmap,
+                    u16::from(header.data),
+                    DRI3_MAJOR_OPCODE,
+                );
+            }
             let drawable_id = ResourceId(req.drawable);
             let drawable_kind = super::core_resource_kind_for_access(state, drawable_id)
                 .filter(|kind| matches!(kind, ResourceKind::Window | ResourceKind::Pixmap));
@@ -250,6 +261,17 @@ pub(super) fn handle_dri3_request(
                     DRI3_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.pixmap) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.pixmap,
+                    u16::from(header.data),
+                    DRI3_MAJOR_OPCODE,
+                );
+            }
             let window_id = ResourceId(req.window);
             let has_window = super::core_resource_kind_for_access(state, window_id)
                 == Some(ResourceKind::Window);

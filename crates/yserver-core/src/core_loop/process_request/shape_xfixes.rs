@@ -791,15 +791,10 @@ fn xfixes_region(state: &ServerState, id: u32) -> Region {
         .unwrap_or_default()
 }
 
-/// Replace a region's contents without changing the owner of an existing
-/// XID. A new destination keeps the current requester's ownership.
-fn store_xfixes_region(state: &mut ServerState, id: u32, owner: ClientId, region: Region) {
+/// Replace an existing region's contents without changing its owner.
+fn store_xfixes_region(state: &mut ServerState, id: u32, region: Region) {
     if let Some(existing) = state.xfixes_regions.get_mut(&id) {
         existing.region = region;
-    } else {
-        state
-            .xfixes_regions
-            .insert(id, crate::server::XFixesRegion { owner, region });
     }
 }
 
@@ -942,6 +937,22 @@ pub(super) fn handle_xfixes_request(
                 sequence,
                 access_request,
             );
+        };
+    }
+    macro_rules! verify_dest_region {
+        ($id:expr) => {
+            if !state.xfixes_regions.contains_key(&$id) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    super::XFIXES_BAD_REGION,
+                    $id,
+                    u16::from(minor),
+                    XFIXES_MAJOR_OPCODE,
+                );
+            }
+            check_resource!(ResourceId($id), ResourceKind::Region, AccessMode::WRITE);
         };
     }
     match minor {
@@ -1626,28 +1637,28 @@ pub(super) fn handle_xfixes_request(
         }
         x11xfixes::SET_REGION => {
             if let Some((region, rects)) = x11xfixes::parse_create_region(body) {
-                check_resource!(ResourceId(region), ResourceKind::Region, AccessMode::WRITE);
-                store_xfixes_region(state, region, client_id, Region::from_wire_rects(&rects));
+                verify_dest_region!(region);
+                store_xfixes_region(state, region, Region::from_wire_rects(&rects));
             }
         }
         x11xfixes::COPY_REGION => {
             if let Some((source, dest)) = x11xfixes::parse_u32_pair(body) {
                 check_resource!(ResourceId(source), ResourceKind::Region, AccessMode::READ);
-                check_resource!(ResourceId(dest), ResourceKind::Region, AccessMode::WRITE);
+                verify_dest_region!(dest);
                 let region = xfixes_region(state, source);
                 trace!(
                     target: "yserver::xfixes::region",
                     "CopyRegion src=0x{source:08x} dst=0x{dest:08x} rects{}",
                     format_region_rects(&region.to_rects()),
                 );
-                store_xfixes_region(state, dest, client_id, region);
+                store_xfixes_region(state, dest, region);
             }
         }
         x11xfixes::UNION_REGION | x11xfixes::INTERSECT_REGION | x11xfixes::SUBTRACT_REGION => {
             if let Some((source1, source2, dest)) = x11xfixes::parse_u32_triplet(body) {
                 check_resource!(ResourceId(source1), ResourceKind::Region, AccessMode::READ);
                 check_resource!(ResourceId(source2), ResourceKind::Region, AccessMode::READ);
-                check_resource!(ResourceId(dest), ResourceKind::Region, AccessMode::WRITE);
+                verify_dest_region!(dest);
                 let empty = Region::default();
                 let a = state
                     .xfixes_regions
@@ -1676,18 +1687,18 @@ pub(super) fn handle_xfixes_request(
                     format_region_rects(&b.to_rects()),
                     format_region_rects(&region.to_rects()),
                 );
-                store_xfixes_region(state, dest, client_id, region);
+                store_xfixes_region(state, dest, region);
             }
         }
         x11xfixes::INVERT_REGION => {
             if let Some((source, bounds, dest)) = x11xfixes::parse_invert_region(body) {
                 check_resource!(ResourceId(source), ResourceKind::Region, AccessMode::READ);
-                check_resource!(ResourceId(dest), ResourceKind::Region, AccessMode::WRITE);
+                verify_dest_region!(dest);
                 let region = state
                     .xfixes_regions
                     .get(&source)
                     .map_or_else(Region::default, |r| r.region.inverse(invert_bounds(bounds)));
-                store_xfixes_region(state, dest, client_id, region);
+                store_xfixes_region(state, dest, region);
             }
         }
         x11xfixes::TRANSLATE_REGION => {
@@ -1711,9 +1722,9 @@ pub(super) fn handle_xfixes_request(
         x11xfixes::REGION_EXTENTS => {
             if let Some((source, dest)) = x11xfixes::parse_u32_pair(body) {
                 check_resource!(ResourceId(source), ResourceKind::Region, AccessMode::READ);
-                check_resource!(ResourceId(dest), ResourceKind::Region, AccessMode::WRITE);
+                verify_dest_region!(dest);
                 let rect = xfixes_region(state, source).extents_rect();
-                store_xfixes_region(state, dest, client_id, Region::rect(rect));
+                store_xfixes_region(state, dest, Region::rect(rect));
             }
         }
         x11xfixes::FETCH_REGION => {

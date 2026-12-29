@@ -10,8 +10,8 @@ use crate::{
         process_request::{
             PRESENT_ALL_OPTIONS, PresentDomainSelection, RANDR_BAD_CRTC, RequestOutcome,
             SYNC_BAD_FENCE, XFIXES_BAD_REGION, check_resource, emit_x11_error_with_minor,
-            validate_resource_access, validate_resource_if_present, window_unviewable,
-            write_to_client,
+            new_xid_is_legal, validate_resource_access, validate_resource_if_present,
+            window_unviewable, write_to_client,
         },
     },
     server::{PendingPresentPixmap, PendingPresentRequest, ServerState},
@@ -1835,7 +1835,29 @@ pub(super) fn handle_present_request(
                             PRESENT_MAJOR_OPCODE,
                         );
                     }
-                } else if let Err((error_code, error_value)) = validate_resource_access(
+                    if req.event_mask == 0 {
+                        state.present_event_selections.remove(&req.eid);
+                    } else if let Some(selection) = state.present_event_selections.get_mut(&req.eid)
+                    {
+                        selection.event_mask = req.event_mask;
+                    }
+                    return Ok(RequestOutcome::Handled);
+                }
+                if req.event_mask == 0 {
+                    return Ok(RequestOutcome::Handled);
+                }
+                if !new_xid_is_legal(state, client_id, req.eid) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        req.eid,
+                        u16::from(minor),
+                        PRESENT_MAJOR_OPCODE,
+                    );
+                }
+                if let Err((error_code, error_value)) = validate_resource_access(
                     state,
                     client_id,
                     ResourceTarget {
@@ -1860,15 +1882,14 @@ pub(super) fn handle_present_request(
                         PRESENT_MAJOR_OPCODE,
                     );
                 }
-                state
-                    .present_event_selections
-                    .entry(req.eid)
-                    .and_modify(|selection| selection.event_mask = req.event_mask)
-                    .or_insert(crate::server::PresentEventSelection {
+                state.present_event_selections.insert(
+                    req.eid,
+                    crate::server::PresentEventSelection {
                         owner: client_id,
                         window,
                         event_mask: req.event_mask,
-                    });
+                    },
+                );
             } else {
                 debug!(
                     "client {} #{} PRESENT::SelectInput parse failed body_len={}",

@@ -549,6 +549,17 @@ pub(super) fn handle_glx_request(
                     crate::nested::GLX_MAJOR_OPCODE,
                 );
             };
+            if !new_xid_is_legal(state, client_id, req.context) {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ID_CHOICE,
+                    req.context,
+                    u16::from(minor),
+                    crate::nested::GLX_MAJOR_OPCODE,
+                );
+            }
             let (visual_id, fbconfig) = match req.config {
                 x11glx::ContextConfigRef::Visual(visual) => {
                     (visual, glx_visual_fbconfig(visual).unwrap_or(0))
@@ -701,6 +712,17 @@ pub(super) fn handle_glx_request(
         x11glx::CREATE_WINDOW | x11glx::CREATE_PIXMAP => {
             let parsed = x11glx::parse_create_glx_window(body);
             if let Some(req) = parsed {
+                if !new_xid_is_legal(state, client_id, req.glx_window) {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ID_CHOICE,
+                        req.glx_window,
+                        u16::from(minor),
+                        crate::nested::GLX_MAJOR_OPCODE,
+                    );
+                }
                 // For CREATE_PIXMAP: validate the X pixmap exists.
                 // CREATE_WINDOW wraps an X window XID, which we don't
                 // validate here (windows have a different resource type).
@@ -1440,6 +1462,17 @@ pub(super) fn handle_glx_request(
                     //   [28]    isDirect
                     //   [29..32] reserved
                     if let Some(req) = x11glx::parse_create_context_with_config_sgix(body) {
+                        if !new_xid_is_legal(state, client_id, req.context) {
+                            return emit_x11_error_with_minor(
+                                state,
+                                client_id,
+                                sequence,
+                                x11::error::BAD_ID_CHOICE,
+                                req.context,
+                                u16::from(minor),
+                                crate::nested::GLX_MAJOR_OPCODE,
+                            );
+                        }
                         if req.share_list != 0 {
                             check_resource!(
                                 state,
@@ -1499,6 +1532,17 @@ pub(super) fn handle_glx_request(
                     //   [16..20] pixmap (X pixmap XID)
                     //   [20..24] glxpixmap (GLXPixmap XID)
                     if let Some(req) = x11glx::parse_create_glx_pixmap_with_config_sgix(body) {
+                        if !new_xid_is_legal(state, client_id, req.glx_pixmap) {
+                            return emit_x11_error_with_minor(
+                                state,
+                                client_id,
+                                sequence,
+                                x11::error::BAD_ID_CHOICE,
+                                req.glx_pixmap,
+                                u16::from(minor),
+                                crate::nested::GLX_MAJOR_OPCODE,
+                            );
+                        }
                         // Validate that the X pixmap exists.
                         if state
                             .resources

@@ -901,6 +901,13 @@ fn damage_subtract_flushes_coalesced_paint_before_consuming_damage() {
             created: 0,
         },
     );
+    state.xfixes_regions.insert(
+        0x200,
+        crate::server::XFixesRegion {
+            owner: ClientId(1),
+            region: crate::region::Region::default(),
+        },
+    );
     let body: Vec<u8> = [0x100_u32, 0, 0x200]
         .into_iter()
         .flat_map(u32::to_le_bytes)
