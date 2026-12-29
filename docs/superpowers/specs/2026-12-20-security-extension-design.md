@@ -278,6 +278,9 @@ outcome are updated in the same commit:
     after the atoms are validated and before it looks for the property
     (`props.rs:1459`), so a denied atom answers the same whether the property
     exists or not.
+17. **A denied `MapWindow` is an error.** It answers the policy's error, as
+    Xorg's window lookup does (`dix/dispatch.c:912`); the layer answered
+    `Success`. The remap inside `ReparentWindow` stays silent.
 
 ## Activation
 

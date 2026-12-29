@@ -567,6 +567,13 @@ fn untrusted_requests_follow_the_table() {
     let mut guarded = security_fixture(true);
     retain(&mut guarded, 2);
 
+    // The length is checked before the silent answer, the values are not.
+    guarded.dispatch(ClientId(REQUESTER), 1, 107, 0, &[0; 4]);
+    let reply = guarded.drain(ClientId(REQUESTER));
+    assert_core_error(&reply, x11::error::BAD_LENGTH, 107, 0);
+    guarded.dispatch(ClientId(REQUESTER), 1, 115, 2, &[]);
+    assert!(guarded.drain(ClientId(REQUESTER)).is_empty());
+
     for (i, (name, major, minor, req_body)) in rows.into_iter().enumerate() {
         let seq = i as u16 + 1;
         guarded.dispatch(ClientId(REQUESTER), seq, major, minor, req_body);

@@ -340,7 +340,7 @@ extension and `evtype` to identify GenericEvents (`dix/events.c:183-191,
 | Extension access | the extension is reported as absent |
 | Extension dispatch | `BadRequest` with value 0, whatever the policy's error. Xorg also answers `BadRequest` (`Xext/xace.c:45-46`), but with `client->errorValue` as the value (`dix/dispatch.c:571-573`); that field is not reset between requests and successful handlers set it (`CreateGC`, `dix/dispatch.c:1559`), so Xorg leaks a stale value. Value 0 leaks nothing |
 | Core dispatch | `BadAccess` with value 0, whatever the policy's error |
-| A request whose policy answers true to `fail_with_status` | the request's own failed status, or for `GrabServer`, which has no reply, success without a grab |
+| A request whose policy answers true to `fail_with_status` | the request's own failed status, or, for a request that has no reply, success without effect |
 | `QueryKeymap` device check | when the policy's error is `BadAccess`, the reply with a zeroed bitmap, as Xorg and XLibre give (XLibre `dix/devices.c:2448`); any other error is returned |
 | Core `QueryPointer` device check | when the policy's error is `BadAccess`, the reply with child, coordinates and mask cleared, keeping root and same-screen (`dix/events.c:5422`); any other error is returned |
 | `GetModifierMapping` device check | an empty map (`dix/devices.c:1793`) |
@@ -349,7 +349,8 @@ extension and `evtype` to identify GenericEvents (`dix/events.c:183-191,
 | An omitted device in `XIQueryDevice` (wildcard), `ListInputDevices` or `XIGetSelectedEvents` | the device is left out and the reply succeeds |
 | `XIQueryDevice` `READ` check on a listed device | the device keeps its class metadata, with held buttons cleared and each valuator at its advertised minimum (`Xi/xiquerydevice.c:376,578`) |
 | A denied effective MIT-SCREEN-SAVER value operand during activation | the operand is replaced with its neutral value (`None` for a background pixmap or cursor; `CopyFromParent` for a border pixmap or colormap), and saver-window creation continues with the remaining values; no error is reported |
-| `MapWindow` / `ReparentWindow` remap | `Success`; the window stays unmapped |
+| `MapWindow` | the policy's error, from the request's window lookup (`dix/dispatch.c:912`) |
+| `ReparentWindow` remap | `Success`; the window stays unmapped |
 | `MapSubwindows` / `UnmapSubwindows` / `CirculateWindow` derived child | the child is skipped; the request succeeds |
 | A derived target in `DestroySubwindows` | the loop stops, the remaining children stay unmapped, and the request succeeds (Xorg `dix/dispatch.c:852`) |
 | A child of `RedirectSubwindows` / `UnredirectSubwindows` | the child is skipped; its current redirect state stays unchanged, and the request succeeds |
@@ -365,9 +366,11 @@ value; yserver does not rewrite the value as Xorg's sites do with
 A policy that wants a failed status says so through
 `fail_with_status(ctx, client, opcodes) -> bool`, default false. Only the
 requests that have such an answer ask it, right after their length check and
-before any operand or access check: `GrabServer`; RANDR `SetScreenConfig`,
+before any operand or access check: `GrabServer`; `SetScreenSaver` and
+`ForceScreenSaver`; RANDR `SetScreenConfig`,
 `SetCrtcConfig` and `SetPanning`; and the eight XI1 requests that answer a grab
-or mapping status.
+or mapping status. `ChangeProperty` and `DeleteProperty` ask it when their
+property check is denied.
 A check authorizes either a whole request or one entry of a list, and the plan
 records which for each site. Rewriting is out of scope, but because sites own
 their denial, adding a filter or censor beside a check later does not change

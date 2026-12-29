@@ -155,6 +155,14 @@ fn untrusted_objects() {
         ("dst frame", 4, 0, words(&[T_WIN]), Deny(T_WIN)),
         ("dst_sub frame", 5, 0, words(&[T_WIN]), Deny(T_WIN)),
         ("cwa recv t", 2, 0, words(&[T_WIN, 0x0800, 0]), Same),
+        (
+            "cwa attr t",
+            2,
+            0,
+            words(&[T_WIN, 0x0802, 0, 0]),
+            Deny(T_WIN),
+        ),
+        ("root xi_sel", 137, 60, words(&[r]), Same),
         ("xi_ptr own", 137, 44, words(&[U_WIN, 2]), Same),
         ("xi_ptr t", 137, 44, words(&[T_WIN, 2]), Deny(T_WIN)),
         ("xi_ptr o", 137, 44, words(&[O_WIN, 2]), Deny(O_WIN)),
@@ -239,6 +247,9 @@ fn root_property_writes() {
             assert!(ev.is_empty(), "{name} no notify");
         }
     }
+    f.dispatch(UNTRUSTED, 6, 20, 0, &words(&[r.0, cut.0, 0, 0, 100]));
+    let reply = f.drain(UNTRUSTED);
+    assert_eq!((reply[0], &reply[32..34]), (1, &b"ok"[..]), "root read");
     let mut bad = pc(r, cut, b"x");
     bad[8..12].copy_from_slice(&0x7fff_0001u32.to_le_bytes());
     f.dispatch(UNTRUSTED, 6, 18, 0, &bad);

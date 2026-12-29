@@ -69,7 +69,7 @@ Real programs ran as untrusted clients under a trusted marco with a draft of the
 3. Owner `SERVER_OWNER`: allowed when `server_mode` contains the mode.
 4. Owner untrusted: allow.
 5. A trusted client's window, `REMOVE`, and the request is `DestroyWindow`: allow. The window itself passed `DESTROY` before.
-6. A trusted client's window, `RECEIVE` alone: allow. Only Task 3's five requests ask it.
+6. A trusted client's window, `RECEIVE` alone, and the request is one of Task 3's five: allow.
 7. Anything else, an unresolved owner included: deny.
 
 `SecurityPolicy::client`: an untrusted client may name itself and other untrusted clients. `resource` denies `XISetClientPointer` (137/44) on an object of any other client, so the error carries its id.
@@ -87,7 +87,7 @@ Real programs ran as untrusted clients under a trusted marco with a draft of the
 | RANDR 5, 6, 8, 25, 31, 32, 42 and XINERAMA 1-3, the reads that name a window | `GET_ATTR` |
 | XFIXES `SelectSelectionInput` 2 | `GET_ATTR` |
 | XI1 `SelectExtensionEvent` 6, XI2 `XISelectEvents` 46, SHAPE `SelectInput` 6 | `RECEIVE` |
-| `XIQueryPointer` 40, `XIGetSelectedEvents` 47 (the caller's own masks), RENDER `QueryFilters` 29, SYNC `CreateFence` 14 | `GET_ATTR` |
+| `XIQueryPointer` 40, `XIGetSelectedEvents` 60 (the caller's own masks), RENDER `QueryFilters` 29, SYNC `CreateFence` 14 | `GET_ATTR` |
 
 | Server-owned object | Mode |
 |---|---|

@@ -32,7 +32,7 @@ pub(super) fn root_mode(request: RequestOpcodes) -> Option<AccessMode> {
         (3 | 14 | 38 | 40 | 53 | 55 | 78 | 83 | 97, 0)
         | (128, 5 | 6 | 8 | 25 | 31 | 32 | 42)
         | (133, 29)
-        | (137, 40 | 47)
+        | (137, 40 | 60)
         | (140, 2)
         | (142, 14)
         | (151, 1..=3) => Some(AccessMode::GET_ATTR),
@@ -109,7 +109,7 @@ mod tests {
             (137, 6, AccessMode::RECEIVE),
             (137, 40, AccessMode::GET_ATTR),
             (137, 46, AccessMode::RECEIVE),
-            (137, 47, AccessMode::GET_ATTR),
+            (137, 60, AccessMode::GET_ATTR),
             // XFIXES
             (140, 2, AccessMode::GET_ATTR),
             // SHAPE
@@ -177,7 +177,21 @@ mod tests {
             assert_eq!(server_mode(kind), want, "{kind:?}");
         }
 
-        let state = ServerState::new();
+        let mut state = ServerState::new();
+        let (u_win, t_win) = (ResourceId(0x20_0001), ResourceId(0x10_0001));
+        for (owner, window) in [(ClientId(2), u_win), (ClientId(1), t_win)] {
+            let request = x11::CreateWindowRequest {
+                depth: 24,
+                window,
+                parent: crate::resources::ROOT_WINDOW,
+                width: 1,
+                height: 1,
+                class: 1,
+                visual: crate::resources::ROOT_VISUAL,
+                ..Default::default()
+            };
+            state.resources.create_window(owner, request);
+        }
         let ctx = AccessContext::new(&state, None);
         let policy = SecurityPolicy::new();
         let u = ClientId(2);
@@ -203,6 +217,25 @@ mod tests {
             policy.resource(&ctx, u, &unowned, AccessMode::READ),
             Decision::Deny(_)
         ));
+        // The recorded owner decides, not whoever has the XID now; RECEIVE needs a
+        // selection request.
+        let root_cmap = crate::resources::ROOT_COLORMAP;
+        for (id, kind, owner, mode, ok) in [
+            (u_win, K::Window, Some(ClientId(1)), AccessMode::READ, false),
+            (t_win, K::Window, Some(u), AccessMode::READ, true),
+            (t_win, K::Window, None, AccessMode::RECEIVE, false),
+            (root_cmap, K::Colormap, None, AccessMode::USE, true),
+            (root_cmap, K::Colormap, None, AccessMode::WRITE, false),
+        ] {
+            let target = ResourceTarget {
+                id,
+                kind,
+                creation: None,
+                owner,
+            };
+            let got = policy.resource(&ctx, u, &target, mode);
+            assert_eq!(got == Decision::Allow, ok, "{id:?} {owner:?} {mode:?}");
+        }
         // Today's requests check an object of the client first, so no handler shows this.
         for (target, ok) in [(u, true), (ClientId(1), false)] {
             let got = policy.client(&ctx, u, target, AccessMode::GET_ATTR);

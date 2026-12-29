@@ -182,7 +182,8 @@ impl AccessPolicy for SecurityPolicy {
             };
         }
         if target.kind == ResourceKind::Window
-            && (mode == AccessMode::RECEIVE
+            && ((mode == AccessMode::RECEIVE
+                && req.and_then(root_mode) == Some(AccessMode::RECEIVE))
                 || (mode == AccessMode::REMOVE && req == Some(DESTROY_WINDOW)))
         {
             return Decision::Allow;
