@@ -939,6 +939,8 @@ mod exact_tests {
         // One font name of 200 bytes in an 8-byte body; the wire is header, extended length, body.
         let body = [1, 0, 0, 0, 200, 0, 0, 0];
         assert!(!validate_exact_request_length(51, 0, 4, &body));
+        // The handler reads the count without checking.
+        assert!(!validate_exact_request_length(51, 0, 2, &[]));
     }
 
     #[test]

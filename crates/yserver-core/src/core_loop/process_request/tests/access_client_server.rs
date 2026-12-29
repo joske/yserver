@@ -482,6 +482,7 @@ fn core_dispatch_order() {
             Some(BAD_LENGTH),
             false,
         ),
+        ("0", 0, Vec::new(), Some(BAD_REQUEST), false),
         ("120", 120, Vec::new(), Some(BAD_REQUEST), false),
         ("RENDER", render, vec![0, 11, 0, 0, 0, 0, 0, 0], None, false),
         ("NoOp", 127, Vec::new(), Some(BAD_ACCESS), true),

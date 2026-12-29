@@ -1246,6 +1246,8 @@ fn inactive_policy_is_only_notified() {
         f.dispatch(ClientId(1), 1, 98, 0, &query);
         f.dispatch(ClientId(1), 2, render, 0, &[0, 11, 0, 0, 0, 0, 0, 0]);
         f.dispatch(ClientId(1), 3, 14, 0, &window.0.to_le_bytes());
+        // GetFontPath asks without looking at `policies_installed` first.
+        f.dispatch(ClientId(1), 4, 52, 0, &[]);
         f.drain(ClientId(1))
     };
 
