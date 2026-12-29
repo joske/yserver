@@ -1,5 +1,6 @@
 //! MIT-SHM segment mappings, owned by `ServerState::shm_segments`.
 
+#[cfg(any(unix, test))]
 use crate::peer::PeerCred;
 use yserver_protocol::x11::ClientId;
 
