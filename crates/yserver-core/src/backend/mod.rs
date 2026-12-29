@@ -157,6 +157,7 @@ impl BackendTopology {
         );
         state.randr.set_providers(self.providers);
         state.randr.limits = self.limits;
+        state.install_access_policy(std::sync::Arc::new(crate::security::SecurityPolicy::new()));
         state
     }
 }

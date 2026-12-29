@@ -238,11 +238,35 @@ pub enum Admission {
     Internal,
 }
 
+impl Admission {
+    /// Whether this admission came from a generated untrusted credential.
+    #[must_use]
+    pub const fn is_untrusted(&self) -> bool {
+        matches!(
+            self,
+            Self::Cookie {
+                source: CredentialSource::Generated {
+                    trust: Trust::Untrusted,
+                },
+                ..
+            }
+        )
+    }
+}
+
+/// Trust level of a generated credential.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Trust {
+    Trusted,
+    Untrusted,
+}
+
 /// Where an accepted cookie came from.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CredentialSource {
     File,
     Session,
+    Generated { trust: Trust },
 }
 
 /// An opaque process-local identifier for an accepted credential.

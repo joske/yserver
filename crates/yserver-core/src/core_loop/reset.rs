@@ -1304,6 +1304,30 @@ mod tests {
         assert!(Arc::ptr_eq(&state.host_access.policies[1], &second));
     }
 
+    #[test]
+    fn startup_installs_one_security_policy() {
+        let mut backend = backend_with_topology();
+        let mut state = BackendTopology::from_backend(&mut backend).into_server_state();
+        assert_eq!(state.host_access.policies.len(), 1);
+        let first = Arc::clone(&state.host_access.policies[0]);
+        assert!(!first.is_active());
+
+        let p = poll();
+        reset_generation(
+            &mut state,
+            &mut backend,
+            p.registry(),
+            &GenerationCounter::new(),
+            &setup_thread::make_registry(),
+            &InputInventory::new(),
+            Locals::new().borrow(),
+        )
+        .expect("reset");
+
+        assert_eq!(state.host_access.policies.len(), 1);
+        assert!(Arc::ptr_eq(&state.host_access.policies[0], &first));
+    }
+
     // Mutation: call generation_ended at reset entry before client teardown; it must be last.
     #[test]
     fn reset_tells_policies_after_every_client() {
