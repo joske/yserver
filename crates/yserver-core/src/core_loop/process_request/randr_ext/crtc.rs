@@ -328,6 +328,22 @@ pub(super) fn handle_randr_set_panning(
             RANDR_MAJOR_OPCODE,
         );
     };
+    let request = RequestOpcodes {
+        major: RANDR_MAJOR_OPCODE,
+        minor,
+    };
+    if state.denied_with_status(client_id, request) {
+        let buf = x11randr::encode_set_panning_reply(
+            byte_order,
+            sequence,
+            x11randr::SET_CONFIG_FAILED,
+            state.randr.timestamp,
+        );
+        let Some(client) = state.clients.get_mut(&client_id.0) else {
+            return Ok(RequestOutcome::Handled);
+        };
+        return Ok(write_to_client(client, client_id, &buf));
+    }
     if !crtc_exists(state, req.crtc) {
         return emit_x11_error_with_minor(
             state,
@@ -340,10 +356,6 @@ pub(super) fn handle_randr_set_panning(
         );
     }
     if req.crtc != 0 {
-        let request = RequestOpcodes {
-            major: RANDR_MAJOR_OPCODE,
-            minor,
-        };
         check_resource!(
             state,
             client_id,
@@ -638,6 +650,21 @@ pub(super) fn handle_randr_set_crtc_config(
             RANDR_MAJOR_OPCODE,
         );
     }
+    let request = RequestOpcodes {
+        major: RANDR_MAJOR_OPCODE,
+        minor: header.data,
+    };
+    if state.denied_with_status(client_id, request) {
+        let timestamp = state.randr.timestamp;
+        return reply_set_crtc_config(
+            state,
+            client_id,
+            sequence,
+            byte_order,
+            yserver_protocol::x11::randr::SET_CONFIG_FAILED,
+            timestamp,
+        );
+    }
     let Some(crtc_bytes) = body.get(0..4) else {
         return Ok(RequestOutcome::Handled);
     };
@@ -671,10 +698,6 @@ pub(super) fn handle_randr_set_crtc_config(
         })
         .unwrap_or_default();
 
-    let request = RequestOpcodes {
-        major: RANDR_MAJOR_OPCODE,
-        minor: header.data,
-    };
     if crtc != 0 {
         check_resource!(
             state,

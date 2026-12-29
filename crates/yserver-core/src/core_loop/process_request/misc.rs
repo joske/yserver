@@ -341,14 +341,18 @@ pub(super) fn handle_grab_server(
     client_id: ClientId,
     sequence: SequenceNumber,
 ) -> io::Result<RequestOutcome> {
-    if let Decision::Deny(error) = state.check_server(
-        client_id,
-        AccessMode::GRAB,
-        Some(RequestOpcodes {
-            major: 36,
-            minor: 0,
-        }),
-    ) {
+    let request = RequestOpcodes {
+        major: 36,
+        minor: 0,
+    };
+    if state.denied_with_status(client_id, request) {
+        debug!(
+            "client {} #{} GrabServer denied without a grab",
+            client_id.0, sequence.0
+        );
+        return Ok(RequestOutcome::Handled);
+    }
+    if let Decision::Deny(error) = state.check_server(client_id, AccessMode::GRAB, Some(request)) {
         return emit_x11_error(state, client_id, sequence, error.code, error.value, 36);
     }
     // Requests from another client are held by the core loop and therefore

@@ -524,7 +524,7 @@ fn revocable_extension_policy(
     })
 }
 
-fn query_extension_body(name: &str) -> Vec<u8> {
+pub(super) fn query_extension_body(name: &str) -> Vec<u8> {
     let name = name.as_bytes();
     let mut body = Vec::with_capacity(4 + name.len().div_ceil(4) * 4);
     body.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
@@ -577,7 +577,7 @@ fn list_extensions(state: &mut ServerState, backend: &mut RecordingBackend) -> V
     read_all_available(&mut peer)
 }
 
-fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
+pub(super) fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
     assert_eq!(reply.first(), Some(&1), "ListExtensions must reply");
     let name_count = usize::from(reply[1]);
     let extra_units = u32::from_le_bytes(reply[4..8].try_into().unwrap()) as usize;
@@ -597,7 +597,7 @@ fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
     names
 }
 
-fn absent_query_reply(reply: &[u8]) {
+pub(super) fn absent_query_reply(reply: &[u8]) {
     assert_eq!(reply.len(), 32);
     assert_eq!(reply[0], 1, "reply, not error");
     assert_eq!(
@@ -607,7 +607,7 @@ fn absent_query_reply(reply: &[u8]) {
     );
 }
 
-fn dispatch_error(reply: &[u8], sequence: u16, minor: u16, major: u8) {
+pub(super) fn dispatch_error(reply: &[u8], sequence: u16, minor: u16, major: u8) {
     assert_eq!(reply.len(), 32, "one X error packet");
     assert_eq!(reply[0], 0, "error packet");
     assert_eq!(reply[1], x11::error::BAD_REQUEST, "BadRequest");

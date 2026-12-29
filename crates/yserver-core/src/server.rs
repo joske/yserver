@@ -2039,7 +2039,6 @@ impl ServerState {
     }
 
     /// Whether any active policy wants a denial of `request` reported as a status reply.
-    #[allow(dead_code)] // used by subsequent S2a tasks
     pub(crate) fn denied_with_status(
         &self,
         client: ClientId,

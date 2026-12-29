@@ -157,6 +157,11 @@ pub(in crate::core_loop::process_request) fn handle_xi2_request(
         );
     }
     let access_request = RequestOpcodes::for_request(header);
+    if state.denied_with_status(client_id, access_request) {
+        let mut reply = super::xi1_zero_reply(byte_order, sequence);
+        reply[8] = 1;
+        return xi_write_reply(state, client_id, reply);
+    }
     match minor {
         1 => handle_xi1_get_extension_version(state, client_id, sequence, header, body, byte_order),
         42 => handle_xi_change_cursor(

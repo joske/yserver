@@ -213,7 +213,6 @@ fn install_client(state: &mut ServerState, id: u32) -> UnixStream {
     peer
 }
 
-#[allow(dead_code)] // used by subsequent S2a tasks
 fn make_untrusted(state: &mut ServerState, client: ClientId) {
     let admission = crate::access::Admission::Cookie {
         credential: crate::access::CredentialId::from_counter(u64::from(client.0)),

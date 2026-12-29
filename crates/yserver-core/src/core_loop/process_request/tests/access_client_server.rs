@@ -511,3 +511,250 @@ fn core_dispatch_order() {
         );
     }
 }
+
+fn security_fixture(with_policy: bool) -> NotifyFixture {
+    let mut f = NotifyFixture::new();
+    f.backend.dri3_caps.version = (1, 2);
+    f.backend.xkb_info_result = Some((crate::nested::XKB_MAJOR_OPCODE, 85, 0));
+    f.state.randr.timestamp = 0x1122_3344;
+    f.state.randr.config_timestamp = 0x5566_7788;
+    if with_policy {
+        f.state
+            .install_access_policy(std::sync::Arc::new(crate::security::SecurityPolicy::new()));
+        super::make_untrusted(&mut f.state, ClientId(REQUESTER));
+    }
+    f
+}
+
+fn assert_core_error(reply: &[u8], code: u8, major: u8, minor: u16) {
+    assert_eq!(reply.len(), 32, "one X error packet");
+    assert_eq!(
+        (reply[0], reply[1], &reply[4..8], &reply[8..10], reply[10],),
+        (0, code, &[0; 4][..], &minor.to_le_bytes()[..], major)
+    );
+}
+
+#[test]
+fn untrusted_requests_follow_the_table() {
+    use super::extensions::{
+        absent_query_reply, dispatch_error, names_from_list_reply, query_extension_body,
+    };
+    let trusted = ClientId(3);
+    let intern_body = {
+        let mut b = vec![8, 0, 0, 0];
+        b.extend_from_slice(b"SEC_TEST");
+        b
+    };
+    let screen_size_body = words(&[ROOT_WINDOW.0, 0x0300_0400, 300, 200]);
+    let mit_shm_body = query_extension_body("MIT-SHM");
+    let dri3_body = vec![0u8; 8];
+
+    let rows: [(&str, u8, u8, &[u8]); 7] = [
+        ("GrabServer", 36, 0, &[]),
+        ("KillClient AllTemporary", 113, 0, &[0; 4]),
+        ("RANDR SetScreenSize", 128, 7, &screen_size_body),
+        ("DRI3 QueryVersion", 147, 0, &dri3_body),
+        ("QueryExtension MIT-SHM", 98, 0, &mit_shm_body),
+        ("ListExtensions", 99, 0, &[]),
+        ("InternAtom", 16, 0, &intern_body),
+    ];
+
+    let mut plain = security_fixture(false);
+    retain(&mut plain, 2);
+    let mut guarded = security_fixture(true);
+    retain(&mut guarded, 2);
+
+    for (i, (name, major, minor, req_body)) in rows.into_iter().enumerate() {
+        let seq = i as u16 + 1;
+        guarded.dispatch(ClientId(REQUESTER), seq, major, minor, req_body);
+        let u_reply = guarded.drain(ClientId(REQUESTER));
+        match name {
+            "GrabServer" => {
+                assert!(u_reply.is_empty(), "{name}: no error");
+                assert_eq!(guarded.state.server_grab_owner, None, "{name}: no owner");
+                guarded.dispatch(trusted, seq, 16, 0, &intern_body);
+                assert_eq!(guarded.drain(trusted)[0], 1, "{name}: other client goes on");
+            }
+            "KillClient AllTemporary" => {
+                assert_core_error(&u_reply, x11::error::BAD_ACCESS, 113, 0);
+                assert!(guarded.state.resources.pixmap(PIXMAP).is_some(), "{name}");
+            }
+            "RANDR SetScreenSize" => dispatch_error(&u_reply, seq, 7, 128),
+            "DRI3 QueryVersion" => dispatch_error(&u_reply, seq, 0, 147),
+            "QueryExtension MIT-SHM" => absent_query_reply(&u_reply),
+            "ListExtensions" => {
+                let got = names_from_list_reply(&u_reply);
+                let mut want: Vec<&str> =
+                    crate::core_loop::process_request::misc::advertised_extension_names(
+                        &mut guarded.backend,
+                    )
+                    .into_iter()
+                    .filter(|ext| crate::security::VISIBLE_EXTENSIONS.contains(ext))
+                    .collect();
+                want.sort_unstable();
+                let mut got_sorted: Vec<&str> = got.iter().map(String::as_str).collect();
+                got_sorted.sort_unstable();
+                assert_eq!(got_sorted, want, "{name}");
+                assert!(
+                    want.len() == 13 && !want.contains(&"RENDER"),
+                    "RecordingBackend hides RENDER: {want:?}"
+                );
+            }
+            "InternAtom" => assert_eq!(u_reply[0], 1, "{name}"),
+            _ => unreachable!("{name}"),
+        }
+
+        plain.dispatch(trusted, seq, major, minor, req_body);
+        let expected = plain.drain(trusted);
+        guarded.dispatch(trusted, seq, major, minor, req_body);
+        let actual = guarded.drain(trusted);
+        assert_eq!(actual, expected, "trusted {name}");
+        if name == "GrabServer" {
+            plain.dispatch(trusted, seq + 100, 37, 0, &[]);
+            guarded.dispatch(trusted, seq + 100, 37, 0, &[]);
+        }
+    }
+}
+
+#[test]
+fn denied_with_status_changes_nothing() {
+    use yserver_protocol::x11::randr as rr;
+    let mut f = security_fixture(true);
+    let output = f.state.randr.outputs[0].clone();
+    let (crtc, mode, oid) = (output.crtc_id, output.mode_id, output.output_id);
+    let cts = f.state.randr.config_timestamp;
+    let ts = f.state.randr.timestamp;
+    let bad_id = 0x7fff_0001u32;
+
+    let screen_ok = super::screen_config_body(cts, ts, 0, 1, None);
+    let mut screen_bad = screen_ok.clone();
+    screen_bad[..4].copy_from_slice(&bad_id.to_le_bytes());
+
+    let crtc_ok = super::randr_crtc_config_body(crtc, output.x, output.y, mode, &[oid]);
+    let crtc_bad = super::randr_crtc_config_body(bad_id, 0, 0, 0, &[]);
+
+    let mut pan_ok = vec![0u8; 32];
+    pan_ok[..4].copy_from_slice(&crtc.to_le_bytes());
+    let mut pan_bad = vec![0u8; 32];
+    pan_bad[..4].copy_from_slice(&bad_id.to_le_bytes());
+
+    let mut grab_ok = vec![0u8; 16];
+    grab_ok[..4].copy_from_slice(&ROOT_WINDOW.0.to_le_bytes());
+    grab_ok[13] = 2;
+    let mut grab_bad = grab_ok.clone();
+    grab_bad[13] = 0xff;
+
+    let ctl_ok = vec![1, 0, 2, 0, 1, 0, 8, 0, 0, 0, 0, 0];
+    let ctl_bad = vec![1, 0, 0xff, 0, 1, 0, 8, 0, 0, 0, 0, 0];
+
+    let rows = [
+        ("RRSetScreenConfig", 128, 2, screen_ok, screen_bad, 12),
+        ("RRSetCrtcConfig", 128, 21, crtc_ok, crtc_bad, 20),
+        ("RRSetPanning", 128, 29, pan_ok, pan_bad, 28),
+        (
+            "XISetDeviceMode",
+            137,
+            5,
+            vec![2, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        (
+            "XIChangeKeyboardDevice",
+            137,
+            11,
+            vec![3, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        (
+            "XIChangePointerDevice",
+            137,
+            12,
+            vec![2, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        ("XIGrabDevice", 137, 13, grab_ok, grab_bad, 12),
+        (
+            "XISetDeviceModifierMapping",
+            137,
+            27,
+            vec![3, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        (
+            "XISetDeviceButtonMapping",
+            137,
+            29,
+            vec![2, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        (
+            "XISetDeviceValuators",
+            137,
+            33,
+            vec![2, 0, 0, 0],
+            vec![0xff, 0, 0, 0],
+            0,
+        ),
+        ("XIChangeDeviceControl", 137, 35, ctl_ok, ctl_bad, 8),
+    ];
+
+    let mut seq = 1u16;
+    for (name, major, minor, valid, unknown, short_len) in rows {
+        let want = |s: u16| match (major, minor) {
+            (128, 2) => rr::encode_set_screen_config_reply(
+                x11::ClientByteOrder::LittleEndian,
+                x11::SequenceNumber(s),
+                rr::SET_CONFIG_FAILED,
+                ts,
+                cts,
+                ROOT_WINDOW.0,
+            ),
+            (128, 21) => {
+                let mut r = x11::fixed_reply(
+                    x11::ClientByteOrder::LittleEndian,
+                    x11::SequenceNumber(s),
+                    rr::SET_CONFIG_FAILED,
+                    0,
+                );
+                r.extend_from_slice(&ts.to_le_bytes());
+                r.extend_from_slice(&[0u8; 20]);
+                r
+            }
+            (128, 29) => rr::encode_set_panning_reply(
+                x11::ClientByteOrder::LittleEndian,
+                x11::SequenceNumber(s),
+                rr::SET_CONFIG_FAILED,
+                ts,
+            ),
+            _ => {
+                let mut r = x11::fixed_reply(
+                    x11::ClientByteOrder::LittleEndian,
+                    x11::SequenceNumber(s),
+                    0,
+                    0,
+                );
+                r.push(1);
+                r.extend_from_slice(&[0u8; 23]);
+                r
+            }
+        };
+
+        for (label, body) in [("valid", &valid[..]), ("unknown", &unknown[..])] {
+            f.dispatch(ClientId(REQUESTER), seq, major, minor, body);
+            let reply = f.drain(ClientId(REQUESTER));
+            assert_eq!(reply, want(seq), "{name} {label}");
+            assert!(f.backend.calls().is_empty(), "{name} {label}: backend call");
+            seq += 1;
+        }
+        f.dispatch(ClientId(REQUESTER), seq, major, minor, &valid[..short_len]);
+        let reply = f.drain(ClientId(REQUESTER));
+        assert_core_error(&reply, x11::error::BAD_LENGTH, major, u16::from(minor));
+        assert!(f.backend.calls().is_empty(), "{name} short: backend call");
+        seq += 1;
+    }
+}

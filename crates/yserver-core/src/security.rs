@@ -6,10 +6,13 @@ use std::{
     },
 };
 
-use yserver_protocol::x11::ClientId;
+use yserver_protocol::x11::{self, ClientId};
+
+mod requests;
+pub(crate) use requests::{Class, VISIBLE_EXTENSIONS, classify};
 
 use crate::{
-    access::{AccessContext, AccessPolicy, Admission},
+    access::{AccessContext, AccessPolicy, Admission, Decision, DenyError, RequestOpcodes},
     peer::PeerIdentity,
 };
 
@@ -45,6 +48,69 @@ impl SecurityPolicy {
 impl AccessPolicy for SecurityPolicy {
     fn is_active(&self) -> bool {
         self.count.load(Ordering::Acquire) != 0
+    }
+
+    fn core_dispatch(&self, _ctx: &AccessContext<'_>, client: ClientId, opcode: u8) -> Decision {
+        if self.is_untrusted(client) && matches!(classify(opcode, 0), Class::Denied) {
+            Decision::Deny(DenyError {
+                code: x11::error::BAD_ACCESS,
+                value: 0,
+            })
+        } else {
+            Decision::Allow
+        }
+    }
+
+    fn fail_with_status(
+        &self,
+        _ctx: &AccessContext<'_>,
+        client: ClientId,
+        opcodes: RequestOpcodes,
+    ) -> bool {
+        self.is_untrusted(client)
+            && matches!(
+                classify(opcodes.major, opcodes.minor),
+                Class::DeniedWithStatus
+            )
+    }
+
+    fn extension_access(
+        &self,
+        _ctx: &AccessContext<'_>,
+        client: ClientId,
+        extension: &str,
+    ) -> Decision {
+        if self.is_untrusted(client) && !VISIBLE_EXTENSIONS.contains(&extension) {
+            Decision::Deny(DenyError {
+                code: x11::error::BAD_REQUEST,
+                value: 0,
+            })
+        } else {
+            Decision::Allow
+        }
+    }
+
+    fn extension_dispatch(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        extension: &str,
+    ) -> Decision {
+        if !self.is_untrusted(client) {
+            return Decision::Allow;
+        }
+        let denied = !VISIBLE_EXTENSIONS.contains(&extension)
+            || ctx
+                .request()
+                .is_none_or(|op| matches!(classify(op.major, op.minor), Class::Denied));
+        if denied {
+            Decision::Deny(DenyError {
+                code: x11::error::BAD_REQUEST,
+                value: 0,
+            })
+        } else {
+            Decision::Allow
+        }
     }
 
     fn client_connected(
