@@ -272,7 +272,7 @@ outcome are updated in the same commit:
     `AccessPolicy::fail_with_status(ctx, client, opcodes) -> bool`, default false,
     asked by the requests of rule 1's "Denied with a status" right after their
     length validation, before any operand or access check. True answers the failed
-    reply. The rest of the layer keeps its rule that a denial code is never turned
+    reply, or, for `GrabServer`, which has none, does nothing. The rest of the layer keeps its rule that a denial code is never turned
     into a status (layer spec `:321-351`).
 16. **Property check before the lookup.** `GetProperty` calls `check_property`
     after the atoms are validated and before it looks for the property
@@ -367,6 +367,11 @@ validation, and changes nothing (amendment 15): RANDR `SetScreenConfig`,
 (`AlreadyGrabbed`); plan S2 lists the rest. Core requests keep `BadAccess`, as
 Xorg answers for them.
 
+`GrabServer` succeeds without a grab. Xorg grants it, which freezes every trusted
+client; refusing it with an error ends Tk programs, whose `focus -force` grabs the
+server outside any error handler (Tk 8.6.17, `unix/tkUnixFocus.c:73`, measured
+2026-12-29).
+
 Denied, with the members the table must contain:
 
 - **Server-wide state:** RANDR `SetScreenConfig`, `SetScreenSize`,
@@ -381,11 +386,7 @@ Denied, with the members the table must contain:
   `SetAccessControl`; `KillClient` (all forms; `AllTemporary` frees trusted
   retained resources with no client check, `misc.rs:614`);
   `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
-  `ReleaseOverlayWindow`; Present `PixmapSynced` (it needs a DRI3 syncobj);
-  `GrabServer` (Xorg allows it; it freezes every
-  trusted client). S2 measures Tk, which uses it for `send`, before fixing the
-  answer: an error, or `Success` without a grab. Current Tk issues it inside an
-  X error handler (`unix/tkUnixSend.c`, `RegOpen`), so an error may do.
+  `ReleaseOverlayWindow`; Present `PixmapSynced` (it needs a DRI3 syncobj).
 - **Device state:** `ChangeKeyboardMapping`, `SetPointerMapping`,
   `SetModifierMapping`, `ChangeKeyboardControl`, `ChangePointerControl`; XKB
   `LatchLockState`, `SetControls`, `SetMap`, `SetCompatMap`,
@@ -1337,7 +1338,10 @@ per plan.
 - **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
   permissions, one commit each. Independent of the policy.
 - **Pixel prototypes.** Done 2026-12-29 (Pixels): separate storage.
-- **S2 — policy, visible extensions, objects, invisibility.** Amendments 1, 2,
+- **S2 — policy, visible extensions, objects, invisibility.** Three plans, one PR each: S2a, the policy and
+  request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
+  references across trust (amendments 5 and 16, rules 2 and 3); S2c, invisibility and reply
+  filters (amendments 6 to 9, rule 7). Together: Amendments 1, 2,
   5, 6, 7, 8, 9, 14, 15 and 16, without the parts named under S3, S4 and S6;
   `SecurityPolicy`, activation, pinned trust; the visible list, the
   classification table and the root table, with no `SendEvent` right yet; rules
@@ -1395,6 +1399,5 @@ Points for the plans, from review:
 - S5b: the cost of fills and scrolling on an integrated GPU, measured again with
   the real code.
 
-- What Tk needs from `GrabServer`; measured in S2.
 - Whether GTK3's startup `XkbGetState` probe tolerates the denial when its
   window is not focused; measured in S4, answered by a neutral reply if not.
