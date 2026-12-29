@@ -1303,15 +1303,15 @@ impl Drop for OwnedShmid {
     }
 }
 
-fn shm_nattch(shmid: libc::c_int) -> u64 {
+fn shm_nattch(shmid: libc::c_int) -> i128 {
     // SAFETY: `shmid_ds` is a plain C struct; `IPC_STAT` fills it when rc == 0.
     let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
     assert_eq!(
         unsafe { libc::shmctl(shmid, libc::IPC_STAT, &raw mut info) },
         0
     );
-    #[allow(clippy::useless_conversion)]
-    u64::from(info.shm_nattch)
+    // Its type differs per system, signed on OpenBSD.
+    i128::from(info.shm_nattch)
 }
 
 #[test]
@@ -1322,17 +1322,26 @@ fn attach_refuses_a_segment_the_peer_cannot_read() {
     let guard = OwnedShmid(raw);
     let body = words(&[ATTACH_SEGMENT.0, u32::try_from(guard.0).unwrap(), 0]);
 
-    let mut refused = shm_fixture();
-    refused.state.clients.get_mut(&CLIENT.0).unwrap().peer.cred = None;
-    let bytes = dispatch(&mut refused, shm::ATTACH, &body, None, 1);
-    assert_x_error(&bytes, x11::error::BAD_ACCESS, 0, shm::ATTACH);
-    assert!(
-        !refused
-            .state
-            .mit_shm_segments
-            .contains_key(&ATTACH_SEGMENT.0)
-    );
-    assert_eq!(shm_nattch(guard.0), 0);
+    // SAFETY: always succeeds.
+    let other = unsafe { libc::geteuid() } + 1;
+    let stranger = crate::peer::PeerCred {
+        uid: other,
+        gid: unsafe { libc::getegid() } + 1,
+        pid: None,
+    };
+    for cred in [None, Some(stranger)] {
+        let mut refused = shm_fixture();
+        refused.state.clients.get_mut(&CLIENT.0).unwrap().peer.cred = cred;
+        let bytes = dispatch(&mut refused, shm::ATTACH, &body, None, 1);
+        assert_x_error(&bytes, x11::error::BAD_ACCESS, 0, shm::ATTACH);
+        assert!(
+            !refused
+                .state
+                .mit_shm_segments
+                .contains_key(&ATTACH_SEGMENT.0)
+        );
+        assert_eq!(shm_nattch(guard.0), 0);
+    }
 
     let mut allowed = shm_fixture();
     let bytes = dispatch(&mut allowed, shm::ATTACH, &body, None, 1);
