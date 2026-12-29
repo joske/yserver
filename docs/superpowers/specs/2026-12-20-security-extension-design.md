@@ -78,7 +78,7 @@ every row of the isolation catalog fails for it, on one machine, through
 - **Two existing bugs are fixed here:** new-resource XID validation in every
   creation handler, and MIT-SHM `Attach` permissions. They are the first PR,
   one commit each.
-- **One PR per plan**; credential issue last.
+- **One PR per part**, also when a part has several plans; credential issue last.
 - **Documentation** includes how to get untrusted forwarding from `ssh`.
 
 ## Goals
@@ -1333,12 +1333,12 @@ RECORD future-clients session keeps recording across activation.
 Test-size rule applies: one check per table row, tests at most 3× production
 per plan.
 
-## Plans (one PR each)
+## Plans (one PR per part)
 
 - **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
   permissions, one commit each. Independent of the policy.
 - **Pixel prototypes.** Done 2026-12-29 (Pixels): separate storage.
-- **S2 — policy, visible extensions, objects, invisibility.** Three plans, one PR each: S2a, the policy and
+- **S2 — policy, visible extensions, objects, invisibility.** Three plans, one PR: S2a, the policy and
   request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
   references across trust (amendments 5 and 16, rules 2 and 3); S2c, invisibility and reply
   filters (amendments 6 to 9, rule 7). Together: Amendments 1, 2,
