@@ -666,7 +666,7 @@ fn operand_errors_before_the_id() {
     state.install_access_policy(Arc::new(
         extensions::RecordingExtensionPolicy::denying_resource(
             calls,
-            ResourceId(UNREDIRECTED),
+            ResourceId(UNMAPPED),
             Some(AccessMode::GET_ATTR),
             deny,
         ),
@@ -677,7 +677,7 @@ fn operand_errors_before_the_id() {
         &mut peer,
         13,
         ops,
-        &words(&[UNREDIRECTED, OTHER_ID]),
+        &words(&[UNMAPPED, OTHER_ID]),
     );
     assert_eq!(x_error(&out, deny.code, deny.value, ops.0, ops.1), None);
 }
@@ -741,6 +741,7 @@ fn refused_request_closes_its_fd() {
 #[test]
 fn present_select_input_mask_zero_frees_the_id() {
     const EID: u32 = BASE + 10;
+    const OTHER_WINDOW: u32 = BASE + 11;
     let (mut state, mut backend, mut peer) = setup_client_and_counter(BASE + 1);
     let ops = (PRESENT_MAJOR, x11pres::SELECT_INPUT);
     assert_no_error(
@@ -754,6 +755,20 @@ fn present_select_input_mask_zero_frees_the_id() {
         ),
         "select",
     );
+    setup_mapped_window(&mut state, OTHER_WINDOW, false);
+    let out = send(
+        &mut state,
+        &mut backend,
+        &mut peer,
+        14,
+        ops,
+        &words(&[EID, OTHER_WINDOW, 0]),
+    );
+    assert_eq!(
+        x_error(&out, x11::error::BAD_MATCH, EID, ops.0, ops.1),
+        None
+    );
+    assert!(state.present_event_selections.contains_key(&EID));
     assert_no_error(
         &send(
             &mut state,
@@ -776,6 +791,18 @@ fn present_select_input_mask_zero_frees_the_id() {
         ),
         "CreatePixmap",
     );
+    // Mask 0 on an unknown ID asks neither the ID check nor the policy.
+    state.install_access_policy(Arc::new(
+        extensions::RecordingExtensionPolicy::denying_resource(
+            Arc::new(Mutex::new(Vec::new())),
+            ResourceId(OTHER_ID),
+            Some(AccessMode::CREATE),
+            DenyError {
+                code: x11::error::BAD_ACCESS,
+                value: 0,
+            },
+        ),
+    ));
     assert_no_error(
         &send(
             &mut state,
@@ -783,7 +810,7 @@ fn present_select_input_mask_zero_frees_the_id() {
             &mut peer,
             13,
             ops,
-            &words(&[BASE + 11, ROOT_WINDOW.0, 0]),
+            &words(&[OTHER_ID, ROOT_WINDOW.0, 0]),
         ),
         "unknown mask 0",
     );
