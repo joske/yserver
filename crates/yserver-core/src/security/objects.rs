@@ -25,20 +25,51 @@ pub(super) fn filter_selection(is_root: bool, kind: SelectionKind, mask: u64) ->
 }
 
 pub(super) fn root_mode(request: RequestOpcodes) -> Option<AccessMode> {
+    use crate::nested::{
+        RANDR_MAJOR_OPCODE as RANDR, SHAPE_MAJOR_OPCODE as SHAPE, SYNC_MAJOR_OPCODE as SYNC,
+        XFIXES_MAJOR_OPCODE as XFIXES, XI2_MAJOR_OPCODE as XI, XINERAMA_MAJOR_OPCODE as XINERAMA,
+    };
+    use yserver_protocol::x11::{randr as rr, shape, sync, xfixes, xinerama};
     match (request.major, request.minor) {
+        // CreateWindow, ReparentWindow
         (1 | 7, 0) => Some(AccessMode::ADD),
+        // DestroyWindow
         (4, 0) => Some(AccessMode::REMOVE),
-        (2, 0) | (128, 4) | (137, 6 | 46) | (141, 6) => Some(AccessMode::RECEIVE),
+        // ChangeWindowAttributes; XI SelectExtensionEvent, XISelectEvents
+        (2, 0)
+        | (RANDR, rr::RR_SELECT_INPUT)
+        | (XI, 6 | 46)
+        | (SHAPE, shape::SELECT_INPUT) => Some(AccessMode::RECEIVE),
+        // GetWindowAttributes, GetGeometry, QueryPointer, TranslateCoordinates,
+        // CreatePixmap, CreateGC, CreateColormap, ListInstalledColormaps, QueryBestSize
         (3 | 14 | 38 | 40 | 53 | 55 | 78 | 83 | 97, 0)
-        | (128, 5 | 6 | 8 | 25 | 31 | 32 | 42)
+        | (
+            RANDR,
+            rr::RR_GET_SCREEN_INFO
+            | rr::RR_GET_SCREEN_SIZE_RANGE
+            | rr::RR_GET_SCREEN_RESOURCES
+            | rr::RR_GET_SCREEN_RESOURCES_CURRENT
+            | rr::RR_GET_OUTPUT_PRIMARY
+            | rr::RR_GET_PROVIDERS
+            | rr::RR_GET_MONITORS,
+        )
+        // RENDER QueryFilters
         | (133, 29)
-        | (137, 40 | 60)
-        | (140, 2)
-        | (142, 14)
-        | (151, 1..=3) => Some(AccessMode::GET_ATTR),
+        // XIQueryPointer, XIGetSelectedEvents
+        | (XI, 40 | 60)
+        | (XFIXES, xfixes::SELECT_SELECTION_INPUT)
+        | (SYNC, sync::CREATE_FENCE)
+        | (
+            XINERAMA,
+            xinerama::GET_STATE | xinerama::GET_SCREEN_COUNT | xinerama::GET_SCREEN_SIZE,
+        ) => Some(AccessMode::GET_ATTR),
+        // QueryTree
         (15, 0) => Some(AccessMode::LIST),
+        // ChangeProperty, DeleteProperty
         (18 | 19, 0) => Some(AccessMode::SET_PROP),
+        // GetProperty
         (20, 0) => Some(AccessMode::GET_PROP),
+        // ListProperties
         (21, 0) => Some(AccessMode::LIST_PROP),
         _ => None,
     }
