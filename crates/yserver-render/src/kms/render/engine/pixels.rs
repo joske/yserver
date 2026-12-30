@@ -103,8 +103,9 @@ pub(super) fn unpack_to_staging(
                 unsafe {
                     let dst = dst_ptr.add(row as usize * row_dst_bytes);
                     for col in 0..dst_w as usize {
-                        let byte = row_src[col / 2];
-                        let nibble = if col % 2 == 0 {
+                        let nibble_index = sx as usize + col;
+                        let byte = row_src[nibble_index / 2];
+                        let nibble = if nibble_index.is_multiple_of(2) {
                             byte & 0x0f
                         } else {
                             (byte >> 4) & 0x0f

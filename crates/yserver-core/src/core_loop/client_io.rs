@@ -626,10 +626,8 @@ pub(crate) mod tests {
             let _ = drain_outbound(&mut c).unwrap();
             match crate::unix_fd::recv_with_fds(&mut b, &mut buf) {
                 Ok((n, fds)) => {
-                    for fd in fds {
+                    for _fd in fds {
                         fd_offsets.push(received.len());
-                        // SAFETY: received for this test, closed once.
-                        unsafe { libc::close(fd) };
                     }
                     received.extend_from_slice(&buf[..n]);
                 }

@@ -254,9 +254,9 @@ fn depth32_unpack_is_memcpy() {
 
 #[test]
 fn depth4_unpack_and_pack_follow_nibble_layout() {
-    let src = vec![0x21u8, 0x00, 0x00, 0x00];
+    let src = vec![0x21u8, 0x43, 0x00, 0x00];
     let src_extent = vk::Extent2D {
-        width: 2,
+        width: 4,
         height: 1,
     };
     let mut out = vec![0u8; 2];
@@ -265,4 +265,7 @@ fn depth4_unpack_and_pack_follow_nibble_layout() {
 
     let packed = pack_from_storage(&out, 2, 1, 4).unwrap();
     assert_eq!(packed, vec![0x21, 0x00, 0x00, 0x00]);
+
+    unpack_to_staging(&src, src_extent, 1, 0, 2, 1, 4, out.as_mut_ptr()).unwrap();
+    assert_eq!(out, vec![0x02, 0x03]);
 }
