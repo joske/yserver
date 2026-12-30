@@ -125,6 +125,16 @@ pub struct ResourceTarget {
     pub owner: Option<ClientId>,
 }
 
+/// The event-selection mechanism asking a policy to filter a window mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionKind {
+    Core,
+    Xi1Class(u32),
+    Xi2,
+    Randr,
+    Shape,
+}
+
 /// The window or other target that gives an event its access-control context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventSubject {
@@ -238,11 +248,35 @@ pub enum Admission {
     Internal,
 }
 
+impl Admission {
+    /// Whether this admission came from a generated untrusted credential.
+    #[must_use]
+    pub const fn is_untrusted(&self) -> bool {
+        matches!(
+            self,
+            Self::Cookie {
+                source: CredentialSource::Generated {
+                    trust: Trust::Untrusted,
+                },
+                ..
+            }
+        )
+    }
+}
+
+/// Trust level of a generated credential.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Trust {
+    Trusted,
+    Untrusted,
+}
+
 /// Where an accepted cookie came from.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CredentialSource {
     File,
     Session,
+    Generated { trust: Trust },
 }
 
 /// An opaque process-local identifier for an accepted credential.
@@ -320,6 +354,28 @@ impl<'a> AccessContext<'a> {
 /// An ordered, synchronous access policy. Methods run inline on the core loop
 /// and must do no I/O or blocking wait.
 pub trait AccessPolicy: Send + Sync {
+    /// Whether this policy currently participates in access checks.
+    /// Inactive policies still receive lifecycle notifications.
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    /// Decide whether a core request may be dispatched.
+    fn core_dispatch(&self, _ctx: &AccessContext<'_>, _client: ClientId, _opcode: u8) -> Decision {
+        Decision::Allow
+    }
+
+    /// Whether a denial of `opcodes` should be reported as a status reply
+    /// rather than an X error.
+    fn fail_with_status(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _opcodes: RequestOpcodes,
+    ) -> bool {
+        false
+    }
+
     fn server(&self, _ctx: &AccessContext<'_>, _client: ClientId, _mode: AccessMode) -> Decision {
         Decision::Allow
     }
@@ -413,6 +469,18 @@ pub trait AccessPolicy: Send + Sync {
         _events: &EventBatch<'_>,
     ) -> Decision {
         Decision::Allow
+    }
+
+    /// Filter an event selection on `window`; `None` refuses it.
+    fn filter_selection(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _window: ResourceId,
+        _kind: SelectionKind,
+        mask: u64,
+    ) -> Option<u64> {
+        Some(mask)
     }
 
     fn client_connected(

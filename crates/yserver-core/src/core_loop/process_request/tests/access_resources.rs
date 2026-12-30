@@ -2736,9 +2736,8 @@ fn destroy_subwindows_bulk_unmap_ignores_hide() {
 }
 
 #[test]
-fn map_window_denied_show_returns_success_and_maps_nothing() {
-    // Mutation: report the MapWindow SHOW denial as an X error; this request must instead succeed
-    // without mapping or notifying.
+fn map_window_denied_show_is_an_error_and_maps_nothing() {
+    // Xorg `dix/dispatch.c:912`: the window lookup asks for SHOW.
     let mut fixture = window_access_fixture();
     fixture
         .state
@@ -2768,10 +2767,9 @@ fn map_window_denied_show_returns_success_and_maps_nothing() {
         &words(&[fixture.window.0]),
     );
 
-    assert!(
-        bytes.is_empty(),
-        "denied MapWindow has no error or MapNotify"
-    );
+    // One error packet: no MapNotify either.
+    assert_eq!(bytes.len(), 32);
+    assert_x11_error(&bytes, x11::error::BAD_VALUE, 0x55, 8, 80);
     assert_eq!(
         fixture
             .state

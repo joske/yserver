@@ -187,10 +187,15 @@ pub(super) fn handle_composite_request(
             } else {
                 Vec::new()
             };
+            let untrusted = super::client_is_untrusted(state, client_id);
             let redirects = &mut state.composite_redirects;
+            if redirect && untrusted {
+                redirects.mark_untrusted(client_id);
+            }
             let ok = match (redirect, subwindows) {
                 // Only one Manual redirect per window or subwindows list,
-                // whichever client holds it (compalloc.c:155-158, :336-339):
+                // whichever client holds it (compalloc.c:155-158, :336-339),
+                // except that an untrusted one does not refuse a trusted one:
                 // muffin probes RedirectWindow(frame, Manual) after its own
                 // RedirectSubwindows(root, Manual) and expects BadAccess.
                 (true, false) => redirects.redirect_window(window, record).is_ok(),

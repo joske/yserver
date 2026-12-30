@@ -266,8 +266,12 @@ implemented.
 
 Access control is a layer of checks on what connected clients may do. One
 `AccessPolicy` trait ([`crates/yserver-core/src/access.rs`](../crates/yserver-core/src/access.rs))
-defines nine checks: server, extension access, extension dispatch, resource,
-device, client, property, send, and receive. It also receives the lifecycle
+defines ten checks: server, extension access, extension dispatch, core
+dispatch, resource, device, client, property, send, and receive. A policy says
+with `is_active` whether it takes part in them now, and with
+`fail_with_status` whether a refused request that has a failed status answers
+that status instead of an error, or does nothing if it has no reply. With `filter_selection` it may keep only part of
+the events a client selects on a window. It also receives the lifecycle
 notifications `client_connected`, `connection_gone`, `owner_gone`, and
 `generation_ended`. Checks use the `AccessMode` bits; policies run in list
 order, and the first denial wins.
@@ -292,7 +296,7 @@ its site” table):
 - A listed entry can be omitted, or a delivery can be skipped.
 - A few replies are cleared instead of refused.
 
-With no policy installed, access checks return before doing any work, and the
+With no active policy, access checks return before doing any work, and the
 access sites leave each reply, reply order, and error unchanged.
 
 A new extension, request, or event path is designed together with its access
@@ -301,10 +305,11 @@ and denial outcomes; its implementation adds those checks with tests. A
 handler or event producer without access sites is a review question.
 
 The access-control layer is complete: its series ends with the client checks,
-and every site above is in place. It provides the checks, not a policy, and no
-policy is installed in production yet. The first one is the SECURITY extension,
-which has its own [design](superpowers/specs/2026-12-20-security-extension-design.md)
-and its own series of PRs. It decides extension by extension what an untrusted
+and every site above is in place. It provides the checks, not a policy. The
+first policy, for the SECURITY extension, is installed but stays inactive,
+because nothing can admit an untrusted client yet. SECURITY has its own
+[design](superpowers/specs/2026-12-20-security-extension-design.md) and its own
+series of PRs. It decides extension by extension what an untrusted
 client may use: it shows the ones ordinary applications need, with rules, and
 hides the rest, where Xorg shows only XC-MISC and BIG-REQUESTS. Until it lands, a client can read
 other clients' windows and observe global input. Selection notifications go

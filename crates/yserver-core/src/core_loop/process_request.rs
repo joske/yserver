@@ -345,9 +345,6 @@ fn process_request_inner(
             .last_sequence
             .store(sequence.0, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(outcome) = reject_non_local_extension_request(state, client_id, sequence, header) {
-        return outcome;
-    }
     if !x11::request_lengths::validate_core_request_length(header.opcode, header.length_units) {
         return emit_x11_error(
             state,
@@ -409,6 +406,9 @@ fn process_request_inner(
             header.opcode,
         );
     }
+    if let Some(outcome) = reject_non_local_extension_request(state, client_id, sequence, header) {
+        return outcome;
+    }
     // Phase F: variable-length opcodes need content-derived exact-length
     // validation (the spec's `length one less/greater than the minimum
     // required to contain the request` xts probes).
@@ -441,6 +441,25 @@ fn process_request_inner(
             0,
             header.opcode,
         );
+    }
+    if matches!(header.opcode, 1..=119 | 127)
+        && state.policies_installed()
+        && let Decision::Deny(_) =
+            state.check_core_dispatch(client_id, header.opcode, Some(access_request))
+    {
+        return emit_x11_error(
+            state,
+            client_id,
+            sequence,
+            x11::error::BAD_ACCESS,
+            0,
+            header.opcode,
+        );
+    }
+    if matches!(header.opcode, 36 | 107 | 115)
+        && state.denied_with_status(client_id, access_request)
+    {
+        return Ok(RequestOutcome::Handled);
     }
     // ChangeKeyboardControl asks MANAGE once on yserver's shared master
     // keyboard after exact sizing and once the mask is present; Xorg checks
@@ -1500,6 +1519,15 @@ pub(super) fn validate_arbitrary_client_if_present(
         Decision::Allow => Ok(()),
         Decision::Deny(error) => Err((error.code, error.value)),
     }
+}
+
+/// Whether a client connected as untrusted, for a check the policy cannot make
+/// because the object does not exist.
+pub(super) fn client_is_untrusted(state: &ServerState, client: ClientId) -> bool {
+    state
+        .clients
+        .get(&client.0)
+        .is_some_and(|c| c.admission.is_untrusted())
 }
 
 /// Check an operand whose historical validation is missing, without

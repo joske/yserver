@@ -234,14 +234,31 @@ pub(super) fn handle_randr_select_input(
                 ResourceKind::Window,
                 AccessMode::RECEIVE
             );
-            if req.enable == 0 {
-                state
-                    .randr_select_masks
-                    .remove(&(client_id.0, ResourceId(req.window)));
+            let window = ResourceId(req.window);
+            let Some(filtered) = state.filter_selection(
+                client_id,
+                window,
+                crate::access::SelectionKind::Randr,
+                u64::from(req.enable),
+                Some(request),
+            ) else {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_ACCESS,
+                    req.window,
+                    u16::from(minor),
+                    RANDR_MAJOR_OPCODE,
+                );
+            };
+            let enable = filtered as u16;
+            if enable == 0 {
+                state.randr_select_masks.remove(&(client_id.0, window));
             } else {
                 state
                     .randr_select_masks
-                    .insert((client_id.0, ResourceId(req.window)), req.enable);
+                    .insert((client_id.0, window), enable);
             }
         }
     }
@@ -520,6 +537,13 @@ pub(super) fn set_screen_config(
     if body.len() != if has_rate { 20 } else { 16 } {
         return error(state, x11::error::BAD_LENGTH, 0);
     }
+    let request = RequestOpcodes {
+        major: RANDR_MAJOR_OPCODE,
+        minor: x11randr::RR_SET_SCREEN_CONFIG,
+    };
+    if state.denied_with_status(client_id, request) {
+        return status_reply(state, STATUS_FAILED);
+    }
     // A DRAWABLE, not a window (`dixLookupDrawable`): a pixmap resolves to
     // its screen, and an unknown xid is BadDrawable (measured with
     // `tools/randr-probe`).
@@ -528,10 +552,6 @@ pub(super) fn set_screen_config(
     if state.resources.window(id).is_none() && state.resources.pixmap(id).is_none() {
         return error(state, x11::error::BAD_DRAWABLE, drawable);
     }
-    let request = RequestOpcodes {
-        major: RANDR_MAJOR_OPCODE,
-        minor: x11randr::RR_SET_SCREEN_CONFIG,
-    };
     let kind = if state.resources.window(id).is_some() {
         ResourceKind::Window
     } else {

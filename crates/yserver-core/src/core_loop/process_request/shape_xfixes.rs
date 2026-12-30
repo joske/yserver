@@ -338,6 +338,21 @@ fn handle_shape_request_ops(
     let access_request = RequestOpcodes::for_request(header);
     macro_rules! check_resource {
         ($id:expr, $kind:expr, $mode:expr) => {
+            if $kind == ResourceKind::Window
+                && $mode == AccessMode::SET_ATTR
+                && state.resources.window($id).is_none()
+                && super::client_is_untrusted(state, client_id)
+            {
+                return emit_x11_error_with_minor(
+                    state,
+                    client_id,
+                    sequence,
+                    x11::error::BAD_WINDOW,
+                    $id.0,
+                    u16::from(minor),
+                    header.opcode,
+                );
+            }
             super::return_on_access_denial!(
                 super::validate_resource_if_present(
                     state,
@@ -373,6 +388,7 @@ fn handle_shape_request_ops(
         x11shape::RECTANGLES => {
             if let Some((req, rects)) = x11shape::parse_rectangles_request(body) {
                 let window = ResourceId(req.dest);
+                check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 // `ProcShapeRectangles`: an ordering outside the four is
                 // BadValue, rects not in the claimed order BadMatch.
                 if req.ordering > x11shape::ORDERING_YX_BANDED {
@@ -397,7 +413,6 @@ fn handle_shape_request_ops(
                         header.opcode,
                     );
                 }
-                check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 debug!(
                     "client {} SHAPE::Rectangles dest=0x{:x} kind={} op={} off=({},{}) nrects={}",
                     client_id.0,
@@ -591,8 +606,25 @@ fn handle_shape_request_ops(
             if let Some(req) = x11shape::parse_select_input_request(body) {
                 let window = ResourceId(req.window);
                 check_resource!(window, ResourceKind::Window, AccessMode::RECEIVE);
+                let Some(filtered) = state.filter_selection(
+                    client_id,
+                    window,
+                    crate::access::SelectionKind::Shape,
+                    u64::from(req.enable),
+                    Some(access_request),
+                ) else {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_ACCESS,
+                        req.window,
+                        u16::from(minor),
+                        header.opcode,
+                    );
+                };
                 let key = (client_id.0, window);
-                if req.enable {
+                if filtered != 0 {
                     state.shape_select_masks.insert(key, true);
                 } else {
                     state.shape_select_masks.remove(&key);
@@ -1814,6 +1846,19 @@ pub(super) fn handle_xfixes_request(
         x11xfixes::SET_WINDOW_SHAPE_REGION => {
             if let Some(req) = x11xfixes::parse_set_window_shape_region(body) {
                 let window = ResourceId(req.dest);
+                if state.resources.window(window).is_none()
+                    && super::client_is_untrusted(state, client_id)
+                {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_WINDOW,
+                        req.dest,
+                        u16::from(minor),
+                        header.opcode,
+                    );
+                }
                 check_resource!(window, ResourceKind::Window, AccessMode::SET_ATTR);
                 check_resource!(
                     ResourceId(req.region),

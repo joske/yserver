@@ -16,6 +16,7 @@ pub mod randr;
 pub(crate) mod region;
 pub mod resources;
 pub mod rootless;
+pub mod security;
 pub mod server;
 pub mod transport;
 #[cfg(unix)]

@@ -10,6 +10,8 @@ pub(crate) enum ExtensionHook {
     Server,
     Access,
     Dispatch,
+    CoreDispatch,
+    FailWithStatus,
     Resource,
     Device,
     Client,
@@ -52,6 +54,9 @@ pub(super) struct RecordingExtensionPolicy {
     custom_decision: Option<Arc<CustomDecision>>,
     resource_extension: Option<String>,
     record_calls: bool,
+    pub(super) active: bool,
+    pub(super) deny_core_dispatch: Option<DenyError>,
+    pub(super) lifecycle: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl RecordingExtensionPolicy {
@@ -65,6 +70,9 @@ impl RecordingExtensionPolicy {
             custom_decision: None,
             resource_extension: None,
             record_calls: true,
+            active: true,
+            deny_core_dispatch: None,
+            lifecycle: None,
         }
     }
 
@@ -80,14 +88,9 @@ impl RecordingExtensionPolicy {
             )
         });
         Self {
-            decision: Decision::Allow,
-            calls,
-            resource_denial: None,
-            deny_all_resources: None,
-            deny_resources_not_owned_by_requester: None,
             custom_decision: Some(custom_decision),
             resource_extension: Some(resource_extension.into()),
-            record_calls: true,
+            ..Self::new(Decision::Allow, calls)
         }
     }
 
@@ -96,14 +99,9 @@ impl RecordingExtensionPolicy {
         decide: impl Fn(usize, ExtensionHook) -> Decision + Send + Sync + 'static,
     ) -> Self {
         Self {
-            decision: Decision::Allow,
-            calls: Arc::new(Mutex::new(Vec::new())),
-            resource_denial: None,
-            deny_all_resources: None,
-            deny_resources_not_owned_by_requester: None,
             custom_decision: Some(Arc::new(move |index, _recorded, hook| decide(index, hook))),
-            resource_extension: None,
             record_calls: false,
+            ..Self::new(Decision::Allow, Arc::new(Mutex::new(Vec::new())))
         }
     }
 
@@ -114,14 +112,8 @@ impl RecordingExtensionPolicy {
         error: DenyError,
     ) -> Self {
         Self {
-            decision: Decision::Allow,
-            calls,
             resource_denial: Some((id, mode, error)),
-            deny_all_resources: None,
-            deny_resources_not_owned_by_requester: None,
-            custom_decision: None,
-            resource_extension: None,
-            record_calls: true,
+            ..Self::new(Decision::Allow, calls)
         }
     }
 
@@ -130,14 +122,8 @@ impl RecordingExtensionPolicy {
         error: DenyError,
     ) -> Self {
         Self {
-            decision: Decision::Allow,
-            calls,
-            resource_denial: None,
             deny_all_resources: Some(error),
-            deny_resources_not_owned_by_requester: None,
-            custom_decision: None,
-            resource_extension: None,
-            record_calls: true,
+            ..Self::new(Decision::Allow, calls)
         }
     }
 
@@ -146,14 +132,8 @@ impl RecordingExtensionPolicy {
         error: DenyError,
     ) -> Self {
         Self {
-            decision: Decision::Allow,
-            calls,
-            resource_denial: None,
-            deny_all_resources: None,
             deny_resources_not_owned_by_requester: Some(error),
-            custom_decision: None,
-            resource_extension: None,
-            record_calls: true,
+            ..Self::new(Decision::Allow, calls)
         }
     }
 
@@ -241,6 +221,74 @@ impl RecordingExtensionPolicy {
 }
 
 impl AccessPolicy for RecordingExtensionPolicy {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn core_dispatch(&self, ctx: &AccessContext<'_>, client: ClientId, _opcode: u8) -> Decision {
+        let Some(error) = self.deny_core_dispatch else {
+            return Decision::Allow;
+        };
+        self.check(
+            ExtensionHook::CoreDispatch,
+            ctx,
+            client,
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Decision::Deny(error)
+    }
+
+    fn fail_with_status(
+        &self,
+        ctx: &AccessContext<'_>,
+        client: ClientId,
+        _opcodes: RequestOpcodes,
+    ) -> bool {
+        self.deny_core_dispatch.is_some_and(|_| {
+            self.check(
+                ExtensionHook::FailWithStatus,
+                ctx,
+                client,
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            true
+        })
+    }
+
+    fn client_connected(
+        &self,
+        _ctx: &AccessContext<'_>,
+        _client: ClientId,
+        _peer: &crate::peer::PeerIdentity,
+        _admission: &crate::access::Admission,
+    ) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.lock().unwrap().push("client_connected");
+        }
+    }
+
+    fn owner_gone(&self, _client: ClientId) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.lock().unwrap().push("owner_gone");
+        }
+    }
+
     fn server(&self, ctx: &AccessContext<'_>, client: ClientId, mode: AccessMode) -> Decision {
         self.check(
             ExtensionHook::Server,
@@ -476,7 +524,7 @@ fn revocable_extension_policy(
     })
 }
 
-fn query_extension_body(name: &str) -> Vec<u8> {
+pub(super) fn query_extension_body(name: &str) -> Vec<u8> {
     let name = name.as_bytes();
     let mut body = Vec::with_capacity(4 + name.len().div_ceil(4) * 4);
     body.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
@@ -529,7 +577,7 @@ fn list_extensions(state: &mut ServerState, backend: &mut RecordingBackend) -> V
     read_all_available(&mut peer)
 }
 
-fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
+pub(super) fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
     assert_eq!(reply.first(), Some(&1), "ListExtensions must reply");
     let name_count = usize::from(reply[1]);
     let extra_units = u32::from_le_bytes(reply[4..8].try_into().unwrap()) as usize;
@@ -549,7 +597,7 @@ fn names_from_list_reply(reply: &[u8]) -> Vec<String> {
     names
 }
 
-fn absent_query_reply(reply: &[u8]) {
+pub(super) fn absent_query_reply(reply: &[u8]) {
     assert_eq!(reply.len(), 32);
     assert_eq!(reply[0], 1, "reply, not error");
     assert_eq!(
@@ -559,7 +607,7 @@ fn absent_query_reply(reply: &[u8]) {
     );
 }
 
-fn dispatch_error(reply: &[u8], sequence: u16, minor: u16, major: u8) {
+pub(super) fn dispatch_error(reply: &[u8], sequence: u16, minor: u16, major: u8) {
     assert_eq!(reply.len(), 32, "one X error packet");
     assert_eq!(reply[0], 0, "error packet");
     assert_eq!(reply[1], x11::error::BAD_REQUEST, "BadRequest");
@@ -1185,103 +1233,160 @@ fn extension_dispatch_asks_with_client_name_and_opcodes() {
 }
 
 #[test]
-fn transport_gate_and_max_length_answer_before_the_dispatch_check() {
-    // Mutation: move the dispatch check above the locality gate; DRI3 must keep BadMatch and make
-    // no policy call.
-    let dri3_major = crate::nested::EXTENSIONS
+fn inactive_policy_is_only_notified() {
+    use super::access_notify_support::{NotifyFixture, create_notify_window};
+    let window = ResourceId(0x0010_0001);
+    let render = crate::nested::EXTENSIONS
         .iter()
-        .find(|extension| extension.name == "DRI3")
+        .find(|e| e.name == "RENDER")
         .unwrap()
         .major_opcode;
-    let dri3_body = [0u8; 8];
+    let query = query_extension_body("XFIXES");
+    let run = |f: &mut NotifyFixture| {
+        f.dispatch(ClientId(1), 1, 98, 0, &query);
+        f.dispatch(ClientId(1), 2, render, 0, &[0, 11, 0, 0, 0, 0, 0, 0]);
+        f.dispatch(ClientId(1), 3, 14, 0, &window.0.to_le_bytes());
+        // GetFontPath asks without looking at `policies_installed` first.
+        f.dispatch(ClientId(1), 4, 52, 0, &[]);
+        f.drain(ClientId(1))
+    };
 
-    let mut baseline_state = ServerState::new();
-    let mut baseline_peer = install_client(&mut baseline_state, 1);
-    baseline_state.clients.get_mut(&1).unwrap().is_local = false;
-    baseline_state.clients.get_mut(&1).unwrap().fd_passing = false;
-    dispatch_extension_request(
-        &mut baseline_state,
-        &mut RecordingBackend::new(),
-        ClientId(1),
-        1,
-        dri3_major,
-        0,
-        &dri3_body,
-    );
-    let baseline_gate = read_all_available(&mut baseline_peer);
+    let mut base = NotifyFixture::new();
+    create_notify_window(&mut base, ClientId(1), window, 8, 8);
+    let expected = run(&mut base);
 
-    let mut state = ServerState::new();
-    let mut peer = install_client(&mut state, 1);
-    state.clients.get_mut(&1).unwrap().is_local = false;
-    state.clients.get_mut(&1).unwrap().fd_passing = false;
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    state.install_access_policy(Arc::new(RecordingExtensionPolicy::new(
-        Decision::Deny(DenyError {
-            code: x11::error::BAD_VALUE,
-            value: 0x55,
-        }),
-        Arc::clone(&calls),
-    )));
-    dispatch_extension_request(
-        &mut state,
-        &mut RecordingBackend::new(),
+    let mut f = NotifyFixture::new();
+    create_notify_window(&mut f, ClientId(1), window, 8, 8);
+    let deny = DenyError {
+        code: x11::error::BAD_VALUE,
+        value: 0x55,
+    };
+    let (calls, lifecycle) = (Arc::default(), Arc::default());
+    let mut policy = RecordingExtensionPolicy::new(Decision::Deny(deny), Arc::clone(&calls));
+    (policy.active, policy.deny_core_dispatch, policy.lifecycle) =
+        (false, Some(deny), Some(Arc::clone(&lifecycle)));
+    f.state.install_access_policy(Arc::new(policy));
+
+    let (peer, admission) = (f.state.clients[&1].peer, f.state.clients[&1].admission);
+    f.state
+        .notify_policies(|p, ctx| p.client_connected(ctx, ClientId(1), &peer, &admission));
+    assert!(!f.state.policies_installed());
+    assert_eq!(run(&mut f), expected);
+    assert!(!f.state.denied_with_status(
         ClientId(1),
-        1,
-        dri3_major,
-        0,
-        &dri3_body,
+        RequestOpcodes {
+            major: 26,
+            minor: 0
+        }
+    ));
+    crate::core_loop::process_disconnect::process_disconnect(
+        &mut f.state,
+        &mut f.backend,
+        ClientId(1),
     );
-    let gate = read_all_available(&mut peer);
-    assert_eq!(gate, baseline_gate);
-    assert_eq!(gate[1], x11::error::BAD_MATCH);
     assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *lifecycle.lock().unwrap(),
+        ["client_connected", "owner_gone"]
+    );
+}
 
-    let mut baseline_state = ServerState::new();
-    let mut baseline_peer = install_client(&mut baseline_state, 1);
-    let mut baseline_backend = RecordingBackend::new();
-    process_request(
-        &mut baseline_state,
-        &mut baseline_backend,
-        ClientId(1),
-        SequenceNumber(2),
-        RequestHeader {
-            opcode: dri3_major,
-            data: 0,
-            length_units: 65_536,
-        },
-        &dri3_body,
-        None,
-    )
-    .unwrap();
-    let baseline_length = read_all_available(&mut baseline_peer);
+#[test]
+fn dispatch_denial_precedes_transport() {
+    use crate::nested::{DRI3_MAJOR_OPCODE, XF86VIDMODE_FIRST_ERROR, XF86VIDMODE_MAJOR_OPCODE};
+    use yserver_protocol::x11::{dri3, mit_shm, xf86vidmode as vm};
 
-    let mut state = ServerState::new();
-    let mut peer = install_client(&mut state, 1);
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let rows = [
+        (DRI3_MAJOR_OPCODE, dri3::OPEN, x11::error::BAD_MATCH),
+        (130, mit_shm::ATTACH, x11::error::BAD_REQUEST),
+        (130, mit_shm::ATTACH_FD, x11::error::BAD_MATCH),
+        (130, mit_shm::CREATE_SEGMENT, x11::error::BAD_ALLOC),
+        (
+            XF86VIDMODE_MAJOR_OPCODE,
+            vm::SWITCH_TO_MODE,
+            XF86VIDMODE_FIRST_ERROR + vm::CLIENT_NOT_LOCAL,
+        ),
+    ];
+    let body = [0u8; 8];
+    let non_local = |state: &mut ServerState| {
+        let peer = install_client(state, 1);
+        let c = state.clients.get_mut(&1).unwrap();
+        (c.is_local, c.fd_passing) = (false, false);
+        peer
+    };
+    let (mut base, mut state) = (ServerState::new(), ServerState::new());
+    let (mut base_peer, mut peer) = (non_local(&mut base), non_local(&mut state));
+    let calls = Arc::default();
+    let deny = Decision::Deny(DenyError {
+        code: x11::error::BAD_VALUE,
+        value: 0x55,
+    });
     state.install_access_policy(Arc::new(RecordingExtensionPolicy::new(
-        Decision::Deny(DenyError {
-            code: x11::error::BAD_VALUE,
-            value: 0x55,
-        }),
+        deny,
         Arc::clone(&calls),
     )));
-    process_request(
-        &mut state,
-        &mut RecordingBackend::new(),
-        ClientId(1),
-        SequenceNumber(2),
-        RequestHeader {
-            opcode: dri3_major,
-            data: 0,
-            length_units: 65_536,
-        },
-        &dri3_body,
-        None,
-    )
-    .unwrap();
-    let length = read_all_available(&mut peer);
-    assert_eq!(length, baseline_length);
-    assert_eq!(length[1], x11::error::BAD_LENGTH);
+
+    for (i, &(maj, min, code)) in rows.iter().enumerate() {
+        let seq = u16::try_from(i + 1).unwrap();
+        dispatch_extension_request(
+            &mut state,
+            &mut RecordingBackend::new(),
+            ClientId(1),
+            seq,
+            maj,
+            min,
+            &body,
+        );
+        dispatch_error(&read_all_available(&mut peer), seq, u16::from(min), maj);
+        dispatch_extension_request(
+            &mut base,
+            &mut RecordingBackend::new(),
+            ClientId(1),
+            seq,
+            maj,
+            min,
+            &body,
+        );
+        let reply = read_all_available(&mut base_peer);
+        assert_eq!(
+            (
+                reply[1],
+                u16::from_le_bytes([reply[8], reply[9]]),
+                reply[10]
+            ),
+            (code, u16::from(min), maj)
+        );
+    }
+    assert_eq!(calls.lock().unwrap().len(), rows.len());
+    calls.lock().unwrap().clear();
+
+    for (maj, min) in [
+        (DRI3_MAJOR_OPCODE, dri3::OPEN),
+        (130, mit_shm::ATTACH),
+        (XF86VIDMODE_MAJOR_OPCODE, vm::SWITCH_TO_MODE),
+    ] {
+        for (target, p) in [(&mut base, &mut base_peer), (&mut state, &mut peer)] {
+            process_request(
+                target,
+                &mut RecordingBackend::new(),
+                ClientId(1),
+                SequenceNumber(20),
+                RequestHeader {
+                    opcode: maj,
+                    data: min,
+                    length_units: 65_536,
+                },
+                &body,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                read_all_available(p)[1],
+                x11::error::BAD_LENGTH,
+                "major={maj}"
+            );
+        }
+    }
     assert!(calls.lock().unwrap().is_empty());
 }
 

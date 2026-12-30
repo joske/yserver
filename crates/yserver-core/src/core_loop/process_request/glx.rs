@@ -15,6 +15,23 @@ use yserver_protocol::{
     x11::{ClientId, RequestHeader, ResourceId, SequenceNumber},
 };
 
+/// The window or pixmap that now has the id a GLX drawable was made from,
+/// resolved as `drawable_attributes_for` does.
+fn backing_drawable(state: &ServerState, glx_xid: u32) -> Option<(ResourceId, ResourceKind)> {
+    let d = state.glx_drawables.get(&glx_xid)?;
+    if d.kind == crate::server::GlxDrawableKind::Pbuffer && (d.width != 0 || d.height != 0) {
+        return None;
+    }
+    let id = ResourceId(d.x_drawable);
+    if state.resources.window(id).is_some() {
+        Some((id, ResourceKind::Window))
+    } else if state.resources.pixmap(id).is_some() {
+        Some((id, ResourceKind::Pixmap))
+    } else {
+        None
+    }
+}
+
 /// Build the FBConfig list returned by `GetFBConfigs`. We synthesise
 /// from each X visual (depth-24 RGB and depth-32 ARGB), double buffered,
 /// plus one visual-less, single-buffered pixmap configuration for
@@ -723,6 +740,20 @@ pub(super) fn handle_glx_request(
                         crate::nested::GLX_MAJOR_OPCODE,
                     );
                 }
+                if minor == x11glx::CREATE_WINDOW
+                    && state.resources.window(ResourceId(req.x_window)).is_none()
+                    && super::client_is_untrusted(state, client_id)
+                {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_WINDOW,
+                        req.x_window,
+                        u16::from(minor),
+                        crate::nested::GLX_MAJOR_OPCODE,
+                    );
+                }
                 // For CREATE_PIXMAP: validate the X pixmap exists.
                 // CREATE_WINDOW wraps an X window XID, which we don't
                 // validate here (windows have a different resource type).
@@ -1200,6 +1231,19 @@ pub(super) fn handle_glx_request(
                     ResourceKind::GlxDrawable,
                     AccessMode::GET_ATTR
                 );
+                if super::client_is_untrusted(state, client_id)
+                    && let Some((backing, kind)) = backing_drawable(state, xid)
+                {
+                    check_resource!(
+                        state,
+                        client_id,
+                        sequence,
+                        access_request,
+                        backing,
+                        kind,
+                        AccessMode::GET_ATTR
+                    );
+                }
             } else {
                 check_resource!(
                     state,
@@ -1333,6 +1377,19 @@ pub(super) fn handle_glx_request(
                             ResourceKind::GlxDrawable,
                             AccessMode::READ
                         );
+                        if super::client_is_untrusted(state, client_id)
+                            && let Some((backing, kind)) = backing_drawable(state, glx_drawable)
+                        {
+                            check_resource!(
+                                state,
+                                client_id,
+                                sequence,
+                                access_request,
+                                backing,
+                                kind,
+                                AccessMode::READ
+                            );
+                        }
                     }
                     if let Some(d) = state.glx_drawables.get(&glx_drawable) {
                         let x_drawable = d.x_drawable;

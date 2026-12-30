@@ -1401,8 +1401,20 @@ pub(super) fn handle_change_window_attributes(
     {
         return emit_x11_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, 2);
     }
-    let refused = crate::rootless::refuse_root_redirect(state, &mut request)
-        || exclusive_event_mask_conflict(state, client_id, &request);
+    let mut refused = crate::rootless::refuse_root_redirect(state, &mut request);
+    if !refused && let Some(mask) = request.event_mask {
+        match state.filter_selection(
+            client_id,
+            request.window,
+            crate::access::SelectionKind::Core,
+            u64::from(mask),
+            Some(access_request),
+        ) {
+            Some(filtered) => request.event_mask = Some(filtered as u32),
+            None => refused = true,
+        }
+    }
+    refused = refused || exclusive_event_mask_conflict(state, client_id, &request);
     if refused {
         request.truncate_at_event_mask();
     }
@@ -2772,7 +2784,7 @@ pub(super) fn handle_map_window(
         );
     };
 
-    if super::validate_resource_access(
+    if let Err((code, value)) = super::validate_resource_access(
         state,
         client_id,
         ResourceTarget {
@@ -2783,10 +2795,8 @@ pub(super) fn handle_map_window(
         },
         AccessMode::SHOW,
         request,
-    )
-    .is_err()
-    {
-        return Ok(RequestOutcome::Handled);
+    ) {
+        return emit_x11_error(state, client_id, sequence, code, value, 8);
     }
 
     // Per X11 protocol (Xorg `dix/window.c:2661`): "If the window is

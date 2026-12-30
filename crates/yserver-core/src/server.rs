@@ -1765,9 +1765,12 @@ impl ServerState {
         self.host_access.policies.push(policy);
     }
 
-    /// Whether at least one access policy is installed.
+    /// Whether at least one active access policy is installed.
     pub(crate) fn policies_installed(&self) -> bool {
-        !self.host_access.policies.is_empty()
+        self.host_access
+            .policies
+            .iter()
+            .any(|policy| policy.is_active())
     }
 
     fn first_denial(
@@ -1785,6 +1788,9 @@ impl ServerState {
 
         let context = crate::access::AccessContext::new(self, request);
         for policy in policies {
+            if !policy.is_active() {
+                continue;
+            }
             match ask(policy.as_ref(), &context) {
                 crate::access::Decision::Allow => {}
                 denial @ crate::access::Decision::Deny(_) => return denial,
@@ -1984,6 +1990,28 @@ impl ServerState {
         })
     }
 
+    /// Fold active policies' event-selection filters; `None` refuses the selection.
+    pub(crate) fn filter_selection(
+        &self,
+        client: ClientId,
+        window: ResourceId,
+        kind: crate::access::SelectionKind,
+        mut mask: u64,
+        request: Option<crate::access::RequestOpcodes>,
+    ) -> Option<u64> {
+        if !self.policies_installed() {
+            return Some(mask);
+        }
+        let context = crate::access::AccessContext::new(self, request);
+        for policy in &self.host_access.policies {
+            if !policy.is_active() {
+                continue;
+            }
+            mask = policy.filter_selection(&context, client, window, kind, mask)?;
+        }
+        Some(mask)
+    }
+
     /// Ask installed policies about a server operation, stopping at the first denial.
     pub(crate) fn check_server(
         &self,
@@ -2018,6 +2046,34 @@ impl ServerState {
         self.first_denial(request, |policy, context| {
             policy.extension_dispatch(context, client, extension)
         })
+    }
+
+    /// Ask active policies whether a core request may be dispatched.
+    pub(crate) fn check_core_dispatch(
+        &self,
+        client: ClientId,
+        opcode: u8,
+        request: Option<crate::access::RequestOpcodes>,
+    ) -> crate::access::Decision {
+        self.first_denial(request, |policy, context| {
+            policy.core_dispatch(context, client, opcode)
+        })
+    }
+
+    /// Whether any active policy wants a denial of `request` reported as a status reply.
+    pub(crate) fn denied_with_status(
+        &self,
+        client: ClientId,
+        request: crate::access::RequestOpcodes,
+    ) -> bool {
+        let policies = &self.host_access.policies;
+        if policies.is_empty() {
+            return false;
+        }
+        let context = crate::access::AccessContext::new(self, Some(request));
+        policies
+            .iter()
+            .any(|policy| policy.is_active() && policy.fail_with_status(&context, client, request))
     }
 
     /// Notify every installed policy in installation order.

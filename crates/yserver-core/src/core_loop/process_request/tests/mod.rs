@@ -61,6 +61,7 @@ mod randr_user_modes;
 mod region_probe;
 mod render;
 mod saver_dpms;
+mod security_objects;
 mod selection;
 mod sync;
 mod vidmode;
@@ -211,6 +212,25 @@ fn install_client(state: &mut ServerState, id: u32) -> UnixStream {
     let (writer, peer) = UnixStream::pair().unwrap();
     install_client_with_transport(state, id, crate::transport::Transport::Unix(writer));
     peer
+}
+
+fn make_untrusted(state: &mut ServerState, client: ClientId) {
+    let admission = crate::access::Admission::Cookie {
+        credential: crate::access::CredentialId::from_counter(u64::from(client.0)),
+        source: crate::access::CredentialSource::Generated {
+            trust: crate::access::Trust::Untrusted,
+        },
+    };
+    state
+        .clients
+        .get_mut(&client.0)
+        .expect("client registered")
+        .admission = admission;
+    state.notify_policies(|policy, context| {
+        if let (Some(peer), Some(admission)) = (context.peer(client), context.admission(client)) {
+            policy.client_connected(context, client, peer, admission);
+        }
+    });
 }
 
 fn tight_client(state: &mut ServerState, id: u32, base: u32) -> UnixStream {

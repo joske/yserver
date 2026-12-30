@@ -1,12 +1,15 @@
 # SECURITY extension
 
-Status: draft. SECURITY is its own series, after the access control layer
+Status: approved.
+
+SECURITY is its own series, after the access control layer
 (`2026-10-30-access-control-layer-design.md`), which PR 5 plan 3b (#422)
 closes. One spec for the series, one plan and one PR per part (see Plans).
 Revised 2026-12-27: untrusted clients see 14 extensions, not all of them.
 Revised 2026-12-29 after the maintainer's review of #426: Xorg's reply wherever
 it costs no isolation, the pixel mechanism decided by prototypes, KMS and
-headless first, `host_x11` out.
+headless first, `host_x11` out. The prototypes chose separate storage the same
+day (Pixels).
 
 ## Why
 
@@ -68,16 +71,16 @@ every row of the isolation catalog fails for it, on one machine, through
   trees therefore only ever have untrusted windows below trusted ones, never
   the reverse.
 - **Untrusted readers never obtain trusted pixels.** Nothing an untrusted client
-  reads, copies or exports contains them. Whether that is done with separate
-  storage or by censoring reads is decided by two prototypes before S5 is
-  planned (2026-12-29, replacing "every untrusted window has its own storage").
+  reads, copies or exports contains them. Each untrusted window whose parent is
+  trusted has its own storage, shared with its descendants; chosen over censored
+  reads after two prototypes (2026-12-29, Pixels).
 - **Untrusted clients always close down as `DestroyAll`** (2026-12-29).
 - **Pixels are protected for untrusted readers only.** Trusted clients read
   their own objects unchanged.
 - **Two existing bugs are fixed here:** new-resource XID validation in every
   creation handler, and MIT-SHM `Attach` permissions. They are the first PR,
   one commit each.
-- **One PR per plan**; credential issue last.
+- **One PR per part**, divided between plans only if it reaches 50 files or passes 30,000 lines; credential issue last.
 - **Documentation** includes how to get untrusted forwarding from `ssh`.
 
 ## Goals
@@ -95,7 +98,8 @@ every row of the isolation catalog fails for it, on one machine, through
 - Trusted clients observe no byte change in what they do among themselves.
   Differences appear only where a trusted client meets an untrusted one, except
   the last two, which hold whoever is connected; all
-  listed here: SECURITY in `ListExtensions`; an untrusted window's unpainted
+  listed here: what a trusted client draws on its own window or the root with
+  `IncludeInferiors` does not appear over untrusted windows (Pixels); SECURITY in `ListExtensions`; an untrusted window's unpainted
   background and inherited border are the default fill (as Xorg's `forcedBG`,
   `security.c:749-751`); an untrusted window is clipped and exposed as a
   redirected window is (siblings never clip it, so occlusion produces no
@@ -124,7 +128,7 @@ every row of the isolation catalog fails for it, on one machine, through
   Picture fails with `BadAccess` (rule 2); a request over the
   maximum length to DRI3, MIT-SHM or VidMode from a client without descriptor
   passing or from another machine answers `BadLength` before the locality
-  error, as Xorg (amendment 14); and, if S5a is built, a window that a client
+  error, as Xorg (amendment 14); and a window that a client
   redirected Automatic inside a redirected ancestor appears in that ancestor's
   storage, as in Xorg, where today it is black.
 
@@ -186,12 +190,11 @@ outcome are updated in the same commit:
 4. **Event facts.** `PropertyNotify` descriptions carry the property atom;
    XI2 `DeviceChanged` and raw events carry their device id, and raw events their
    cause (rule 6, "Input provenance").
-5. **Subscription mask.** The `RECEIVE` checks made while registering a
-   selection in core `CreateWindow`/`ChangeWindowAttributes`, XI1
-   `SelectExtensionEvent`, XI2 `XISelectEvents` and RANDR `SelectInput` carry
-   the requested mask bits in `AccessContext`. A second hook,
-   `AccessPolicy::filter_selection(ctx, client, window, events) -> events`, default
-   identity, runs after the request's own validation (`BadValue`, `BadMatch`,
+5. **Subscription mask.** A hook,
+   `AccessPolicy::filter_selection(ctx, client, window, kind, mask) -> Option<mask>`,
+   default identity, narrows the selections of core `ChangeWindowAttributes`, XI1
+   `SelectExtensionEvent`, XI2 `XISelectEvents`, RANDR `SelectInput` and SHAPE
+   `SelectInput`; `None` refuses one. It runs after the request's own validation (`BadValue`, `BadMatch`,
    `BadDevice`, `BadClass`) and before the exclusive-selection check and storage
    (rule 4). `RECEIVE` stays where it is and allows.
 6. **Lookups on `AccessContext`.** `selection_owner(atom)`,
@@ -270,12 +273,16 @@ outcome are updated in the same commit:
     `AccessPolicy::fail_with_status(ctx, client, opcodes) -> bool`, default false,
     asked by the requests of rule 1's "Denied with a status" right after their
     length validation, before any operand or access check. True answers the failed
-    reply. The rest of the layer keeps its rule that a denial code is never turned
+    reply, or, for a request without one (`GrabServer`, `SetScreenSaver`,
+    `ForceScreenSaver`, a property write on the root), does nothing. The rest of the layer keeps its rule that a denial code is never turned
     into a status (layer spec `:321-351`).
 16. **Property check before the lookup.** `GetProperty` calls `check_property`
     after the atoms are validated and before it looks for the property
     (`props.rs:1459`), so a denied atom answers the same whether the property
     exists or not.
+17. **A denied `MapWindow` is an error.** It answers the policy's error, as
+    Xorg's window lookup does (`dix/dispatch.c:912`); the layer answered
+    `Success`. The remap inside `ReparentWindow` stays silent.
 
 ## Activation
 
@@ -365,6 +372,12 @@ validation, and changes nothing (amendment 15): RANDR `SetScreenConfig`,
 (`AlreadyGrabbed`); plan S2 lists the rest. Core requests keep `BadAccess`, as
 Xorg answers for them.
 
+`SetScreenSaver` and `ForceScreenSaver` succeed without effect: Xorg grants them, and SDL 2
+exits on an error. `GrabServer` succeeds without a grab. Xorg grants it, which freezes every trusted
+client; refusing it with an error ends Tk programs, whose `focus -force` grabs the
+server outside any error handler (Tk 8.6.17, `unix/tkUnixFocus.c:73`, measured
+2026-12-29).
+
 Denied, with the members the table must contain:
 
 - **Server-wide state:** RANDR `SetScreenConfig`, `SetScreenSize`,
@@ -374,16 +387,11 @@ Denied, with the members the table must contain:
   and the provider equivalents), `CreateMode`,
   `DestroyMode`, `AddOutputMode`, `DeleteOutputMode`,
   `SetProviderOutputSource`, `SetProviderOffloadSink`, `SetMonitor`,
-  `DeleteMonitor`, `CreateLease`, `FreeLease`; core `SetScreenSaver`,
-  `ForceScreenSaver`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
+  `DeleteMonitor`, `CreateLease`, `FreeLease`; `SetFontPath`; `ChangeHosts`, `ListHosts`,
   `SetAccessControl`; `KillClient` (all forms; `AllTemporary` frees trusted
   retained resources with no client check, `misc.rs:614`);
   `InstallColormap`, `UninstallColormap`; Composite `GetOverlayWindow`,
-  `ReleaseOverlayWindow`; Present `PixmapSynced` (it needs a DRI3 syncobj);
-  `GrabServer` (Xorg allows it; it freezes every
-  trusted client). S2 measures Tk, which uses it for `send`, before fixing the
-  answer: an error, or `Success` without a grab. Current Tk issues it inside an
-  X error handler (`unix/tkUnixSend.c`, `RegOpen`), so an error may do.
+  `ReleaseOverlayWindow`; Present `PixmapSynced` (it needs a DRI3 syncobj).
 - **Device state:** `ChangeKeyboardMapping`, `SetPointerMapping`,
   `SetModifierMapping`, `ChangeKeyboardControl`, `ChangePointerControl`; XKB
   `LatchLockState`, `SetControls`, `SetMap`, `SetCompatMap`,
@@ -437,7 +445,7 @@ Xorg's manage-access check on the window.
 |---|---|
 | Its own or another untrusted client's | everything the site allows today |
 | A trusted client's (any resource kind, its windows' properties, the client itself) | nothing, except the ancestors, window-manager check and XSETTINGS exceptions (rule 7) and event selections, accepted without the events it may not have (rule 4) |
-| The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
+| The root window | only the requests in the root table of plan S2 (rule 3); `GET_PROP` without `SET_PROP`, so `GetProperty` with `delete` is denied (`props.rs:1423`); `ChangeProperty` and `DeleteProperty` succeed without effect, since SDL 2 exits on an error when it copies text, except for `_QT_GET_TIMESTAMP`, which Qt writes and waits for; `ADD` only for core `CreateWindow` and `ReparentWindow`; `REMOVE` only for `DestroyWindow` of its own child |
 | The default colormap (TrueColor, `colormaps.rs:536-615`) | `USE`; `READ` of colours; `ADD` for the `Alloc*` requests; `REMOVE` for `FreeColors`; never `WRITE` or install |
 | Server-owned RANDR outputs, CRTCs, providers, modes | `READ`/`GET_ATTR` of configuration only, without EDID (amendment 8). This covers a Present `target_crtc`, a `READ` as in Xorg (`present_request.c:130`) |
 | `SERVERTIME` counter | `READ` |
@@ -464,19 +472,27 @@ in any request: every operand is checked, a GLX `share_list` included
 (`glx.rs:571`, `:1454`). The other direction is not stopped by the trusted fast
 path, so it has its own rule:
 
-- A trusted client that draws into an untrusted window gives it those pixels;
-  that is its decision.
+- A trusted client that names an untrusted window as the destination gives it
+  those pixels; that is its decision. Drawing on a trusted window or the root with
+  `IncludeInferiors` does not name it, and stops at the untrusted window (Pixels).
 - A background or border pixmap keeps feeding the window after the request. One
   owned by a trusted client and set on an untrusted window
   (`ChangeWindowAttributes`) is accepted, and the window uses the default fill
   instead, as for inheritance (Pixels).
 - An untrusted GC or Picture keeps its tile, stipple, alpha map and clip mask for
   that client's later drawing. A trusted client cannot change one at all
-  (`SET_ATTR`: `ChangeGC`, `CopyGC`, `ChangePicture` and the like): `BadAccess`,
+  (`SET_ATTR`: `ChangeGC`, `CopyGC`, `ChangePicture` and the like, and the text
+  requests whose font items change the GC): `BadAccess`,
   an exception to the fast path like `ADD`. No application changes another
   client's GC or Picture.
+- An untrusted SYNC alarm keeps its counter, and its owner reads the value: a
+  trusted client cannot change one (`WRITE`), as with a GC.
 - A trusted cursor or colormap on an untrusted window is accepted: its contents
   cannot be read through the window.
+- Composite accepts one Manual redirect per window. An untrusted client's, on its
+  own window, never makes a trusted client's fail: both stay, or that client could
+  keep a compositor from redirecting the screen. Every other pair answers
+  `BadAccess`, as in Xorg, which hides Composite from untrusted clients.
 
 Plan S2 lists every request that stores a reference to one object in another and
 maps each to one of these.
@@ -484,10 +500,13 @@ maps each to one of these.
 ### 3. Root
 
 The root rights apply only to the requests the S2 root table names: reading
-its attributes and geometry, `GetProperty`/`ListProperties`, `QueryTree` and
-`TranslateCoordinates` (filtered, rule 7), `QueryPointer`, creating top-level
+its attributes and geometry, naming it as the drawable of `CreateGC`, `CreatePixmap`,
+`CreateColormap` and `QueryBestSize` (every program does), configuration reads of RANDR
+and XINERAMA, XFIXES `SelectSelectionInput`, SYNC `CreateFence`, RENDER `QueryFilters`,
+`ListInstalledColormaps`, `GetProperty`/`ListProperties`, `QueryTree` and
+`TranslateCoordinates` (filtered, rule 7), `QueryPointer`, `XIQueryPointer`, creating top-level
 windows, reparenting its own window to the root, destroying its own child of
-the root, selecting `PropertyChange` and `StructureNotify` for the root itself,
+the root, `ChangeProperty`/`DeleteProperty` (without effect but for one atom, rule 2), `XIGetSelectedEvents`, selecting `PropertyChange` and `StructureNotify` for the root itself,
 RANDR `SelectInput` for screen and output changes, and the sends of rule 5.
 Every other request on the root — among them GLX `CreateWindow` and
 `MakeCurrent`/`MakeContextCurrent`/`SwapBuffers` (`glx.rs:373-388`, `:781`),
@@ -568,9 +587,7 @@ them by type:
   background paint, damage and `GraphicsExpose`/`NoExpose` reply derive from
   that clip, never from another window's outline (`windows.rs:98`, `:3246`,
   `drawing.rs:1374`, `:1442`). Listed in Goals, since a trusted listener on
-  that window sees the same. This rule belongs to separate storage; if the
-  prototypes choose censoring (Pixels), exposures stay as they are today and
-  become an accepted side channel.
+  that window sees the same.
 - **Synthetic events:** rule 5.
 
 ### 5. Sending
@@ -832,8 +849,10 @@ the three below.
 - **Its own ancestors.** On a trusted window that is an ancestor of one of its
   windows (its own, not another untrusted client's), the client may use `GetGeometry`, `GetWindowAttributes` (aggregate
   masks filtered) and `QueryTree` (children filtered), and name it in
-  `TranslateCoordinates`. Java AWT and Tk walk this chain to find the frame's
-  size. It learns the frame's geometry and attributes, never its properties,
+  `TranslateCoordinates`, `QueryPointer` and `XIQueryPointer` (reply filtered as
+  below). Java AWT and Tk walk this chain to find the frame's size; GTK 3 walks it
+  down from the root to find the window under the pointer, and LibreOffice exits on
+  an error there. It learns the frame's geometry and attributes, never its properties,
   pixels or events. The right follows the tree: a reparent ends it.
 - **The window manager's check window.** On the window named by the root's
   `_NET_SUPPORTING_WM_CHECK`, provided its own `_NET_SUPPORTING_WM_CHECK` names
@@ -849,7 +868,7 @@ the three below.
   `windows.rs:3830-3832`). `XIQueryPointer`
   ignores the request's device id today, for every client
   (`xi/dispatch/focus.rs:153`), and keeps doing so; its device check does not
-  deny an untrusted caller, so a trusted window answers `BadAccess`;
+  deny an untrusted caller, so a trusted window that is not an ancestor answers `BadAccess`;
   then, when the pointer condition fails,
   the reply is filtered (amendment 8), as core `QueryPointer`'s is. Both use
   the filtered hit test.
@@ -936,8 +955,7 @@ the man page say so.
 
 ## Pixels
 
-Protections apply only when the reader is untrusted. The requirement is fixed;
-the mechanism is not:
+Protections apply only when the reader is untrusted:
 
 - An untrusted client's reads (`GetImage`, `CopyArea`, `CopyPlane`, RENDER, cursor
   and GLX sources, Present copies) never return a trusted pixel, whatever the
@@ -950,22 +968,53 @@ into the ancestor's, next to that ancestor's other descendants, and reads resolv
 there (`draw.rs:2580`). Separately, a window without a background is seeded from
 its parent (`portable/windows.rs:2048`).
 
-**Two prototypes, before S5 is planned**, on KMS and headless, thrown away after:
+**Separate storage, chosen over censored reads (2026-12-29).** Two throwaway
+prototypes were built on master `38da81ea0` and measured headless:
 
-| | A. Separate storage | B. Censored reads |
+- **A, separate storage:** the untrusted window keeps its own storage under a
+  redirected ancestor, and is copied into the ancestor's.
+- **B, censored reads:** it keeps painting into the ancestor's storage, and its
+  reads return only its own visible region, as Xorg's `XaceCensorImage` does for
+  `GetImage`.
+
+B was preferred if it closed every read path. It does not: when a trusted client
+draws on its frame with `IncludeInferiors`, the pixels land in the storage that
+the frame and the untrusted window share, inside the window's own region, where no
+read can tell them apart. With A the two storages are separate, so the drawing
+stops at the window.
+
+| | A | B |
 |---|---|---|
-| How | the untrusted window keeps its own storage under a redirected ancestor, and is copied into the ancestor's | it keeps painting into the ancestor's storage; its reads are limited to its own visible region, from the core's clip list (`clip_list.rs`), the rest returning the default fill, as Xorg's `XaceCensorImage` does for `GetImage` |
-| Needs | the ancestor copy (S5a), storage lifetime, exposure rule | a clip on every read path, RENDER transforms and repeat included |
-| Risk | the copy's correctness and cost for a compositor | a read path missed; trusted coverage shapes what the client reads |
+| Leak probe, 40 window states x 25 read paths | 0 | 0 |
+| Cases outside that probe | 0 | `IncludeInferiors` (7 of 7 operations), the border of a trusted sibling above, a background not painted when the window redirects its own children |
+| Picture | right; what an unmapped child leaves in a parent without background is what Xvfb leaves | overdraws a trusted sibling's border |
+| Applications under marco (xterm, GTK, SDL, Firefox) | right | right |
+| Lines, over what both need | +1307 -50, 99 places | +1139 -310, 150 places |
+| Image memory, 20 windows of 1000x800 with 10 children | 318 MiB | 311 MiB, as without either |
 
-Both need "No inheritance across trust" below. Measured for each: every row of the
-catalog's pixel vector, xterm, GTK, Firefox and SDL under a compositing window
-manager, production lines, and frame cost while a client redraws. B is preferred
-if it closes every read path, since it needs no copy; it would also leave S5a out
-of this series. The result comes back to this spec for review before the S5 plan.
+Of B's leaks the first is part of the design; the other two are fixable. The probe
+says nothing about two of the 25 paths, glyphs with a window as source, because
+yserver draws nothing for them. What both need, "No inheritance across trust" and
+marking the clients, is another +771 -92 lines. A's count includes support for
+trusted windows inside untrusted ones, which rule 2 forbids, so S5 leaves that out.
 
-The rest of this section is the design of A, plus the parts common to both ("No
-inheritance", "The root", "No export").
+Time per operation of an untrusted window of 1900x1000 under a compositor, in
+microseconds, median of 3 runs; "neither" has only what both need:
+
+| Operation | AMD integrated: neither / A / B | NVIDIA RTX 5060 Ti: neither / A / B |
+|---|---|---|
+| Fill 300x200 | 12 / 21 / 12 | 16 / 18 / 16 |
+| Scroll the whole window | 792 / 1000 / 719 | 475 / 215 / 288 |
+| `PutImage` 256x256 | 420 / 66 / 421 | 537 / 77 / 538 |
+| RENDER composite from the window | 23 / 18 / 548 | 26 / 16 / 258 |
+
+For trusted clients, A measures the same as master. A's costs are the fills and the
+scroll on the integrated GPU. The prototype left these for S5:
+
+- rule 4's Exposure, not built;
+- a real screen: everything ran headless, on lavapipe and on both GPUs;
+- a window reparented between a trusted and an untrusted parent, other pixel
+  formats and allocation failure, not tested.
 
 - **Own storage.** Every untrusted window whose parent is trusted (a
   top-level window, or a window in a trusted frame) gets its own storage from
@@ -974,23 +1023,29 @@ inheritance", "The root", "No export").
   inferiors of a redirected window do. The implicit storage is invisible to
   the protocol: Composite state, `NameWindowPixmap` on a window no client
   redirected (`BadMatch`), and trusted compositors' view are unchanged.
-- **Framed windows under a compositor.** When a trusted ancestor is
-  redirected (a window manager's frame, a panel holding a tray icon), the
-  compositor reads the ancestor's storage, so the window's storage must be
-  copied into it, clipped as the window is there, before the compositor is told
-  of the damage. Xorg does this for every Automatic-redirected child
-  (`compPaintWindowToParent`, `composite/compwindow.c:733-756`), and not for a
-  Manual one, whose damage it does not track (`composite/compalloc.c:634-637`).
-  yserver has no such pass: today an inner redirect leaves the window black under
-  a compositor (`windows.rs:734-739`). Plan S5a adds it for Automatic redirects,
-  as in Xorg and for any client; S5b applies it to implicit storage, which counts
-  as Automatic here too. A window a client redirected Manual is not copied. It
-  goes one way only, never back into the window's storage. The copy also runs when the ancestor's storage is allocated,
-  so a compositor started later finds the window's content; today that seeding
-  skips a child with its own storage (`portable/redirect.rs:407`). And the window
-  is then shown only through that ancestor: the scene walk, which still visits
-  the children of a Manual-redirected window (`scene/walk.rs:961`), must not draw
-  it a second time.
+- **A trusted client's drawing stops there.** Drawing on a trusted window or the
+  root with `IncludeInferiors` reaches trusted inferiors as today, and never an
+  untrusted window's storage. Its result is therefore not seen over untrusted
+  windows, for instance the outline a window manager draws on the root while
+  moving a window. Xorg shows it, and lets the untrusted client read it.
+- **Framed windows under a compositor.** When a trusted ancestor is redirected (a
+  window manager's frame, a panel holding a tray icon), the compositor reads the
+  ancestor's storage, so the window's storage must be copied into it, clipped as
+  the window is there, before the compositor is told of the damage and before any
+  read or export of the ancestor's storage. Xorg does this for every
+  Automatic-redirected child (`compPaintWindowToParent`,
+  `composite/compwindow.c:733-756`), and not for a Manual one, whose damage it
+  does not track (`composite/compalloc.c:634-637`). yserver has no such pass:
+  today an inner redirect leaves the window black under a compositor
+  (`windows.rs:734-739`). Plan S5a adds it for Automatic redirects, as in Xorg and
+  for any client; S5b applies it to implicit storage, which counts as Automatic
+  here too. A window a client redirected Manual is not copied. It goes one way
+  only, never back into the window's storage. The copy also runs when the
+  ancestor's storage is allocated, so a compositor started later finds the
+  window's content; today that seeding skips a child with its own storage
+  (`portable/redirect.rs:407`). And the window is then shown only through that
+  ancestor: the scene walk, which still visits the children of a Manual-redirected
+  window (`scene/walk.rs:961`), must not draw it a second time.
 - **The ancestor's storage when the child changes.** The child clips its ancestors
   as an Automatic-redirected window does, so what it uncovers is the ordinary
   exposure of the windows below it, in the ancestor's storage:
@@ -1036,7 +1091,7 @@ inheritance", "The root", "No export").
   `portable/redirect.rs:874`, `:884`, `:982`, `:1166`), stale backend
   backgrounds after `ReparentWindow` (`windows.rs:854`) or paint inhibition
   (`windows.rs:265-275`) use the default fill instead.
-- **Consequence.** With A, an untrusted client's readable storage — its windows'
+- **Consequence.** An untrusted client's readable storage — its windows'
   storage, its pixmaps, `NameWindowPixmap` of a window it redirected, and
   its Present and GLX buffers — holds only untrusted pixels, and trusted coverage
   never shapes what it reads. `IncludeInferiors` reads and draws from its windows
@@ -1056,8 +1111,8 @@ inheritance", "The root", "No export").
   presents windows natively and none is covered until its own tests pass (S7).
 
 One test per read path: an untrusted client cannot obtain a trusted client's
-pixels; with A, also, what it reads of its own window does not change when a
-trusted window covers it.
+pixels, and what it reads of its own window does not change when a trusted window
+covers it.
 
 ## Existing bugs fixed here (plan S1)
 
@@ -1218,7 +1273,7 @@ amendments.
 
 | Vector | Operations | Expected for untrusted |
 |---|---|---|
-| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, `NameWindowPixmap` of a redirected own window, Present from own pixmaps, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, overlay window, `ParentRelative` and border under a trusted frame, a trusted pixmap set as its background; the same after a trusted compositor redirects, unredirects and disconnects, and after reparenting into and out of a frame; a fullscreen untrusted Present, with and without tearing; a window too large to allocate, on map and on resize | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; with separate storage, own content unchanged by trusted coverage |
+| Pixels | `GetImage` root / trusted window / own window covered by a trusted one, `xwd -root`, `import`, `NameWindowPixmap` of a redirected own window, Present from own pixmaps, RENDER repeat/transform/trapezoid/glyph/cursor sources from own window, `IncludeInferiors` reads and draws, a trusted client's `IncludeInferiors` drawing (fill, line, arc, `PutImage`, `CopyArea`, RENDER fill and composite) on its frame and on the root, a trusted sibling with a border above, mapped or restacked, a window that redirects its own children, `NameWindowPixmap` read after unredirect or resize or used as a background, overlay window, `ParentRelative` and border under a trusted frame, a trusted pixmap set as its background; the same after a trusted compositor redirects, unredirects and disconnects, and after reparenting into and out of a frame; a fullscreen untrusted Present, with and without tearing; a window too large to allocate, on map and on resize | `BadAccess`/`BadMatch` or own pixels only; never trusted pixels; own content unchanged by trusted coverage |
 | Global input | XI2 raw on root and via own grab (`RawMotion` during its own grab works), `QueryDeviceState` and `GetState` on a slave keyboard while a trusted window has focus, `confine_to` after the focus leaves, `XIAllDevices` key selection on a window under the pointer while a trusted window has focus, live and played back, root selections, passive grab on root, XKB `GetState`/`GetNamedIndicator`/`GetDeviceInfo`, `ExtensionDeviceNotify`, `DeviceChanged` and `XIQueryDevice` while a trusted window has focus, pointer fields in key events and modifier fields in pointer events, `IDLETIME` alarms, XFIXES cursor, barriers, motion history, grab kept after focus or pointer moves to a trusted window (WM focus, `PointerRoot`, window moved under the pointer), sync grab, second button during a drag, warp into a trusted window, warp-generated motion to a trusted frame, untrusted window mapped under a still pointer with `PointerRoot` focus or a trusted focus frame, warp resetting idle or taking a pointer lock, `_NET_WM_MOVERESIZE` without a button held, with button 0 or 256, or in keyboard mode while another window is being dragged, keys and clicks frozen by a trusted grab and played back after the focus or pointer moved to an untrusted window (also with both devices frozen, through a second sync grab, and after `UngrabKeyboard` or `UngrabPointer` of an explicit sync grab) | denied, neutral, cleared, released or never delivered |
 | Injection | `SendEvent` keys to a trusted window, to own window selected by a trusted client, to `InputFocus` with trusted focus; root `ClientMessage` with a foreign type or naming a trusted window; `_NET_ACTIVE_WINDOW` while a trusted window has focus or with an external window manager; `UnmapNotify` naming a trusted window; tray dock naming a trusted icon or via XI | dropped |
 | Others' data | `GetProperty`, `ListProperties`, `GetWindowAttributes`, `GetGeometry` on trusted windows; property writes; EDID output properties; events selected on them; `ListInstalledColormaps`; `all_event_masks` of own window with a trusted listener; setup root masks | `BadAccess`; absent; selection accepted and nothing delivered; omitted; filtered |
@@ -1295,14 +1350,16 @@ RECORD future-clients session keeps recording across activation.
 Test-size rule applies: one check per table row, tests at most 3× production
 per plan.
 
-## Plans (one PR each)
+## Plans (one PR per part)
 
 - **S1 — existing bugs.** New-resource validation and MIT-SHM `Attach`
   permissions, one commit each. Independent of the policy.
-- **Pixel prototypes.** A and B (Pixels), after S1 and before S5 is planned; no PR,
-  the result updates this spec.
-- **S2 — policy, visible extensions, objects, invisibility.** Amendments 1, 2,
-  5, 6, 7, 8, 9, 14, 15 and 16, without the parts named under S3, S4 and S6;
+- **Pixel prototypes.** Done 2026-12-29 (Pixels): separate storage.
+- **S2 — policy, visible extensions, objects, invisibility.** Three plans in two PRs, S2a with S2b and then S2c: S2a, the policy and
+  request classification (amendments 1, 2, 14, 15, rule 1); S2b, objects, the root and
+  references across trust (amendment 5, rules 2 and 3); S2c, invisibility and reply
+  filters (amendments 6 to 9 and 16, rule 7). Together: Amendments 1, 2,
+  5, 6, 7, 8, 9, 14, 15, 16 and 17, without the parts named under S3, S4 and S6;
   `SecurityPolicy`, activation, pinned trust; the visible list, the
   classification table and the root table, with no `SendEvent` right yet; rules
   1, 2, 3 and 7, with rule 6's
@@ -1316,15 +1373,15 @@ per plan.
   warp, `ChangeActivePointerGrab` and focus-setter sites of amendment 7, with rule
   7's error order for the focus setters; the rest
   of rule 6 on KMS and headless: decoders, queued input, confinement, raw motion.
-- **S5a — the copy into a redirected ancestor** (only if A is chosen). Xorg parity for Automatic
+- **S5a — the copy into a redirected ancestor.** Xorg parity for Automatic
   redirects, independent of the policy: the storage of an Automatic-redirected
   window is copied into its nearest redirected ancestor's, clipped, before the
-  damage is reported and when the ancestor's storage is allocated, and the scene
-  walk does not draw it twice.
-- **S5b — pixels.** No inheritance across trust, and the chosen mechanism: with A,
-  amendment 10, own storage presented through S5a's copy, and rule 4's Exposure,
-  which is only correct once a window has its own storage; with B, the clip on
-  every read path.
+  damage is reported, before the ancestor's storage is read, and when it is
+  allocated, and the scene walk does not draw it twice.
+- **S5b — pixels.** No inheritance across trust; amendment 10, own storage
+  presented through S5a's copy; `IncludeInferiors` drawing stopped at untrusted
+  windows; and rule 4's Exposure, which is only correct once a window has its own
+  storage.
 - **S6 — protocol and credentials.** SECURITY dispatch and discovery, generated
   credentials, the `RevokeAuthorization` site of amendment 7, commit point, timer, revocation, reload provenance, docs, and
   the real run (catalog and functionality) with `xauth generate` and
@@ -1337,8 +1394,8 @@ per plan.
   when its own isolation tests pass.
 
 Until S6 production cannot create an untrusted client: S2 to S5b merge inert
-(except the `BadLength` order of amendment 14 and S5a, which changes Automatic
-redirects for every client),
+(except the `BadLength` order of amendment 14, the length check of RANDR
+`SetCrtcConfig`, and S5a, which changes Automatic redirects for every client),
 and their tests mark a client untrusted through a test-only admission. Each of
 them adds its rows of the isolation catalog.
 
@@ -1346,15 +1403,18 @@ them adds its rows of the isolation catalog.
 
 Points for the plans, from review:
 
-- S2: `ShapeSelectInput` selects events outside amendment 5; the PR 5 tests that
+- S2: the PR 5 tests that
   pin an absent property's answer change with amendment 16; the failed status of
   each remaining XI1 request.
 - S3: what toolkits get when they select on a concrete slave device; the active
   pointer grab does not record its button today, nor whether the press was
   Physical, which S3 needs before S4 tags the input.
 - S4: how a grab is granted without its `confine_to`.
+- S5a: whether an area uncovered by `DestroyWindow` or by XFIXES
+  `SetWindowShapeRegion` is painted today inside a redirected ancestor; reading
+  the code says it is not, and the table in Pixels needs it.
+- S5b: the cost of fills and scrolling on an integrated GPU, measured again with
+  the real code.
 
-- Separate storage or censored reads; answered by the prototypes.
-- What Tk needs from `GrabServer`; measured in S2.
 - Whether GTK3's startup `XkbGetState` probe tolerates the denial when its
   window is not focused; measured in S4, answered by a neutral reply if not.
