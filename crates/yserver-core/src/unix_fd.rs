@@ -39,17 +39,16 @@ fn set_cloexec(fd: libc::c_int) {
 /// server's descriptors.
 const MAX_FDS: usize = 128;
 
-const CMSG_BUF_WORDS: usize = std::mem::size_of::<libc::cmsghdr>().div_ceil(8)
-    + (MAX_FDS * std::mem::size_of::<libc::c_int>()).div_ceil(8);
+/// Control buffer space for [`MAX_FDS`] descriptors.
+const CONTROL_LEN: usize =
+    unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
 
 /// Read up to `buf.len()` bytes from `stream` and collect any file
 /// descriptors that arrived via `SCM_RIGHTS` in the same message. Returns
 /// `(bytes_read, fds)`; each `OwnedFd` closes automatically when dropped.
 pub fn recv_with_fds(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-    let mut cmsg_buf = [0u64; CMSG_BUF_WORDS];
-    let control_len =
-        unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
-    assert!(control_len <= std::mem::size_of_val(&cmsg_buf));
+    // `u64`s, for the alignment of `cmsghdr`.
+    let mut cmsg_buf = [0u64; CONTROL_LEN.div_ceil(std::mem::size_of::<u64>())];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -58,7 +57,7 @@ pub fn recv_with_fds(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<(usi
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-    msg.msg_controllen = control_len as _;
+    msg.msg_controllen = CONTROL_LEN as _;
 
     let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, RECV_FLAGS) };
     if n < 0 {
@@ -76,8 +75,9 @@ pub fn recv_with_fds(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<(usi
             // portable way (some libc implementations pad after the header).
             let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
             // A truncated message can keep its full `cmsg_len` on the BSDs and
-            // macOS, so stop at the end of the buffer too.
-            let room = (cmsg_buf.as_ptr() as usize + control_len).saturating_sub(data as usize);
+            // macOS, so stop where the kernel stopped writing too.
+            let written = (msg.msg_controllen as usize).min(CONTROL_LEN);
+            let room = (msg.msg_control as usize + written).saturating_sub(data as usize);
             let payload_len = (header.cmsg_len as usize)
                 .saturating_sub(header_len)
                 .min(room);
@@ -274,7 +274,9 @@ impl io::Read for FdReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{FdReader, MAX_FDS, recv_with_fds, send_with_fd, set_cloexec};
+    #[cfg(target_os = "linux")]
+    use super::MAX_FDS;
+    use super::{FdReader, recv_with_fds, send_with_fd, set_cloexec};
     use crate::transport::Transport;
     use std::{
         io::Write,
@@ -430,6 +432,9 @@ mod tests {
         );
     }
 
+    /// The tests of the limits run on Linux only: how many descriptors one
+    /// message or one process may hold differs per kernel.
+    #[cfg(target_os = "linux")]
     fn send_fds(stream: &mut UnixStream, bytes: &[u8], fds: &[libc::c_int]) {
         let data_len = std::mem::size_of_val(fds);
         let control_len = unsafe { libc::CMSG_SPACE(data_len as u32) } as usize;
@@ -488,6 +493,7 @@ mod tests {
         assert_peer_eof(&mut peer);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn truncated_cmsg_errors_and_closes_fds() {
         let (mut tx, mut rx) = read_timed_pair();
@@ -499,6 +505,7 @@ mod tests {
         assert_peer_eof(&mut peer);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn full_cmsg_receives_max_fds() {
         let (mut tx, mut rx) = read_timed_pair();
@@ -509,22 +516,21 @@ mod tests {
         assert_eq!(fds.len(), MAX_FDS);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fd_reader_errors_when_queue_exceeds_max_fds() {
         use std::io::Read;
         let (mut tx, rx) = read_timed_pair();
-        let (probe, _peer) = UnixStream::pair().expect("probe socketpair");
-        let (mut left, mut msgs) = (MAX_FDS + 1, 0);
-        while left > 0 {
-            let batch = left.min(10);
-            send_fds(&mut tx, b"x", &vec![probe.as_raw_fd(); batch]);
-            left -= batch;
-            msgs += 1;
-        }
+        let (probe, mut peer) = UnixStream::pair().expect("probe socketpair");
+        let half = vec![probe.as_raw_fd(); MAX_FDS / 2];
+        send_fds(&mut tx, b"x", &half);
+        send_fds(&mut tx, b"x", &half);
+        send_fds(&mut tx, b"x", &half[..1]);
+        drop(probe);
         let mut reader = FdReader::new(Transport::Unix(rx));
-        for _ in 0..msgs - 1 {
-            reader.read_exact(&mut [0u8; 1]).expect("under bound");
-        }
+        reader.read_exact(&mut [0u8; 2]).expect("at the bound");
         assert!(reader.read_exact(&mut [0u8; 1]).is_err());
+        drop(reader);
+        assert_peer_eof(&mut peer);
     }
 }
