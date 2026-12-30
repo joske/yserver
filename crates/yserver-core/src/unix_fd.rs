@@ -76,6 +76,8 @@ pub fn recv_with_fds(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<(usi
             let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
             // A truncated message can keep its full `cmsg_len` on the BSDs and
             // macOS, so stop where the kernel stopped writing too.
+            // `usize` on Linux, `u32` on the others.
+            #[allow(clippy::unnecessary_cast)]
             let written = (msg.msg_controllen as usize).min(CONTROL_LEN);
             let room = (msg.msg_control as usize + written).saturating_sub(data as usize);
             let payload_len = (header.cmsg_len as usize)
