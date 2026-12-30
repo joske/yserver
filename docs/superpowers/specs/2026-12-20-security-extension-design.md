@@ -1,8 +1,10 @@
 # SECURITY extension
 
-Status: draft. SECURITY is its own series, after the access control layer
-(`2026-10-30-access-control-layer-design.md`), which PR 5 plan 3b (#422)
-closes. One spec for the series, one plan and one PR per part (see Plans).
+Status: approved; merged with S1 (#430). In progress: S1 is merged, S2a and S2b
+are in #431, and the rest is not implemented yet. SECURITY is its own series,
+after the access control layer (`2026-10-30-access-control-layer-design.md`),
+which PR 5 plan 3b (#422) closes. One spec for the series, one plan and one PR
+per part (see Plans).
 Revised 2026-12-27: untrusted clients see 14 extensions, not all of them.
 Revised 2026-12-29 after the maintainer's review of #426: Xorg's reply wherever
 it costs no isolation, the pixel mechanism decided by prototypes, KMS and
