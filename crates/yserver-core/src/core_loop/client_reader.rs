@@ -276,28 +276,19 @@ impl BlockingFdReader {
     /// The descriptor of a request expecting `fd_count`.
     #[cfg(unix)]
     fn take_attached_fd(&mut self, fd_count: usize) -> Option<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd;
-
-        let mut attached_fd: Option<std::os::fd::RawFd> = None;
+        let mut attached_fd = None;
         for _ in 0..fd_count {
             // First fd → attached_fd; any extras (PixmapFromBuffers
-            // num_buffers > 1) are closed because Phase 4.2 only
-            // accepts num_buffers == 1 — the dispatcher rejects
+            // num_buffers > 1) are dropped and closed because Phase 4.2
+            // only accepts num_buffers == 1 — the dispatcher rejects
             // larger requests with BadAlloc anyway.
             match self.inner.pop_fd() {
-                Some(raw) if attached_fd.is_none() => attached_fd = Some(raw),
-                Some(raw) => {
-                    // SAFETY: own the raw fd; close to avoid leak.
-                    unsafe { libc::close(raw) };
-                }
+                Some(fd) if attached_fd.is_none() => attached_fd = Some(fd),
+                Some(_) => {}
                 None => break,
             }
         }
-        attached_fd.map(|raw| {
-            // SAFETY: FdReader hands us an fd it received via SCM_RIGHTS;
-            // there's no other owner.
-            unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) }
-        })
+        attached_fd
     }
 
     /// No descriptors arrive over a Windows socket.
