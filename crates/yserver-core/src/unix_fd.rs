@@ -465,6 +465,8 @@ mod tests {
         }
     }
 
+    /// The timeout is set here because macOS refuses it once the other end is
+    /// closed.
     fn read_timed_pair() -> (UnixStream, UnixStream) {
         let (tx, rx) = UnixStream::pair().expect("socketpair");
         rx.set_read_timeout(Some(std::time::Duration::from_millis(200)))
@@ -473,8 +475,6 @@ mod tests {
     }
 
     fn assert_peer_eof(peer: &mut UnixStream) {
-        peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
-            .expect("set_read_timeout");
         let mut byte = [0u8; 1];
         assert_eq!(
             std::io::Read::read(peer, &mut byte).expect("peer read should return EOF"),
@@ -486,7 +486,7 @@ mod tests {
     fn dropping_reader_closes_queued_fds() {
         use std::io::Read;
         let (mut tx, rx) = read_timed_pair();
-        let (probe, mut peer) = UnixStream::pair().expect("probe socketpair");
+        let (probe, mut peer) = read_timed_pair();
         send_with_fd(&mut tx, b"x", probe.as_raw_fd()).expect("send");
         drop(probe);
         let mut reader = FdReader::new(Transport::Unix(rx));
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn truncated_cmsg_errors_and_closes_fds() {
         let (mut tx, mut rx) = read_timed_pair();
-        let (probe, mut peer) = UnixStream::pair().expect("probe socketpair");
+        let (probe, mut peer) = read_timed_pair();
         send_fds(&mut tx, b"x", &vec![probe.as_raw_fd(); MAX_FDS + 1]);
         drop(probe);
         let mut buf = [0u8; 4];
@@ -523,7 +523,7 @@ mod tests {
     fn fd_reader_errors_when_queue_exceeds_max_fds() {
         use std::io::Read;
         let (mut tx, rx) = read_timed_pair();
-        let (probe, mut peer) = UnixStream::pair().expect("probe socketpair");
+        let (probe, mut peer) = read_timed_pair();
         let half = vec![probe.as_raw_fd(); MAX_FDS / 2];
         send_fds(&mut tx, b"x", &half);
         send_fds(&mut tx, b"x", &half);
