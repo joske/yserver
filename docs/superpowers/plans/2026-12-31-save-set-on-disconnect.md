@@ -19,8 +19,10 @@ Reference, Xorg 26.1.0: `HandleSaveSet` (`dix/window.c:2945`), called first in `
 For each entry, in insertion order:
 
 1. The new parent is the root if the entry says Root. Otherwise it is the nearest ancestor the departing client does not own.
-2. If that is not already the parent: unmap first when the entry says Unmap; reparent, keeping the window's position on the screen; then, if the window is mapped but not viewable, mark it unmapped.
+2. If that is not already the parent: unmap first when the entry says Unmap or the new parent is not viewable; then reparent, keeping the window's position on the screen.
 3. If the entry says Map, map the window (a no-op when it is already mapped).
+
+Under a parent that is not viewable, Xorg reparents, maps, clears `mapped` and maps again, which sends MapNotify twice. Unmapping first through `unmap_window` ends in the same state with one MapNotify, and keeps the backend's map state equal to core's.
 
 Core `ChangeSaveSet` inserts with Nearest and Map. Inserting a window already present changes nothing, its options included.
 
@@ -28,6 +30,7 @@ Core `ChangeSaveSet` inserts with Nearest and Map. Inserting a window already pr
 
 **Non-goals:**
 - `RetainPermanent` / `RetainTemporary`: yserver destroys a retained client's windows anyway. That is a separate bug. Until it is fixed the save-set applies at disconnect in those modes too, because the saved windows would otherwise be destroyed.
+- The other missing `ReparentWindow` errors and its missing `MapRequest` (xts5 `XReparentWindow`). Only the `InputOnly` check is added, because without it a saved window can end up under a parent with no backend window and stay in the destroyed frame.
 - Focus handling when a mapped window is reparented stays as it is.
 
 **Provenance:** behaviour from Xorg 26.1.0 (MIT/X11). No code is copied.
@@ -35,7 +38,7 @@ Core `ChangeSaveSet` inserts with Nearest and Map. Inserting a window already pr
 ## Global Constraints
 
 - With an empty save-set, a disconnect sends the same events and makes the same backend calls as today.
-- `ReparentWindow` and `MapWindow` requests keep their events, errors, access checks and backend calls. Task 2's extraction moves code; it does not change it.
+- `ReparentWindow` and `MapWindow` requests keep their events, errors, access checks and backend calls. Task 2's extraction moves code; it does not change it. The one exception is the `InputOnly` `BadMatch` below.
 - No new environment variables. No new unsafe code.
 - Tests are at most 3× the production lines of their task, and use existing fixtures.
 - Commits signed (`-S`), ending with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>` and no session URL.
@@ -86,8 +89,8 @@ Errors, in this order in both requests, as Xorg: `BadWindow(window)` when it doe
 | Decision | The one check that pins it |
 |---|---|
 | Core errors | `change_save_set_errors`, rows: missing window → `BadWindow`; own window → `BadMatch` |
-| XFIXES errors | same test, rows: missing → `BadWindow`; own → `BadMatch`; mode 2, target 2, map 2 → `BadValue(2)` |
-| Order, options, duplicates | `save_set_keeps_order_and_first_options`: XFIXES insert W1 (Root, Unmap), core insert W2, core insert W1 again → `[{W1,true,false},{W2,false,true}]`; core delete W1 → `[{W2,..}]` |
+| XFIXES errors | same test, rows: missing → `BadWindow`; own → `BadMatch`; missing with mode 2 → `BadWindow`; own with mode 2 → `BadMatch`; mode 2, target 2, map 2 → `BadValue(2)` |
+| Order, options, duplicates | `save_set_keeps_order_and_first_options`: XFIXES insert W1 (Root, Unmap), core insert W2, core insert W1 again → `[{W1,true,false},{W2,false,true}]`; XFIXES delete W1 → `[{W2,..}]` |
 | `destroyed` | same test: W2's owner destroys it → `[]` |
 
 - [ ] **Step 1:** Write both tests, driving requests through the core dispatcher.
@@ -102,6 +105,7 @@ Errors, in this order in both requests, as Xorg: `BadWindow(window)` when it doe
 - Modify: `crates/yserver-core/src/core_loop/process_request/windows.rs`
 - Modify: `crates/yserver-core/src/core_loop/process_request.rs` (re-export, if needed)
 - Modify: `crates/yserver-core/src/core_loop/process_disconnect.rs`
+- Modify: `crates/yserver-core/src/resources/tree.rs` (`check_reparent_window`)
 - Modify: `crates/yserver-core/src/core_loop/process_request/tests/access_grabs.rs` (the comment)
 - Test: `process_disconnect.rs`, module `tests`
 
@@ -114,12 +118,12 @@ Errors, in this order in both requests, as Xorg: `BadWindow(window)` when it doe
 /// `check_reparent_window` accepts.
 pub(crate) fn reparent_window(
     state: &mut ServerState, backend: &mut dyn Backend, origin: Option<OriginContext>,
-    client_id: ClientId, access_request: RequestOpcodes, request: ReparentWindowRequest,
+    client_id: ClientId, access_request: Option<RequestOpcodes>, request: ReparentWindowRequest,
 );
 /// Xorg `MapWindow` (`dix/window.c:2650`) on a window that exists.
 pub(crate) fn map_window(
     state: &mut ServerState, backend: &mut dyn Backend, origin: Option<OriginContext>,
-    client_id: ClientId, access_request: RequestOpcodes, window: ResourceId,
+    client_id: ClientId, access_request: Option<RequestOpcodes>, window: ResourceId,
 );
 /// Xorg `HandleSaveSet` (`dix/window.c:2945`).
 pub(crate) fn apply_save_set(
@@ -130,23 +134,27 @@ pub(crate) fn apply_save_set(
 - `reparent_window` keeps the SHOW check that decides whether the window is mapped again. The MANAGE and ADD checks and the error replies stay in `handle_reparent_window`.
 - `map_window` keeps the SHOW check, the already-mapped guard and the `MapRequest` redirection. `handle_map_window` keeps the lookup and `BadWindow`.
 - The per-request `debug!` lines stay in the handlers, or lose the sequence number.
-- `apply_save_set` takes the list out of the client, uses `origin = None`, and passes opcodes 7 and 8, minor 0, to the two functions. New coordinates: `x = abs(window).x - border_width - abs(parent).x`, the same for `y`, with `window_absolute_position`, which returns the inner origin.
+- `apply_save_set` takes the list out of the client, uses `origin = None`, and passes `None` as the request: this is not one. The two functions ask `state.check_resource` directly, which already takes an `Option`; `validate_resource_access` does not change. New coordinates: `x = abs(window).x - border_width - abs(parent).x`, the same for `y`, with `window_absolute_position`, which returns the inner origin. Cast to `i16` with truncation, as Xorg stores it; never a checked conversion. The ancestor walk stops at the root.
+- Unmapping goes through the existing `unmap_window(.., from_configure = false)`.
+- `check_reparent_window` (`resources/tree.rs:223`) also answers `BadMatch` for an `InputOutput` window under an `InputOnly` parent (`dix/dispatch.c:896`).
 - Skip an entry whose window no longer exists or whose reparent `check_reparent_window` refuses.
 - Call it in `process_disconnect_reporting` immediately before `destroy_owned_windows`. The client is still in `state.clients` there with `gone = true`, so its `SubstructureRedirect` on the root does not turn the map into a `MapRequest`, and it receives no events.
 
 | Decision | The one check that pins it |
 |---|---|
 | Survives, same place, right events | `disconnect_returns_save_set_window_to_root`: frame at (100, 80) border 3, window inside at (5, 20) border 2 → after disconnect, parent is the root, x/y = (108, 103), viewable, frame gone; the owner receives UnmapNotify, ReparentNotify(root, 108, 103), MapNotify, in that order |
-| `unmapped`, and Unmap option | `disconnect_save_set_map_option`, rows: unmapped + Map → viewable; mapped + Unmap → unmapped |
-| `nested`, Nearest against Root | `disconnect_save_set_target`, rows: window in client frame in client frame in a third client's window, Nearest → third client's window; Root → root |
+| `unmapped`, and Unmap option | `disconnect_save_set_map_option`, the departing client selects `SubstructureRedirect` on the root; rows: unmapped + Map → viewable; mapped + Unmap → unmapped, with UnmapNotify, ReparentNotify and no MapNotify |
+| `nested`, Nearest against Root | `disconnect_save_set_target`, rows: window in client frame in client frame in a third client's window, Nearest → third client's window, which has a position and a border, x/y checked; Root → root |
+| Parent not viewable | same test, row: the third client's window is unmapped → saved window mapped in core and backend, one MapNotify |
+| `InputOnly` parent | `reparent_into_input_only_is_bad_match`, in `tests/window.rs` |
 | `order` | `disconnect_save_set_keeps_insertion_order`: insert A, then B → B above A among the root's children |
 | Already outside the client's windows | same test as `unmapped`, row: unmapped child of the root + Map → viewable, no ReparentNotify |
 
-- [ ] **Step 1:** Write the four tests.
+- [ ] **Step 1:** Write the five tests.
 - [ ] **Step 2:** Run `cargo test -p yserver-core --lib disconnect_`. Expected: the new tests fail because the window no longer exists or is still unmapped.
 - [ ] **Step 3:** Extract `reparent_window` and `map_window`. Run `cargo test -p yserver-core --lib`. Expected: only the new tests fail.
 - [ ] **Step 4:** Add `apply_save_set` and its call. Run the same command. Expected: 0 failed.
-- [ ] **Step 5:** Mutations, each must fail a test: call `apply_save_set` after `destroy_owned_windows`; drop `border_width` from the coordinates; iterate in reverse; ignore `to_root`; ignore `map`.
+- [ ] **Step 5:** Mutations, each must fail a test: call `apply_save_set` after `destroy_owned_windows`; drop `border_width` from the coordinates; iterate in reverse; ignore `to_root`; ignore `map`; drop `abs(parent)` from the coordinates; pass `SERVER_OWNER` instead of the client to `map_window`.
 - [ ] **Step 6:** Commit: `fix(core): apply a client's save-set when it disconnects`.
 
 ### Task 3: Full gate, real checks and status entry
@@ -156,6 +164,6 @@ pub(crate) fn apply_save_set(
 
 - [ ] **Step 1:** Project gate: nightly fmt; `cargo test --workspace --features xdmcp`; the `--ignored` lavapipe suite; `render_acceptance`; clippy, regular and workspace; FreeBSD clippy; `cargo build --bin yserver` alone. Expected: 0 failed, no warnings.
 - [ ] **Step 2:** `saveset.py` against the headless release build. Expected: before and after the manager closes, the window is alive; after, its parent is the root.
-- [ ] **Step 3:** xts5 headless, all groups, compared with the 2026-12-30 run. Expected: 17 more purposes pass (`XAddToSaveSet` 1–8, `XChangeSaveSet` 1, 2, 3, 5, `XRemoveFromSaveSet` 1–3, `XSetCloseDownMode` 2, 3) and none that passed now fails.
-- [ ] **Step 4:** Headless with marco, and again with xfwm4: start two programs, minimize one, kill the manager with SIGKILL. Expected: both programs alive, both windows viewable children of the root at their previous screen position; a restarted manager frames them again.
+- [ ] **Step 3:** xts5 headless, all groups, compared with the 2026-12-30 run. Expected: at least 17 more purposes pass (`XAddToSaveSet` 1–8, `XChangeSaveSet` 1, 2, 3, 5, `XRemoveFromSaveSet` 1–3, `XSetCloseDownMode` 2, 3) and none that passed now fails.
+- [ ] **Step 4:** Headless with marco, and again with xfwm4: start two programs, minimize one, kill the manager with SIGKILL. Expected: both programs alive, both windows viewable children of the root at their previous screen position; a screenshot shows them painted; a restarted manager frames them again. marco is also the compositor, so this covers the redirect it leaves behind.
 - [ ] **Step 5:** Commit the status entry: `docs(status): record the save-set fix`.
