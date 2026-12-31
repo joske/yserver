@@ -4981,7 +4981,7 @@ fn change_save_set_errors() {
     let (xf_op, xf_min) = (XFIXES_MAJOR_OPCODE, u16::from(XF));
     let miss = missing.0;
     type Row<'a> = (u8, u8, &'a [u8], u8, u32, u16);
-    let rows: [Row; 7] = [
+    let rows: [Row; 9] = [
         (6, 0, &miss.to_le_bytes(), bw, miss, 0),
         (6, 0, &own.0.to_le_bytes(), bm, 0, 0),
         (
@@ -5005,7 +5005,23 @@ fn change_save_set_errors() {
         (
             xf_op,
             XF,
-            &xf_save_set_body(2, 2, 2, foreign),
+            &xf_save_set_body(2, 0, 0, foreign),
+            bv,
+            2,
+            xf_min,
+        ),
+        (
+            xf_op,
+            XF,
+            &xf_save_set_body(0, 2, 0, foreign),
+            bv,
+            2,
+            xf_min,
+        ),
+        (
+            xf_op,
+            XF,
+            &xf_save_set_body(0, 0, 2, foreign),
             bv,
             2,
             xf_min,
@@ -5087,4 +5103,49 @@ fn save_set_keeps_order_and_first_options() {
     )
     .expect("owner DestroyWindow");
     assert_eq!(state.clients[&1].save_set, Vec::new());
+}
+
+#[test]
+fn reparent_into_input_only_is_bad_match() {
+    let mut state = ServerState::new();
+    let mut peer = install_client(&mut state, 1);
+    let (parent, child) = (ResourceId(0x0010_0001), ResourceId(0x0010_0002));
+    state.resources.create_window(
+        ClientId(1),
+        CreateWindowRequest {
+            window: parent,
+            parent: ROOT_WINDOW,
+            width: 10,
+            height: 10,
+            class: 2,
+            ..Default::default()
+        },
+    );
+    state.resources.create_window(
+        ClientId(1),
+        CreateWindowRequest {
+            depth: 24,
+            window: child,
+            parent: ROOT_WINDOW,
+            width: 10,
+            height: 10,
+            class: 1,
+            ..Default::default()
+        },
+    );
+    let mut body = Vec::new();
+    body.extend_from_slice(&child.0.to_le_bytes());
+    body.extend_from_slice(&parent.0.to_le_bytes());
+    body.extend_from_slice(&[0; 4]);
+    let b = dispatch_wire_request(&mut state, &mut peer, 1, 7, 0, &body);
+    assert_eq!(b.len(), 32);
+    assert_eq!(
+        (
+            b[0],
+            b[1],
+            u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            b[10]
+        ),
+        (0, x11::error::BAD_MATCH, child.0, 7)
+    );
 }

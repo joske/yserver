@@ -1,6 +1,8 @@
 use crate::resources::{
     ROOT_WINDOW, ResourceTable,
-    types::{ExposedRect, MapState, ReparentResult, ReparentWindowError, ViewabilityDelta},
+    types::{
+        ExposedRect, MapState, ReparentResult, ReparentWindowError, ViewabilityDelta, WindowClass,
+    },
     window::{Window, cow_aware_top_index, window_bounding_box},
 };
 use yserver_protocol::x11::{ClientId, ReparentWindowRequest, ResourceId};
@@ -218,8 +220,9 @@ impl ResourceTable {
     ///
     /// # Errors
     ///
-    /// `BadMatch` for the root, the window itself or one of its inferiors as
-    /// the new parent; `BadWindow` for an unknown window or parent.
+    /// `BadMatch` for the root, the window itself, one of its inferiors as
+    /// the new parent, or an `InputOutput` window under an `InputOnly`
+    /// parent; `BadWindow` for an unknown window or parent.
     pub fn check_reparent_window(
         &self,
         request: ReparentWindowRequest,
@@ -230,10 +233,14 @@ impl ResourceTable {
         {
             return Err(ReparentWindowError::BadMatch);
         }
-        if !self.windows.contains_key(&request.window.0)
-            || !self.windows.contains_key(&request.parent.0)
-        {
+        let (Some(window), Some(parent)) = (
+            self.windows.get(&request.window.0),
+            self.windows.get(&request.parent.0),
+        ) else {
             return Err(ReparentWindowError::BadWindow);
+        };
+        if window.class != WindowClass::InputOnly && parent.class == WindowClass::InputOnly {
+            return Err(ReparentWindowError::BadMatch);
         }
         Ok(())
     }

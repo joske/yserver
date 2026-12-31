@@ -247,6 +247,7 @@ pub fn process_disconnect_reporting(
         );
     }
 
+    crate::core_loop::process_request::apply_save_set(state, backend, client_id);
     let (all_destroyed, attr_pixmap_xids) = match destroy_owned_windows(state, backend, client_id) {
         Ok(destroyed) => destroyed,
         Err(err) => {
@@ -2102,6 +2103,236 @@ mod tests {
         assert!(
             state.zombie_clients.contains_key(&ZOMBIE),
             "the zombie stays recorded"
+        );
+    }
+
+    fn install_peer(state: &mut ServerState, id: u32) -> UnixStream {
+        let (local, peer) = UnixStream::pair().expect("socketpair");
+        install_client_with_writer(state, id, local);
+        peer
+    }
+
+    fn mk_win(
+        state: &mut ServerState,
+        owner: u32,
+        id: ResourceId,
+        parent: ResourceId,
+        x: i16,
+        y: i16,
+        bw: u16,
+    ) {
+        state.resources.create_window(
+            ClientId(owner),
+            CreateWindowRequest {
+                depth: 24,
+                window: id,
+                parent,
+                x,
+                y,
+                width: 40,
+                height: 40,
+                border_width: bw,
+                class: 1,
+                visual: crate::resources::ROOT_VISUAL,
+                ..Default::default()
+            },
+        );
+        state.resources.window_mut(id).expect("window").host_xid =
+            Some(crate::backend::WindowHandle::from_raw_for_test(id.0));
+    }
+
+    fn save(state: &mut ServerState, window: ResourceId, to_root: bool, map: bool) {
+        let entry = crate::server::SaveSetEntry {
+            window,
+            to_root,
+            map,
+        };
+        state.clients.get_mut(&1).unwrap().insert_in_save_set(entry);
+    }
+
+    fn watch(state: &mut ServerState, client: u32, window: ResourceId, mask: u32) {
+        state
+            .clients
+            .get_mut(&client)
+            .unwrap()
+            .event_masks
+            .insert(window, mask);
+    }
+
+    fn read_events(peer: &mut UnixStream) -> Vec<Vec<u8>> {
+        peer.set_nonblocking(true).expect("nonblocking");
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        raw.chunks_exact(32).map(<[u8]>::to_vec).collect()
+    }
+
+    #[test]
+    fn disconnect_returns_save_set_window_to_root() {
+        let mut state = ServerState::new();
+        let mut backend = RecordingBackend::new();
+        install_client(&mut state, 1);
+        let mut owner = install_peer(&mut state, 2);
+        let (frame, win) = (ResourceId(0x0010_0001), ResourceId(0x0020_0001));
+        mk_win(&mut state, 1, frame, ROOT_WINDOW, 100, 80, 3);
+        mk_win(&mut state, 2, win, frame, 5, 20, 2);
+        let _ = state.resources.map_window(frame);
+        let _ = state.resources.map_window(win);
+        watch(&mut state, 2, win, 0x0002_0000);
+        save(&mut state, win, false, true);
+
+        process_disconnect(&mut state, &mut backend, ClientId(1));
+
+        let w = state.resources.window(win).expect("saved window survives");
+        assert_eq!(
+            (w.parent, w.x, w.y, w.map_state),
+            (ROOT_WINDOW, 108, 103, super::MapState::Viewable)
+        );
+        assert!(state.resources.window(frame).is_none());
+        let evs = read_events(&mut owner);
+        assert_eq!(
+            evs.iter().map(|e| e[0] & 0x7f).collect::<Vec<_>>(),
+            [18, 21, 19]
+        );
+        let r = &evs[1];
+        assert_eq!(
+            u32::from_le_bytes(r[12..16].try_into().unwrap()),
+            ROOT_WINDOW.0
+        );
+        assert_eq!(i16::from_le_bytes([r[16], r[17]]), 108);
+        assert_eq!(i16::from_le_bytes([r[18], r[19]]), 103);
+    }
+
+    #[test]
+    fn disconnect_save_set_map_option() {
+        use super::MapState::{Unmapped, Viewable};
+        for (in_frame, start_mapped, map, want_state, want_events) in [
+            (true, false, true, Viewable, vec![21, 19]),
+            (true, true, false, Unmapped, vec![18, 21]),
+            (false, false, true, Viewable, vec![19]),
+        ] {
+            let mut state = ServerState::new();
+            let mut backend = RecordingBackend::new();
+            install_client(&mut state, 1);
+            let mut owner = install_peer(&mut state, 2);
+            let (frame, win) = (ResourceId(0x0010_0001), ResourceId(0x0020_0001));
+            mk_win(&mut state, 1, frame, ROOT_WINDOW, 0, 0, 0);
+            mk_win(
+                &mut state,
+                2,
+                win,
+                if in_frame { frame } else { ROOT_WINDOW },
+                0,
+                0,
+                0,
+            );
+            let _ = state.resources.map_window(frame);
+            if start_mapped {
+                let _ = state.resources.map_window(win);
+            }
+            watch(&mut state, 1, ROOT_WINDOW, 0x0010_0000);
+            watch(&mut state, 2, win, 0x0002_0000);
+            save(&mut state, win, false, map);
+
+            process_disconnect(&mut state, &mut backend, ClientId(1));
+
+            let w = state.resources.window(win).expect("saved window survives");
+            assert_eq!(w.map_state, want_state, "({in_frame},{start_mapped},{map})");
+            let codes: Vec<u8> = read_events(&mut owner)
+                .iter()
+                .map(|e| e[0] & 0x7f)
+                .collect();
+            assert_eq!(codes, want_events, "({in_frame},{start_mapped},{map})");
+        }
+    }
+
+    #[test]
+    fn disconnect_save_set_target() {
+        use super::MapState::{Unviewable, Viewable};
+        let third = ResourceId(0x0030_0001);
+        for (to_root, third_mapped, want_parent, want_xy, want_state) in [
+            (false, true, third, (46, 72), Viewable),
+            (true, true, ROOT_WINDOW, (60, 96), Viewable),
+            (false, false, third, (46, 72), Unviewable),
+        ] {
+            let mut state = ServerState::new();
+            let mut backend = RecordingBackend::new();
+            install_client(&mut state, 1);
+            let mut owner = install_peer(&mut state, 2);
+            install_client(&mut state, 3);
+            let (f1, f2, win) = (
+                ResourceId(0x0010_0001),
+                ResourceId(0x0010_0002),
+                ResourceId(0x0020_0001),
+            );
+            mk_win(&mut state, 3, third, ROOT_WINDOW, 10, 20, 4);
+            mk_win(&mut state, 1, f1, third, 30, 40, 3);
+            mk_win(&mut state, 1, f2, f1, 7, 8, 1);
+            mk_win(&mut state, 2, win, f2, 5, 20, 2);
+            if third_mapped {
+                let _ = state.resources.map_window(third);
+            }
+            for id in [f1, f2, win] {
+                let _ = state.resources.map_window(id);
+            }
+            watch(&mut state, 2, win, 0x0002_0000);
+            save(&mut state, win, to_root, true);
+
+            process_disconnect(&mut state, &mut backend, ClientId(1));
+
+            let w = state.resources.window(win).expect("saved window survives");
+            assert_eq!(
+                (w.parent, w.x, w.y, w.map_state),
+                (want_parent, want_xy.0, want_xy.1, want_state)
+            );
+            let codes: Vec<u8> = read_events(&mut owner)
+                .iter()
+                .map(|e| e[0] & 0x7f)
+                .collect();
+            assert_eq!(codes, vec![18, 21, 19]);
+            if !third_mapped {
+                let maps = backend
+                    .calls()
+                    .iter()
+                    .filter(|c| matches!(c, RecordedCall::MapSubwindow(x) if *x == win.0))
+                    .count();
+                assert_eq!(maps, 1, "backend mapped once under unmapped parent");
+            }
+        }
+    }
+
+    #[test]
+    fn disconnect_save_set_keeps_insertion_order() {
+        let mut state = ServerState::new();
+        let mut backend = RecordingBackend::new();
+        install_client(&mut state, 1);
+        install_client(&mut state, 2);
+        let (frame, a, b) = (
+            ResourceId(0x0010_0001),
+            ResourceId(0x0020_0001),
+            ResourceId(0x0020_0002),
+        );
+        mk_win(&mut state, 1, frame, ROOT_WINDOW, 0, 0, 0);
+        mk_win(&mut state, 2, b, frame, 0, 0, 0);
+        mk_win(&mut state, 2, a, frame, 0, 0, 0);
+        save(&mut state, a, false, true);
+        save(&mut state, b, false, true);
+
+        process_disconnect(&mut state, &mut backend, ClientId(1));
+
+        let children = state.resources.children(ROOT_WINDOW);
+        let pos_a = children.iter().position(|w| *w == a).expect("a under root");
+        let pos_b = children.iter().position(|w| *w == b).expect("b under root");
+        assert!(
+            pos_b > pos_a,
+            "b inserted later must be above a: {children:?}"
         );
     }
 }

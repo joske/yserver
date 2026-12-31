@@ -523,8 +523,8 @@ fn change_save_set_denied_leaves_save_set_unchanged() {
             .iter()
             .any(|e| e.window == fixture.foreign_window)
     );
-    // Limitation: yserver does not consume save-set entries at disconnect today; this pre-existing
-    // behavior is out of scope.
+    // The denied request never added the window to the save-set, so disconnect
+    // leaves it where it is.
     crate::core_loop::process_disconnect::process_disconnect(
         &mut fixture.state,
         &mut fixture.backend,
