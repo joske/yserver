@@ -3783,7 +3783,13 @@ pub(crate) fn apply_save_set(
                 .resources
                 .window(new_parent)
                 .is_some_and(|w| w.map_state == MapState::Viewable);
-            if !entry.map || !parent_viewable {
+            if !entry.map
+                || !parent_viewable
+                || state
+                    .resources
+                    .window(entry.window)
+                    .is_some_and(|w| w.map_state != MapState::Viewable)
+            {
                 unmap_window(state, backend, None, entry.window, false);
             }
             let (wx, wy) = state.resources.window_absolute_position(entry.window);

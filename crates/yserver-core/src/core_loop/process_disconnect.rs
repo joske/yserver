@@ -2213,10 +2213,11 @@ mod tests {
     #[test]
     fn disconnect_save_set_map_option() {
         use super::MapState::{Unmapped, Viewable};
-        for (in_frame, start_mapped, map, want_state, want_events) in [
-            (true, false, true, Viewable, vec![21, 19]),
-            (true, true, false, Unmapped, vec![18, 21]),
-            (false, false, true, Viewable, vec![19]),
+        for (in_frame, frame_mapped, start_mapped, map, want_state, want_events) in [
+            (true, true, false, true, Viewable, vec![21, 19, 15]),
+            (true, true, true, false, Unmapped, vec![18, 21]),
+            (false, true, false, true, Viewable, vec![19, 15]),
+            (true, false, true, true, Viewable, vec![18, 21, 19, 15]),
         ] {
             let mut state = ServerState::new();
             let mut backend = RecordingBackend::new();
@@ -2233,23 +2234,31 @@ mod tests {
                 0,
                 0,
             );
-            let _ = state.resources.map_window(frame);
+            if frame_mapped {
+                let _ = state.resources.map_window(frame);
+            }
             if start_mapped {
                 let _ = state.resources.map_window(win);
             }
             watch(&mut state, 1, ROOT_WINDOW, 0x0010_0000);
-            watch(&mut state, 2, win, 0x0002_0000);
+            watch(&mut state, 2, win, 0x0002_0000 | 0x0001_0000);
             save(&mut state, win, false, map);
 
             process_disconnect(&mut state, &mut backend, ClientId(1));
 
             let w = state.resources.window(win).expect("saved window survives");
-            assert_eq!(w.map_state, want_state, "({in_frame},{start_mapped},{map})");
+            assert_eq!(
+                w.map_state, want_state,
+                "({in_frame},{frame_mapped},{start_mapped},{map})"
+            );
             let codes: Vec<u8> = read_events(&mut owner)
                 .iter()
                 .map(|e| e[0] & 0x7f)
                 .collect();
-            assert_eq!(codes, want_events, "({in_frame},{start_mapped},{map})");
+            assert_eq!(
+                codes, want_events,
+                "({in_frame},{frame_mapped},{start_mapped},{map})"
+            );
         }
     }
 

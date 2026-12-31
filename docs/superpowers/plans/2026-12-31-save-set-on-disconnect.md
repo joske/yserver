@@ -19,10 +19,12 @@ Reference, Xorg 26.1.0: `HandleSaveSet` (`dix/window.c:2945`), called first in `
 For each entry, in insertion order:
 
 1. The new parent is the root if the entry says Root. Otherwise it is the nearest ancestor the departing client does not own.
-2. If that is not already the parent: unmap first when the entry says Unmap or the new parent is not viewable; then reparent, keeping the window's position on the screen.
+2. If that is not already the parent: unmap first when the entry says Unmap or the window or the new parent is not viewable; then reparent, keeping the window's position on the screen.
 3. If the entry says Map, map the window (a no-op when it is already mapped).
 
 Under a parent that is not viewable, Xorg reparents, maps, clears `mapped` and maps again, which sends MapNotify twice. Unmapping first through `unmap_window` ends in the same state with one MapNotify, and keeps the backend's map state equal to core's.
+
+The same goes for a mapped window whose frame the manager had hidden: it has to pass through `map_window` to get `VisibilityNotify`, which `reparent_window` does not send and without which GTK3 stops painting.
 
 Core `ChangeSaveSet` inserts with Nearest and Map. Inserting a window already present changes nothing, its options included.
 
@@ -145,7 +147,8 @@ pub(crate) fn apply_save_set(
 | Survives, same place, right events | `disconnect_returns_save_set_window_to_root`: frame at (100, 80) border 3, window inside at (5, 20) border 2 → after disconnect, parent is the root, x/y = (108, 103), viewable, frame gone; the owner receives UnmapNotify, ReparentNotify(root, 108, 103), MapNotify, in that order |
 | `unmapped`, and Unmap option | `disconnect_save_set_map_option`, the departing client selects `SubstructureRedirect` on the root; rows: unmapped + Map → viewable; mapped + Unmap → unmapped, with UnmapNotify, ReparentNotify and no MapNotify |
 | `nested`, Nearest against Root | `disconnect_save_set_target`, rows: window in client frame in client frame in a third client's window, Nearest → third client's window, which has a position and a border, x/y checked; Root → root |
-| Parent not viewable | same test, row: the third client's window is unmapped → saved window mapped in core and backend, one MapNotify |
+| Parent not viewable | same test, row: the third client's window is unmapped and it selects `SubstructureRedirect` on it → it gets MapRequest; the saved window is unmapped in core and backend |
+| Mapped window in a hidden frame | `disconnect_save_set_map_option`, row: frame unmapped, window mapped → viewable, UnmapNotify, ReparentNotify, MapNotify, VisibilityNotify |
 | `InputOnly` parent | `reparent_into_input_only_is_bad_match`, in `tests/window.rs` |
 | `order` | `disconnect_save_set_keeps_insertion_order`: insert A, then B → B above A among the root's children |
 | Already outside the client's windows | same test as `unmapped`, row: unmapped child of the root + Map → viewable, no ReparentNotify |
