@@ -1479,6 +1479,20 @@ fn xfixes_change_save_set_denied_leaves_save_set_unchanged() {
         calls.lock().unwrap().last().unwrap().mode,
         Some(AccessMode::MANAGE)
     );
+    let own = ResourceId(A_BASE + 1);
+    let req = CreateWindowRequest {
+        window: own,
+        parent: ROOT_WINDOW,
+        ..Default::default()
+    };
+    state.resources.create_window(A, req);
+    let mode = Some(AccessMode::MANAGE);
+    let policy = RecordingExtensionPolicy::denying_resource(calls, own, mode, denied_error);
+    state.install_access_policy(Arc::new(policy));
+    body[4..8].copy_from_slice(&own.0.to_le_bytes());
+    let op = x11xfixes::CHANGE_SAVE_SET;
+    let b = request(&mut state, &mut backend, A, &mut a_peer, 2, 140, op, &body);
+    assert_error(&b, denied_error.code, denied_error.value, 140, op, 2);
 }
 
 #[test]

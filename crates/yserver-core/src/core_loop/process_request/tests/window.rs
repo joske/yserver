@@ -5058,7 +5058,9 @@ fn save_set_keeps_order_and_first_options() {
         to_root: false,
         map: true,
     };
-    let reqs: [(u16, u8, u8, &[u8], &str); 4] = [
+    let e1_def = SaveSetEntry { window: w1, ..e2 };
+    let xf_re = xf_save_set_body(0, 0, 0, w1);
+    let reqs: [(u16, u8, u8, &[u8], &str); 6] = [
         (
             1,
             XFIXES_MAJOR_OPCODE,
@@ -5075,14 +5077,19 @@ fn save_set_keeps_order_and_first_options() {
             &xf_save_set_body(1, 0, 0, w1),
             "xf delete w1",
         ),
+        (5, XFIXES_MAJOR_OPCODE, XF, &xf_re, "xf reinsert w1"),
+        (6, 6, 1, &w1.0.to_le_bytes(), "core delete w1"),
     ];
     for (seq, op, data, body, what) in reqs {
         assert_no_error(
             &dispatch_wire_request(&mut state, &mut wm, seq, op, data, body),
             what,
         );
-        if seq == 3 {
-            assert_eq!(state.clients[&1].save_set, vec![e1, e2]);
+        match seq {
+            3 => assert_eq!(state.clients[&1].save_set, vec![e1, e2]),
+            4 => assert_eq!(state.clients[&1].save_set, vec![e2]),
+            5 => assert_eq!(state.clients[&1].save_set, vec![e2, e1_def]),
+            _ => {}
         }
     }
     assert_eq!(state.clients[&1].save_set, vec![e2]);
@@ -5148,4 +5155,18 @@ fn reparent_into_input_only_is_bad_match() {
         ),
         (0, x11::error::BAD_MATCH, child.0, 7)
     );
+    let io_child = ResourceId(0x0010_0003);
+    state.resources.create_window(
+        ClientId(1),
+        CreateWindowRequest {
+            window: io_child,
+            parent: ROOT_WINDOW,
+            class: 2,
+            ..Default::default()
+        },
+    );
+    body[..4].copy_from_slice(&io_child.0.to_le_bytes());
+    let b = dispatch_wire_request(&mut state, &mut peer, 2, 7, 0, &body);
+    assert_no_error(&b, "input-only child");
+    assert_eq!(state.resources.parent_of(io_child), Some(parent));
 }

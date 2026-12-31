@@ -2255,18 +2255,18 @@ mod tests {
 
     #[test]
     fn disconnect_save_set_target() {
-        use super::MapState::{Unviewable, Viewable};
+        use super::MapState::{Unmapped, Viewable};
         let third = ResourceId(0x0030_0001);
         for (to_root, third_mapped, want_parent, want_xy, want_state) in [
             (false, true, third, (46, 72), Viewable),
             (true, true, ROOT_WINDOW, (60, 96), Viewable),
-            (false, false, third, (46, 72), Unviewable),
+            (false, false, third, (46, 72), Unmapped),
         ] {
             let mut state = ServerState::new();
             let mut backend = RecordingBackend::new();
             install_client(&mut state, 1);
             let mut owner = install_peer(&mut state, 2);
-            install_client(&mut state, 3);
+            let mut third_peer = install_peer(&mut state, 3);
             let (f1, f2, win) = (
                 ResourceId(0x0010_0001),
                 ResourceId(0x0010_0002),
@@ -2278,6 +2278,8 @@ mod tests {
             mk_win(&mut state, 2, win, f2, 5, 20, 2);
             if third_mapped {
                 let _ = state.resources.map_window(third);
+            } else {
+                watch(&mut state, 3, third, 0x0010_0000);
             }
             for id in [f1, f2, win] {
                 let _ = state.resources.map_window(id);
@@ -2292,18 +2294,23 @@ mod tests {
                 (w.parent, w.x, w.y, w.map_state),
                 (want_parent, want_xy.0, want_xy.1, want_state)
             );
-            let codes: Vec<u8> = read_events(&mut owner)
-                .iter()
-                .map(|e| e[0] & 0x7f)
-                .collect();
-            assert_eq!(codes, vec![18, 21, 19]);
+            let ev_codes = |p: &mut UnixStream| -> Vec<u8> {
+                read_events(p).iter().map(|e| e[0] & 0x7f).collect()
+            };
+            let want: &[u8] = if third_mapped {
+                &[18, 21, 19]
+            } else {
+                &[18, 21]
+            };
+            assert_eq!(ev_codes(&mut owner), want);
             if !third_mapped {
+                assert_eq!(ev_codes(&mut third_peer), [20]);
                 let maps = backend
                     .calls()
                     .iter()
                     .filter(|c| matches!(c, RecordedCall::MapSubwindow(x) if *x == win.0))
                     .count();
-                assert_eq!(maps, 1, "backend mapped once under unmapped parent");
+                assert_eq!(maps, 0, "backend must not map under SubstructureRedirect");
             }
         }
     }
