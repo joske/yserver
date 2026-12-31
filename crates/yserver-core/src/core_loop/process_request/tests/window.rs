@@ -4936,3 +4936,155 @@ fn refused_event_mask_applies_only_the_attributes_before_it() {
     );
     assert_eq!(mask_of(&state, B, W), RESIZE_REDIRECT);
 }
+
+fn xf_save_set_body(mode: u8, target: u8, map: u8, w: ResourceId) -> [u8; 8] {
+    let [a, b, c, d] = w.0.to_le_bytes();
+    [mode, target, map, 0, a, b, c, d]
+}
+
+fn save_set_fixture(windows: &[(ClientId, ResourceId)]) -> (ServerState, UnixStream, UnixStream) {
+    let mut state = ServerState::new();
+    let wm = install_client(&mut state, 1);
+    let owner = install_client(&mut state, 2);
+    state.xfixes_client_major.insert(1, 5);
+    for &(client, window) in windows {
+        state.resources.create_window(
+            client,
+            CreateWindowRequest {
+                depth: 24,
+                window,
+                parent: ROOT_WINDOW,
+                width: 10,
+                height: 10,
+                ..Default::default()
+            },
+        );
+    }
+    (state, wm, owner)
+}
+
+#[test]
+fn change_save_set_errors() {
+    use yserver_protocol::x11::xfixes::CHANGE_SAVE_SET as XF;
+    let (own, foreign, missing) = (
+        ResourceId(0x10_0001),
+        ResourceId(0x20_0001),
+        ResourceId(0x99_0001),
+    );
+    let (mut state, mut peer, _owner) =
+        save_set_fixture(&[(ClientId(1), own), (ClientId(2), foreign)]);
+    let (bw, bm, bv) = (
+        x11::error::BAD_WINDOW,
+        x11::error::BAD_MATCH,
+        x11::error::BAD_VALUE,
+    );
+    let (xf_op, xf_min) = (XFIXES_MAJOR_OPCODE, u16::from(XF));
+    let miss = missing.0;
+    type Row<'a> = (u8, u8, &'a [u8], u8, u32, u16);
+    let rows: [Row; 7] = [
+        (6, 0, &miss.to_le_bytes(), bw, miss, 0),
+        (6, 0, &own.0.to_le_bytes(), bm, 0, 0),
+        (
+            xf_op,
+            XF,
+            &xf_save_set_body(0, 0, 0, missing),
+            bw,
+            miss,
+            xf_min,
+        ),
+        (xf_op, XF, &xf_save_set_body(0, 0, 0, own), bm, 0, xf_min),
+        (
+            xf_op,
+            XF,
+            &xf_save_set_body(2, 0, 0, missing),
+            bw,
+            miss,
+            xf_min,
+        ),
+        (xf_op, XF, &xf_save_set_body(2, 0, 0, own), bm, 0, xf_min),
+        (
+            xf_op,
+            XF,
+            &xf_save_set_body(2, 2, 2, foreign),
+            bv,
+            2,
+            xf_min,
+        ),
+    ];
+    for (idx, (op, data, body, code, bad_value, minor)) in rows.into_iter().enumerate() {
+        let seq = u16::try_from(idx + 1).unwrap();
+        let b = dispatch_wire_request(&mut state, &mut peer, seq, op, data, body);
+        assert_eq!(b.len(), 32, "row {idx}");
+        let got_val = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        let got_min = u16::from_le_bytes([b[8], b[9]]);
+        let got_seq = u16::from_le_bytes([b[2], b[3]]);
+        assert_eq!(
+            (b[0], b[1], got_seq, got_val, got_min, b[10]),
+            (0, code, seq, bad_value, minor, op),
+            "row {idx}"
+        );
+    }
+}
+
+#[test]
+fn save_set_keeps_order_and_first_options() {
+    use crate::server::SaveSetEntry;
+    use yserver_protocol::x11::xfixes::CHANGE_SAVE_SET as XF;
+    let (w1, w2) = (ResourceId(0x20_0001), ResourceId(0x20_0002));
+    let (mut state, mut wm, _owner) = save_set_fixture(&[(ClientId(2), w1), (ClientId(2), w2)]);
+    let e1 = SaveSetEntry {
+        window: w1,
+        to_root: true,
+        map: false,
+    };
+    let e2 = SaveSetEntry {
+        window: w2,
+        to_root: false,
+        map: true,
+    };
+    let reqs: [(u16, u8, u8, &[u8], &str); 4] = [
+        (
+            1,
+            XFIXES_MAJOR_OPCODE,
+            XF,
+            &xf_save_set_body(0, 1, 1, w1),
+            "xf insert w1",
+        ),
+        (2, 6, 0, &w2.0.to_le_bytes(), "core insert w2"),
+        (3, 6, 0, &w1.0.to_le_bytes(), "core dup insert w1"),
+        (
+            4,
+            XFIXES_MAJOR_OPCODE,
+            XF,
+            &xf_save_set_body(1, 0, 0, w1),
+            "xf delete w1",
+        ),
+    ];
+    for (seq, op, data, body, what) in reqs {
+        assert_no_error(
+            &dispatch_wire_request(&mut state, &mut wm, seq, op, data, body),
+            what,
+        );
+        if seq == 3 {
+            assert_eq!(state.clients[&1].save_set, vec![e1, e2]);
+        }
+    }
+    assert_eq!(state.clients[&1].save_set, vec![e2]);
+    let hdr = RequestHeader {
+        opcode: 4,
+        data: 0,
+        length_units: 2,
+    };
+    let mut backend = RecordingBackend::new();
+    process_request(
+        &mut state,
+        &mut backend,
+        ClientId(2),
+        SequenceNumber(1),
+        hdr,
+        &w2.0.to_le_bytes(),
+        None,
+    )
+    .expect("owner DestroyWindow");
+    assert_eq!(state.clients[&1].save_set, Vec::new());
+}

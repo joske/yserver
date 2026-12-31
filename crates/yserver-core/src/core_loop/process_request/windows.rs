@@ -3685,30 +3685,34 @@ pub(super) fn handle_change_save_set(
 ) -> io::Result<RequestOutcome> {
     if body.len() >= 4 {
         let win = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-        if state.resources.window(win).is_some()
-            && let Err((code, bad_value)) = super::validate_resource_access(
-                state,
-                client_id,
-                ResourceTarget {
-                    owner: None,
-                    id: win,
-                    kind: ResourceKind::Window,
-                    creation: None,
-                },
-                AccessMode::MANAGE,
-                RequestOpcodes::for_request(header),
-            )
-        {
+        let Some(owner) = state.resources.window_owner(win) else {
+            return emit_x11_error(state, client_id, sequence, x11::error::BAD_WINDOW, win.0, 6);
+        };
+        if let Err((code, bad_value)) = super::validate_resource_access(
+            state,
+            client_id,
+            ResourceTarget {
+                owner: None,
+                id: win,
+                kind: ResourceKind::Window,
+                creation: None,
+            },
+            AccessMode::MANAGE,
+            RequestOpcodes::for_request(header),
+        ) {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 6);
+        }
+        if owner == client_id {
+            return emit_x11_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, 6);
         }
         if let Some(c) = state.clients.get_mut(&client_id.0) {
             match header.data {
-                0 => {
-                    c.save_set.insert(win);
-                }
-                1 => {
-                    c.save_set.remove(&win);
-                }
+                0 => c.insert_in_save_set(crate::server::SaveSetEntry {
+                    window: win,
+                    to_root: false,
+                    map: true,
+                }),
+                1 => c.remove_from_save_set(win),
                 _ => {}
             }
         }

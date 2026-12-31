@@ -1431,7 +1431,12 @@ fn xfixes_change_save_set_denied_leaves_save_set_unchanged() {
         &mut b_sequence,
         window,
     );
-    assert!(!state.clients[&A.0].save_set.contains(&window));
+    assert!(
+        !state.clients[&A.0]
+            .save_set
+            .iter()
+            .any(|e| e.window == window)
+    );
     let calls = Arc::new(Mutex::new(Vec::new()));
     let denied_error = DenyError {
         code: yserver_protocol::x11::error::BAD_ACCESS,
@@ -1464,7 +1469,12 @@ fn xfixes_change_save_set_denied_leaves_save_set_unchanged() {
         x11xfixes::CHANGE_SAVE_SET,
         1,
     );
-    assert!(!state.clients[&A.0].save_set.contains(&window));
+    assert!(
+        !state.clients[&A.0]
+            .save_set
+            .iter()
+            .any(|e| e.window == window)
+    );
     assert_eq!(
         calls.lock().unwrap().last().unwrap().mode,
         Some(AccessMode::MANAGE)
@@ -2046,6 +2056,26 @@ fn xfixes_resource_access_deny_table() {
             &mut b_sequence,
             window,
         );
+        let foreign_window = ResourceId(A_BASE + 3);
+        let bytes = request(
+            &mut state,
+            &mut backend,
+            A,
+            &mut a_peer,
+            a_sequence,
+            1,
+            24,
+            &words(&[
+                foreign_window.0,
+                ROOT_WINDOW.0,
+                0,
+                8 | (8 << 16),
+                0,
+                crate::resources::ROOT_VISUAL.0,
+                0,
+            ]),
+        );
+        assert_no_error(&bytes, "cursor fixture foreign CreateWindow");
         assert_no_error(
             &set_window_cursor(
                 &mut state,
@@ -2101,7 +2131,7 @@ fn xfixes_resource_access_deny_table() {
         );
         b_sequence += 1;
         let mut save_set_body = vec![0, 0, 0, 0];
-        save_set_body.extend_from_slice(&window.0.to_le_bytes());
+        save_set_body.extend_from_slice(&foreign_window.0.to_le_bytes());
         assert_no_error(
             &request(
                 &mut state,
@@ -2162,14 +2192,20 @@ fn xfixes_resource_access_deny_table() {
         };
         let (minor, body, denied_target, denied_mode, asked) = match site {
             XfixesDeniedSite::ChangeSaveSet => {
+                let target = ResourceTarget {
+                    owner: None,
+                    id: foreign_window,
+                    kind: ResourceKind::Window,
+                    creation: None,
+                };
                 let mut body = vec![1, 0, 0, 0];
-                body.extend_from_slice(&window.0.to_le_bytes());
+                body.extend_from_slice(&foreign_window.0.to_le_bytes());
                 (
                     x11xfixes::CHANGE_SAVE_SET,
                     body,
-                    window_target,
+                    target,
                     AccessMode::MANAGE,
-                    vec![(window_target, AccessMode::MANAGE)],
+                    vec![(target, AccessMode::MANAGE)],
                 )
             }
             XfixesDeniedSite::SelectSelectionInput => (

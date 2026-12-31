@@ -434,7 +434,7 @@ pub(crate) mod tests {
             resource_id_base: 0,
             resource_id_mask: 0,
             event_masks: HashMap::new(),
-            save_set: HashSet::new(),
+            save_set: Vec::new(),
             big_requests_enabled: false,
             xi2_masks: HashMap::new(),
             xi1_event_classes: HashSet::new(),

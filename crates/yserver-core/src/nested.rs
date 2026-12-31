@@ -1565,7 +1565,7 @@ mod tests {
                     resource_id_base: 0x0010_0000,
                     resource_id_mask: 0x000F_FFFF,
                     event_masks: HashMap::from([(ROOT_WINDOW, STRUCTURE_NOTIFY_MASK)]),
-                    save_set: HashSet::new(),
+                    save_set: Vec::new(),
                     big_requests_enabled: false,
                     xi2_masks: HashMap::new(),
                     xi1_event_classes: HashSet::new(),

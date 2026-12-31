@@ -584,7 +584,7 @@ fn add_client(state: &mut ServerState) -> UnixStream {
             resource_id_base: 0,
             resource_id_mask: u32::MAX,
             event_masks: HashMap::new(),
-            save_set: HashSet::new(),
+            save_set: Vec::new(),
             big_requests_enabled: false,
             xi2_masks: HashMap::new(),
             xi1_event_classes: HashSet::new(),
