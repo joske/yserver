@@ -1751,22 +1751,53 @@ pub(super) fn handle_xfixes_request(
         x11xfixes::CHANGE_SAVE_SET => {
             if let Some(req) = x11xfixes::parse_change_save_set(body) {
                 let win = ResourceId(req.window);
+                let Some(owner) = state.resources.window_owner(win) else {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_WINDOW,
+                        req.window,
+                        u16::from(minor),
+                        XFIXES_MAJOR_OPCODE,
+                    );
+                };
                 check_resource!(win, ResourceKind::Window, AccessMode::MANAGE);
+                if owner == client_id {
+                    return emit_x11_error_with_minor(
+                        state,
+                        client_id,
+                        sequence,
+                        x11::error::BAD_MATCH,
+                        0,
+                        u16::from(minor),
+                        XFIXES_MAJOR_OPCODE,
+                    );
+                }
+                for bad in [req.mode, req.target, req.map] {
+                    if bad > 1 {
+                        return emit_x11_error_with_minor(
+                            state,
+                            client_id,
+                            sequence,
+                            x11::error::BAD_VALUE,
+                            u32::from(bad),
+                            u16::from(minor),
+                            XFIXES_MAJOR_OPCODE,
+                        );
+                    }
+                }
                 let Some(c) = state.clients.get_mut(&client_id.0) else {
                     return Ok(RequestOutcome::Handled);
                 };
                 match req.mode {
-                    0 => {
-                        c.save_set.insert(win);
-                    }
-                    1 => {
-                        c.save_set.remove(&win);
-                    }
-                    _ => {}
+                    0 => c.insert_in_save_set(crate::server::SaveSetEntry {
+                        window: win,
+                        to_root: req.target == 1,
+                        map: req.map == 0,
+                    }),
+                    _ => c.remove_from_save_set(win),
                 }
-                // target (Nearest/Root) and map (Map/Unmap) parameters affect
-                // disconnect-time reparent/remap behaviour; that path is
-                // already deferred from the Phase 2 wrap-up. Ignore for now.
             }
         }
         x11xfixes::SET_GC_CLIP_REGION => {

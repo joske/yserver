@@ -1002,7 +1002,7 @@ fn add_present_test_client(state: &mut yserver_core::server::ServerState, client
             resource_id_base: 0,
             resource_id_mask: u32::MAX,
             event_masks: HashMap::new(),
-            save_set: HashSet::new(),
+            save_set: Vec::new(),
             big_requests_enabled: false,
             xi2_masks: HashMap::new(),
             xi1_event_classes: HashSet::new(),

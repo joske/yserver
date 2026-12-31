@@ -4417,7 +4417,7 @@ fn handle_client_setup_complete(
             resource_id_base,
             resource_id_mask,
             event_masks: std::collections::HashMap::new(),
-            save_set: std::collections::HashSet::new(),
+            save_set: Vec::new(),
             big_requests_enabled: false,
             xi2_masks: std::collections::HashMap::new(),
             xi1_event_classes: std::collections::HashSet::new(),

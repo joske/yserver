@@ -2041,8 +2041,8 @@ fn wr(
 fn window_resource_request_denials_match_modes_and_stop_before_effects() {
     // Mutation: remove a listed check or use the wrong CWA mode; its row's error/mode assertion
     // must fail.
-    // Mutation: authorize an unresolved ChangeSaveSet window; it must keep its current no-check
-    // success behavior.
+    // Mutation: authorize an unresolved ChangeSaveSet window; it must return BadWindow before any
+    // policy check.
     // Mutation: apply the CWA event-mask selection before checking CW operands; the event-mask
     // snapshot must fail.
     let mut fixture = window_access_fixture();
@@ -2219,9 +2219,12 @@ fn window_resource_request_denials_match_modes_and_stop_before_effects() {
         0,
         &words(&[unresolved_window.0]),
     );
-    assert_no_error(
+    assert_x11_error(
         &bytes,
-        "unresolved ChangeSaveSet keeps its no-error behavior",
+        x11::error::BAD_WINDOW,
+        unresolved_window.0,
+        6,
+        sequence,
     );
     assert_eq!(
         calls.lock().unwrap().len(),
@@ -2229,9 +2232,10 @@ fn window_resource_request_denials_match_modes_and_stop_before_effects() {
         "unresolved window is not checked"
     );
     assert!(
-        fixture.state.clients[&CLIENT.0]
+        !fixture.state.clients[&CLIENT.0]
             .save_set
-            .contains(&unresolved_window)
+            .iter()
+            .any(|e| e.window == unresolved_window)
     );
 }
 
@@ -2284,6 +2288,8 @@ fn window_resource_requests_present_expected_checks() {
         );
         if opcode == 3 {
             assert_eq!(bytes.first(), Some(&1), "GetWindowAttributes reply");
+        } else if opcode == 6 {
+            assert_x11_error(&bytes, x11::error::BAD_MATCH, 0, 6, sequence);
         } else {
             assert_no_error(&bytes, "allowed window access request");
         }

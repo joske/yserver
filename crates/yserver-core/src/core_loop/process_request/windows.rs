@@ -515,33 +515,52 @@ pub(super) fn handle_reparent_window(
             return emit_x11_error(state, client_id, sequence, code, bad_value, 7);
         }
     }
-    let valid = state.resources.check_reparent_window(request).is_ok();
-    let mapped = valid.then(|| {
-        state.resources.window(request.window).and_then(|w| {
-            (w.map_state != MapState::Unmapped).then_some((
-                w.parent,
-                w.map_state,
-                w.override_redirect,
-            ))
-        })
+    if let Err(err) = state.resources.check_reparent_window(request) {
+        let code = match err {
+            crate::resources::ReparentWindowError::BadWindow => x11::error::BAD_WINDOW,
+            crate::resources::ReparentWindowError::BadMatch => x11::error::BAD_MATCH,
+        };
+        return emit_x11_error(state, client_id, sequence, code, request.window.0, 7);
+    }
+    reparent_window(
+        state,
+        backend,
+        origin,
+        client_id,
+        Some(access_request),
+        request,
+    );
+    Ok(RequestOutcome::Handled)
+}
+
+/// Xorg `ReparentWindow` (`dix/window.c:2502`) on a request that
+/// `check_reparent_window` accepts.
+pub(crate) fn reparent_window(
+    state: &mut ServerState,
+    backend: &mut dyn Backend,
+    origin: Option<OriginContext>,
+    client_id: ClientId,
+    access_request: Option<RequestOpcodes>,
+    request: x11::ReparentWindowRequest,
+) {
+    let mapped = state.resources.window(request.window).and_then(|w| {
+        (w.map_state != MapState::Unmapped).then_some((w.parent, w.map_state, w.override_redirect))
     });
-    let mapped = mapped.flatten();
-    let remap_denied = if valid
-        && mapped.is_some()
-        && super::validate_resource_access(
-            state,
-            client_id,
-            ResourceTarget {
-                owner: None,
-                id: request.window,
-                kind: ResourceKind::Window,
-                creation: None,
-            },
-            AccessMode::SHOW,
-            access_request,
-        )
-        .is_err()
-    {
+    let remap_denied = if mapped.is_some()
+        && matches!(
+            state.check_resource(
+                client_id,
+                &ResourceTarget {
+                    owner: None,
+                    id: request.window,
+                    kind: ResourceKind::Window,
+                    creation: None,
+                },
+                AccessMode::SHOW,
+                access_request,
+            ),
+            crate::access::Decision::Deny(_)
+        ) {
         // XLibre's denied MapWindow is Success. Reuse the client
         // UnmapWindow transition once, then reparent without remapping.
         unmap_window(state, backend, origin, request.window, false);
@@ -554,7 +573,7 @@ pub(super) fn handle_reparent_window(
     // place. Its map state is only hidden for that hit-test; the reparent
     // below keeps the window mapped, and the MapNotify after ReparentNotify
     // stands for Xorg's MapWindow.
-    let unmapped = if valid && !remap_denied { mapped } else { None };
+    let unmapped = if !remap_denied { mapped } else { None };
     let unmapped_host = unmapped
         .and_then(|_| state.resources.window(request.window))
         .and_then(|w| w.host_xid)
@@ -612,29 +631,10 @@ pub(super) fn handle_reparent_window(
             w.map_state = map_state;
         }
     }
-    let result = match state.resources.reparent_window(request) {
-        Ok(result) => result,
-        Err(crate::resources::ReparentWindowError::BadWindow) => {
-            return emit_x11_error(
-                state,
-                client_id,
-                sequence,
-                x11::error::BAD_WINDOW,
-                request.window.0,
-                7,
-            );
-        }
-        Err(crate::resources::ReparentWindowError::BadMatch) => {
-            return emit_x11_error(
-                state,
-                client_id,
-                sequence,
-                x11::error::BAD_MATCH,
-                request.window.0,
-                7,
-            );
-        }
-    };
+    let result = state
+        .resources
+        .reparent_window(request)
+        .expect("request accepted by check_reparent_window");
     // compReparentWindow → compSetPixmap (`composite/compwindow.c:470-472`).
     crate::core_loop::damage_fanout::move_window_damage_to_list_head(state, result.window);
     let on_window = subscribers_by_id(state, result.window, 0x0002_0000);
@@ -645,9 +645,8 @@ pub(super) fn handle_reparent_window(
         subscribers_by_id(state, result.new_parent, 0x0008_0000)
     };
     debug!(
-        "client {} #{} ReparentWindow 0x{:x}: 0x{:x}->0x{:x} pos=({},{}) host_xid={:?} map_state={:?}->{:?} viewable+{} viewable-{}",
+        "client {} ReparentWindow 0x{:x}: 0x{:x}->0x{:x} pos=({},{}) host_xid={:?} map_state={:?}->{:?} viewable+{} viewable-{}",
         client_id.0,
-        sequence.0,
         result.window.0,
         result.old_parent.0,
         result.new_parent.0,
@@ -863,7 +862,6 @@ pub(super) fn handle_reparent_window(
     // The window moved in the tree; Xorg's ReparentWindow re-evaluates the
     // pointer through its MapWindow (`dix/window.c:2695`).
     backend.windows_restructured(state);
-    Ok(RequestOutcome::Handled)
 }
 
 pub(super) fn handle_create_window(
@@ -2753,11 +2751,7 @@ pub(super) fn handle_map_window(
     let Some(window) = x11::map_window_id(body) else {
         return Ok(RequestOutcome::Handled);
     };
-    let Some((parent, override_redirect, current_map_state)) = state
-        .resources
-        .window(window)
-        .map(|w| (w.parent, w.override_redirect, w.map_state))
-    else {
+    if state.resources.window(window).is_none() {
         // Xorg `dix/dispatch.c::ProcMapWindow` does `dixLookupWindow`
         // first and returns BadWindow on lookup failure. xts5 Xlib4
         // probes XMapWindow on a freed xid (badwin()) and expects the
@@ -2770,23 +2764,43 @@ pub(super) fn handle_map_window(
             window.0,
             8,
         );
+    }
+    map_window(state, backend, origin, client_id, Some(request), window);
+    Ok(RequestOutcome::Handled)
+}
+
+/// Xorg `MapWindow` (`dix/window.c:2650`) on a window that exists.
+pub(crate) fn map_window(
+    state: &mut ServerState,
+    backend: &mut dyn Backend,
+    origin: Option<OriginContext>,
+    client_id: ClientId,
+    access_request: Option<RequestOpcodes>,
+    window: ResourceId,
+) {
+    let Some((parent, override_redirect, current_map_state)) = state
+        .resources
+        .window(window)
+        .map(|w| (w.parent, w.override_redirect, w.map_state))
+    else {
+        return;
     };
 
-    if super::validate_resource_access(
-        state,
-        client_id,
-        ResourceTarget {
-            owner: None,
-            id: window,
-            kind: ResourceKind::Window,
-            creation: None,
-        },
-        AccessMode::SHOW,
-        request,
-    )
-    .is_err()
-    {
-        return Ok(RequestOutcome::Handled);
+    if matches!(
+        state.check_resource(
+            client_id,
+            &ResourceTarget {
+                owner: None,
+                id: window,
+                kind: ResourceKind::Window,
+                creation: None,
+            },
+            AccessMode::SHOW,
+            access_request,
+        ),
+        crate::access::Decision::Deny(_)
+    ) {
+        return;
     }
 
     // Per X11 protocol (Xorg `dix/window.c:2661`): "If the window is
@@ -2805,10 +2819,10 @@ pub(super) fn handle_map_window(
     // + recomposite (visible as menu flicker on KMS).
     if current_map_state != MapState::Unmapped {
         debug!(
-            "client {} #{} MapWindow 0x{:x} (already mapped — no-op)",
-            client_id.0, sequence.0, window.0
+            "client {} MapWindow 0x{:x} (already mapped — no-op)",
+            client_id.0, window.0
         );
-        return Ok(RequestOutcome::Handled);
+        return;
     }
 
     // SubstructureRedirect on the parent: forward MapRequest to the
@@ -2845,7 +2859,7 @@ pub(super) fn handle_map_window(
                 x11::encode_map_request_event(buf, seq, order, parent, window);
             },
         );
-        return Ok(RequestOutcome::Handled);
+        return;
     }
 
     let transition = state.resources.map_window(window);
@@ -2944,13 +2958,11 @@ pub(super) fn handle_map_window(
     // pointer's crossings follow MapNotify and Expose within the request.
     backend.windows_restructured(state);
     debug!(
-        "client {} #{} MapWindow 0x{:x} viewable+{}",
+        "client {} MapWindow 0x{:x} viewable+{}",
         client_id.0,
-        sequence.0,
         window.0,
         transition.delta.became_viewable.len()
     );
-    Ok(RequestOutcome::Handled)
 }
 
 pub(super) fn handle_map_subwindows(
@@ -3685,36 +3697,123 @@ pub(super) fn handle_change_save_set(
 ) -> io::Result<RequestOutcome> {
     if body.len() >= 4 {
         let win = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-        if state.resources.window(win).is_some()
-            && let Err((code, bad_value)) = super::validate_resource_access(
-                state,
-                client_id,
-                ResourceTarget {
-                    owner: None,
-                    id: win,
-                    kind: ResourceKind::Window,
-                    creation: None,
-                },
-                AccessMode::MANAGE,
-                RequestOpcodes::for_request(header),
-            )
-        {
+        let Some(owner) = state.resources.window_owner(win) else {
+            return emit_x11_error(state, client_id, sequence, x11::error::BAD_WINDOW, win.0, 6);
+        };
+        if let Err((code, bad_value)) = super::validate_resource_access(
+            state,
+            client_id,
+            ResourceTarget {
+                owner: None,
+                id: win,
+                kind: ResourceKind::Window,
+                creation: None,
+            },
+            AccessMode::MANAGE,
+            RequestOpcodes::for_request(header),
+        ) {
             return emit_x11_error(state, client_id, sequence, code, bad_value, 6);
+        }
+        if owner == client_id {
+            return emit_x11_error(state, client_id, sequence, x11::error::BAD_MATCH, 0, 6);
         }
         if let Some(c) = state.clients.get_mut(&client_id.0) {
             match header.data {
-                0 => {
-                    c.save_set.insert(win);
-                }
-                1 => {
-                    c.save_set.remove(&win);
-                }
+                0 => c.insert_in_save_set(crate::server::SaveSetEntry {
+                    window: win,
+                    to_root: false,
+                    map: true,
+                }),
+                1 => c.remove_from_save_set(win),
                 _ => {}
             }
         }
     }
     debug!("client {} #{} ChangeSaveSet", client_id.0, sequence.0);
     Ok(RequestOutcome::Handled)
+}
+
+/// Xorg `HandleSaveSet` (`dix/window.c:2945`).
+pub(crate) fn apply_save_set(
+    state: &mut ServerState,
+    backend: &mut dyn Backend,
+    client_id: ClientId,
+) {
+    let Some(entries) = state
+        .clients
+        .get_mut(&client_id.0)
+        .map(|c| std::mem::take(&mut c.save_set))
+    else {
+        return;
+    };
+    for entry in entries {
+        let Some((old_parent, border_width)) = state
+            .resources
+            .window(entry.window)
+            .map(|w| (w.parent, w.border_width))
+        else {
+            continue;
+        };
+        let new_parent = if entry.to_root {
+            ROOT_WINDOW
+        } else {
+            let mut parent = old_parent;
+            while parent != ROOT_WINDOW && state.resources.window_owner(parent) == Some(client_id) {
+                let Some(next) = state.resources.parent_of(parent) else {
+                    break;
+                };
+                if next == parent {
+                    break;
+                }
+                parent = next;
+            }
+            parent
+        };
+        if new_parent != old_parent {
+            let check = x11::ReparentWindowRequest {
+                window: entry.window,
+                parent: new_parent,
+                x: 0,
+                y: 0,
+            };
+            if state.resources.check_reparent_window(check).is_err() {
+                continue;
+            }
+            let parent_viewable = state
+                .resources
+                .window(new_parent)
+                .is_some_and(|w| w.map_state == MapState::Viewable);
+            if !entry.map
+                || !parent_viewable
+                || state
+                    .resources
+                    .window(entry.window)
+                    .is_some_and(|w| w.map_state != MapState::Viewable)
+            {
+                unmap_window(state, backend, None, entry.window, false);
+            }
+            let (wx, wy) = state.resources.window_absolute_position(entry.window);
+            let (px, py) = state.resources.window_absolute_position(new_parent);
+            let x = (wx - i32::from(border_width) - px) as i16;
+            let y = (wy - i32::from(border_width) - py) as i16;
+            reparent_window(
+                state,
+                backend,
+                None,
+                client_id,
+                None,
+                x11::ReparentWindowRequest {
+                    window: entry.window,
+                    parent: new_parent,
+                    x,
+                    y,
+                },
+            );
+        }
+        if entry.map {
+            map_window(state, backend, None, client_id, None, entry.window);
+        }
+    }
 }
 
 fn window_geometry(window: &Window) -> x11::Geometry {

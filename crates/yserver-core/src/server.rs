@@ -3347,6 +3347,16 @@ impl ShapeWindowState {
     }
 }
 
+/// One entry in a client's save-set (Xorg `SaveSetElt`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaveSetEntry {
+    pub window: ResourceId,
+    /// Reparent to the root instead of the nearest surviving ancestor.
+    pub to_root: bool,
+    /// Map the window afterwards.
+    pub map: bool,
+}
+
 #[derive(Debug)]
 pub struct ClientState {
     pub writer: Arc<Mutex<Transport>>,
@@ -3369,7 +3379,7 @@ pub struct ClientState {
     pub event_masks: HashMap<ResourceId, u32>,
     /// Foreign windows the client wants kept alive after disconnect
     /// (X11 ChangeSaveSet semantics).
-    pub save_set: HashSet<ResourceId>,
+    pub save_set: Vec<SaveSetEntry>,
     pub big_requests_enabled: bool,
     /// Derived lookup cache for (window, device) -> XI2 mask. Canonical masks
     /// live in `ServerState::xi_input_clients`; bit n selects XI2 event n.
@@ -3426,6 +3436,17 @@ pub(crate) fn xi1_class_is_global_notification(class: u32) -> bool {
 }
 
 impl ClientState {
+    /// Xorg `AlterSaveSetForClient` (`dix/dixutils.c:288`).
+    pub fn insert_in_save_set(&mut self, entry: SaveSetEntry) {
+        if !self.save_set.iter().any(|e| e.window == entry.window) {
+            self.save_set.push(entry);
+        }
+    }
+
+    pub fn remove_from_save_set(&mut self, window: ResourceId) {
+        self.save_set.retain(|e| e.window != window);
+    }
+
     pub(crate) fn rebuild_xi1_global_event_classes(&mut self) {
         self.xi1_event_classes = self
             .xi1_window_event_classes

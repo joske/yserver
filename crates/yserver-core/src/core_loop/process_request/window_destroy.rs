@@ -178,7 +178,7 @@ pub(crate) fn execute_destroy(
         drop_xfixes_selection_inputs_on(state, window);
         // `DeleteWindowFromAnySaveSet`, `DeleteWindowFromAnySelections`.
         for client in state.clients.values_mut() {
-            client.save_set.remove(&window);
+            client.remove_from_save_set(window);
         }
         drop_selections_owned_by_windows(state, &[window], SELECTION_NOTIFY_WINDOW_DESTROY);
         crate::rootless::selection::forget_window(state, window);

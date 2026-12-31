@@ -31,7 +31,7 @@ fn xkb_use_extension_from_a_big_endian_client_is_refused_in_its_byte_order() {
             resource_id_base: 0,
             resource_id_mask: 0,
             event_masks: HashMap::new(),
-            save_set: HashSet::new(),
+            save_set: Vec::new(),
             big_requests_enabled: false,
             xi2_masks: HashMap::new(),
             xi1_event_classes: HashSet::new(),
